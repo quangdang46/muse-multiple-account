@@ -251,7 +251,8 @@ coding agent manages all accounts instead of the user relaying messages:
 `muse_status`, `muse_accounts`, `muse_sync_chrome`, `muse_chats`,
 `muse_history`, `muse_send` (optional `wait_reply_seconds`),
 `muse_wait_reply`, `muse_new_chat`, `muse_approvals`,
-`muse_approval_decide`, `muse_usage`. Account args take id or label;
+`muse_approval_decide`, `muse_usage`, `muse_board`,
+`muse_task_update`. Account args take id or label;
 chat args take a session_id, title, or "main". Wire it up with
 `claude mcp add muse -- muse mcp` (Claude Code) or the equivalent
 `mcpServers` JSON / Codex `[mcp_servers.muse]` config; `muse mcp
@@ -259,6 +260,44 @@ chat args take a session_id, title, or "main". Wire it up with
 every account — only connect trusted agents, keep auto-approve at
 `safe`, and never approve money/delete/send/credential cards without
 the user's explicit say-so. Full guide: `docs/MCP.md` in the repo.
+
+## Orchestrator (one account directs the others)
+
+`muse orchestrate` coordinates several accounts toward one goal: one
+account decides, workers do the work, a local watchdog relays. The
+board (`~/.config/muse-cli/orchestrator.json`) is the source of truth —
+each task is pinned to one worker account + one side-chat session, and
+snapshots/`muse_board` show open tasks only, so finished work is never
+re-nudged. Never guess task state from transcripts; read the board.
+
+```bash
+muse orchestrate goal add --title T --objective O [--criteria C] \
+  [--orchestrator ACCOUNT] [--max-nudges N] [--max-rounds N] \
+  [--max-minutes N] [--quota PERCENT]   # ACCOUNT validated vs registry
+muse orchestrate goal list [--status S] # + open/done task counts
+muse orchestrate goal show ID           # goal + all its tasks
+muse orchestrate goal pause ID          # resume: goal resume ID
+muse orchestrate task add --goal ID --account ID --title T --new-chat
+muse orchestrate task add --goal ID --account ID --title T --session SID
+muse orchestrate task list [--goal ID] [--open]
+muse orchestrate task close ID --evidence E [--failed]  # evidence required
+muse orchestrate status                 # board summary, connects to nothing
+muse orchestrate pause                  # global kill switch; resume undoes it
+muse orchestrate run [--dry-run] [--once] [--interval S] [--idle-minutes N]
+```
+
+Gotchas: `task add` with neither `--session` nor `--new-chat` is an
+error — there is no main-chat default, by design. Closing a task
+without `--evidence` is refused everywhere (CLI, MCP
+`muse_task_update`, orchestrator decisions). `run` is a local watchdog:
+this machine must stay on and awake or coordination pauses (the board
+is saved; rerunning resumes). Money/delete/send/credential approvals
+are never auto-decided — they land in the board inbox for the user.
+Budget limits (`max_nudges`/`max_rounds`/`max_minutes`/`quota_percent`)
+stop a goal as `budget_limited` instead of spending silently. Via MCP,
+use `muse_board` (open tasks only unless `include_done`) and
+`muse_task_update {task_id, status?, evidence?, note?}`. Full guide:
+`docs/ORCHESTRATOR.md` in the repo.
 
 ## Everyday commands
 

@@ -37,7 +37,14 @@ INSTRUCTIONS = (
     "seems blocked. Sending and approval decisions act as the user: only "
     "send what the user asked for, and never approve money, deletion, "
     "outbound-message or credential cards without the user's explicit "
-    "say-so in this conversation."
+    "say-so in this conversation. "
+    "For multi-account goals, the orchestrator board is the source of "
+    "truth, not any transcript: call muse_board to see goals and their "
+    "open tasks (each pinned to one worker account and one side-chat "
+    "session; finished tasks are not shown unless include_done is set), "
+    "and muse_task_update to record progress or close a task — closing "
+    "as done or failed requires evidence, never a bare claim. Do not "
+    "guess task state from chat history when the board can tell you."
 )
 
 _ACCOUNT = {
@@ -167,6 +174,40 @@ TOOLS = [
           "Plan usage/quota for one account, or every account when "
           "omitted: percent used (null = unlimited), plan and reset time.",
           {"account": _ACCOUNT}, read_only=True),
+    _tool("muse_board", "Orchestrator board",
+          "The orchestrator board, the source of truth for "
+          "multi-account goals: paused (kill switch), "
+          "orchestrator_account, goals, tasks and the unresolved "
+          "inbox. Tasks are pinned to one worker account and one "
+          "side-chat session each. By default only open tasks are "
+          "returned — finished work is never re-reported; pass "
+          "include_done=true to also see done/failed tasks. Check "
+          "this before guessing task state from transcripts.",
+          {"include_done": {"type": "boolean",
+                            "description": "Also return done/failed "
+                                           "tasks (default false: "
+                                           "open tasks only)."}},
+          read_only=True),
+    _tool("muse_task_update", "Update a board task",
+          "Record progress on one orchestrator-board task: set its "
+          "status (open, working, waiting_approval, blocked, done, "
+          "failed), attach a note, or record evidence. Closing as "
+          "done or failed requires evidence — quote the proof (a "
+          "result, a link, a test run), not a bare claim; without "
+          "evidence the call is refused. Get task ids from muse_board.",
+          {"task_id": {"type": "string",
+                       "description": "Task id from muse_board."},
+           "status": {"type": "string",
+                      "enum": ["open", "working", "waiting_approval",
+                               "blocked", "done", "failed"],
+                      "description": "New task status."},
+           "evidence": {"type": "string",
+                        "description": "Proof for done/failed "
+                                       "(required to close); may "
+                                       "also be recorded early."},
+           "note": {"type": "string",
+                    "description": "Short progress note."}},
+          required=("task_id",)),
 ]
 
 _SECRET_KEYS = ("cookie", "token", "password", "secret", "authorization",
@@ -290,17 +331,59 @@ class ToolError(Exception):
     pass
 
 
+def _demo_board(board_cls):
+    """A minimal in-memory board for `muse mcp --demo`: one goal with
+    an open task and a done one, so muse_board's open-only default is
+    visible. Never touches the real board file or muse.ai."""
+    board = board_cls(path=None)
+    goal = board.add_goal(
+        "Demo goal", "Show how the orchestrator board tracks work",
+        done_criteria="Open task closed with evidence",
+        orchestrator_account="personal")
+    board.set_orchestrator("personal")
+    board.add_task(goal["id"], "work", "demo-session-work",
+                   "Draft the demo summary")
+    done = board.add_task(goal["id"], "research", "demo-session-research",
+                          "Collect the demo numbers")
+    board.close_task(done["id"], "Numbers collected in the demo chat",
+                     status="done")
+    return board
+
+
 class McpServer:
     """Tools over a bridge Supervisor; transport-agnostic and testable."""
 
     def __init__(self, supervisor, poll_seconds=2.0, clock=time.monotonic,
-                 sleep=time.sleep, wall=time.time):
+                 sleep=time.sleep, wall=time.time, board=None):
         self.sup = supervisor
         self.poll_seconds = poll_seconds
         self.clock = clock
         self.sleep = sleep
         self.wall = wall
+        # Injected board (tests, embedding); None means the real board
+        # under the CLI config dir, or a seeded in-memory one in demo.
+        self._injected_board = board
+        self._demo_board = None
         self._tools = {t["name"]: t for t in TOOLS}
+
+    def _board(self):
+        """The orchestrator board; imported lazily to avoid a cycle
+        (orchestrator imports the bridge, the bridge imports the CLI).
+
+        A fresh Board per call for real accounts: the board file is
+        shared with the CLI and the watchdog, so a cached copy would
+        go stale and could overwrite their updates. The demo board is
+        in-memory and must persist across calls, so it is cached.
+        """
+        if self._injected_board is not None:
+            return self._injected_board
+        from .orchestrator import Board
+        if getattr(self.sup, "demo", False) is True:
+            if self._demo_board is None:
+                self._demo_board = _demo_board(Board)
+            return self._demo_board
+        from . import cli
+        return Board(cli.CONFIG_DIR)
 
     # -- account / chat resolution -------------------------------------
 
@@ -660,6 +743,93 @@ class McpServer:
                             else "unlimited" if usage else
                             f"error: {r.get('error')}"))
         return {"usage": rows}, "\n".join(lines) or "No accounts."
+
+    def _t_board(self, args):
+        include_done = args.get("include_done", False)
+        if not isinstance(include_done, bool):
+            raise ToolError("'include_done' must be a boolean")
+        board = self._board()
+        public = board.public()
+        goals = board.list_goals()
+        # Open tasks only by default: a finished task must never be
+        # re-reported (or nudged) just because it is still on record.
+        tasks = board.list_tasks(open_only=not include_done)
+        inbox = board.list_inbox(unresolved_only=True)
+        open_tasks = [t for t in tasks
+                      if t.get("status") not in ("done", "failed")]
+        lines = [
+            f"Board {'PAUSED (kill switch on)' if public.get('paused') else 'running'}; "
+            f"orchestrator: {public.get('orchestrator_account') or 'not set'}; "
+            f"{len(goals)} goal(s), {len(open_tasks)} open task(s), "
+            f"{len(inbox)} unresolved inbox item(s)."]
+        for goal in goals:
+            mine = [t for t in open_tasks
+                    if t.get("goal_id") == goal.get("id")]
+            lines.append(f"- goal {goal.get('id')} [{goal.get('status')}] "
+                         f"{goal.get('title')}: {len(mine)} open task(s)")
+            for task in mine:
+                lines.append(
+                    f"  - task {task.get('id')} [{task.get('status')}] "
+                    f"{task.get('title')} "
+                    f"({task.get('account_id')}/{task.get('session_id')})")
+        if not goals:
+            lines.append("No goals yet; add one with "
+                         "`muse orchestrate goal add`.")
+        return ({"paused": bool(public.get("paused")),
+                 "orchestrator_account":
+                     public.get("orchestrator_account"),
+                 "orchestrator_session_id":
+                     public.get("orchestrator_session_id"),
+                 "goals": goals, "tasks": tasks, "inbox": inbox},
+                "\n".join(lines))
+
+    def _t_task_update(self, args):
+        task_id = args["task_id"]
+        if not isinstance(task_id, str) or not task_id.strip():
+            raise ToolError("'task_id' must be a task id from muse_board")
+        task_id = task_id.strip()
+        status = args.get("status")
+        if status is not None and status not in (
+                "open", "working", "waiting_approval", "blocked",
+                "done", "failed"):
+            raise ToolError("'status' must be one of: open, working, "
+                            "waiting_approval, blocked, done, failed")
+        evidence = args.get("evidence")
+        note = args.get("note")
+        for key, value in (("evidence", evidence), ("note", note)):
+            if value is not None and not isinstance(value, str):
+                raise ToolError(f"'{key}' must be a string")
+        if status is None and evidence is None and note is None:
+            raise ToolError("nothing to update: pass status, evidence "
+                            "and/or note")
+        board = self._board()
+        if status in ("done", "failed"):
+            if not evidence or not evidence.strip():
+                raise ToolError(
+                    f"closing task {task_id} as {status} requires "
+                    "evidence: quote the proof (a result, a link, a "
+                    "test run), not a bare claim")
+            task = board.close_task(task_id, evidence.strip(),
+                                    status=status)
+            if note is not None:
+                task = board.update_task(task_id, note=note) or task
+        else:
+            fields = {}
+            if status is not None:
+                fields["status"] = status
+            if evidence is not None:
+                fields["evidence"] = evidence
+            if note is not None:
+                fields["note"] = note
+            task = board.update_task(task_id, **fields)
+        task = task or board.get_task(task_id)
+        summary = (f"Task {task.get('id')} [{task.get('status')}] "
+                   f"{task.get('title')}")
+        if task.get("evidence"):
+            summary += f"\nEvidence: {task['evidence']}"
+        if task.get("note"):
+            summary += f"\nNote: {task['note']}"
+        return {"task": task}, summary
 
     # -- JSON-RPC -------------------------------------------------------
 

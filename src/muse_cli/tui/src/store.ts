@@ -12,12 +12,16 @@ import type {
   MailMessage,
   MailThread,
   Message,
+  OrchestratorBoard,
   Session,
   Task,
   TaskRun,
 } from "./protocol"
 
-export type View = "chat" | "feed" | "goals" | "ideas" | "tasks" | "mail" | "files"
+export type View = "chat" | "feed" | "goals" | "ideas" | "tasks" | "mail" | "files" | "orchestrator"
+
+/** The three Orchestrator regions Tab cycles through. */
+export type OrchRegion = "goals" | "workers" | "needs"
 
 export const VIEWS: { id: View; label: string; icon: string; hint: string }[] = [
   { id: "chat", label: "Chat", icon: "▱", hint: "Talk with your Muse" },
@@ -27,6 +31,7 @@ export const VIEWS: { id: View; label: string; icon: string; hint: string }[] = 
   { id: "tasks", label: "Tasks", icon: "◷", hint: "Reminders and recurring jobs" },
   { id: "mail", label: "Mail", icon: "@", hint: "Muse Mail inbox" },
   { id: "files", label: "Files", icon: "▤", hint: "Images and files in this chat" },
+  { id: "orchestrator", label: "Orchestrator", icon: "⬡", hint: "Goals, workers and what needs you" },
 ]
 
 // `off`: the account doesn't have this feature, so retrying won't help.
@@ -133,6 +138,10 @@ export type State = {
   mail: Loadable<{ mailbox: any; threads: MailThread[] }>
   mailThread: Loadable<MailMessage[]> & { id?: string }
   files: Loadable<ChatFile[]>
+  /** Fleet board; global, not per account, so snapshots leave it alone. */
+  orchestrator: Loadable<OrchestratorBoard>
+  orchRegion: OrchRegion
+  orchIndex: Record<OrchRegion, number>
   selected: Record<View, number>
   syncBusy: boolean
 }
@@ -191,7 +200,10 @@ export function initialState(): State {
     mail: { status: "idle" },
     mailThread: { status: "idle" },
     files: { status: "idle" },
-    selected: { chat: 0, feed: 0, goals: 0, ideas: 0, tasks: 0, mail: 0, files: 0 },
+    orchestrator: { status: "idle" },
+    orchRegion: "goals",
+    orchIndex: { goals: 0, workers: 0, needs: 0 },
+    selected: { chat: 0, feed: 0, goals: 0, ideas: 0, tasks: 0, mail: 0, files: 0, orchestrator: 0 },
     syncBusy: false,
   }
 }

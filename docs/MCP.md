@@ -5,7 +5,9 @@ server over stdio. Point a coding agent at it — Claude Code, Codex, Cursor,
 OpenCode, or any MCP client — and that agent can manage **every** muse.ai
 account you have registered: see accounts and chats, send messages as you,
 wait for and read replies, decide approvals, and check usage. You stop
-relaying messages account by account; the coding agent does it.
+relaying messages account by account; the coding agent does it. It can
+also read and update the orchestrator board (`muse_board`,
+`muse_task_update`) — see [docs/ORCHESTRATOR.md](ORCHESTRATOR.md).
 
 ```bash
 muse mcp          # real accounts (auto-imports Chrome profiles on start)
@@ -67,6 +69,16 @@ Chat arguments accept a `session_id` from `muse_chats`, a chat title, or
 | `muse_approvals` | Pending permission approvals, one account or all. |
 | `muse_approval_decide` | `approve` / `deny` one approval (least-privilege option first: one-time allow beats a permanent scope). |
 | `muse_usage` | Plan usage/quota per account (percent used, `null` = unlimited, reset time). |
+| `muse_board` | The orchestrator board: `paused` (kill switch), `orchestrator_account`, goals, tasks and the unresolved inbox. Tasks are pinned to one worker account + side-chat session; **open tasks only** by default (`include_done: true` also returns done/failed). Read-only. |
+| `muse_task_update` | Update one board task: `status` (`open`/`working`/`waiting_approval`/`blocked`/`done`/`failed`), `note`, `evidence`. Closing as done/failed **requires evidence** and is refused without it. |
+
+For multi-account goals the board is the source of truth, not any
+transcript: the server instructions tell the connected agent to check
+`muse_board` before guessing task state, and to close tasks only with
+evidence via `muse_task_update`. Finished tasks are hidden by default
+so they are never re-reported. With `--demo`, the board is a seeded
+in-memory one (one goal, one open and one done task); the real board
+file is never touched. Full design: [docs/ORCHESTRATOR.md](ORCHESTRATOR.md).
 
 Account rows in `muse_status`/`muse_accounts` carry the bridge's
 working/status fields: `working` (bool; `thinking` is its alias),

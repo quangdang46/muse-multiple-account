@@ -213,6 +213,7 @@ export const PANEL_HINTS: Record<Exclude<View, "chat">, [string, string][]> = {
   tasks: [["↵", "Details"], ["p", "Pause / resume"]],
   mail: [["↵", "Open thread"], ["Esc", "Close"]],
   files: [["↵", "Download"]],
+  orchestrator: [["Tab", "Region"], ["↵", "Action"], ["P", "Pause all"]],
 }
 
 const OFF_HINT: Partial<Record<Exclude<View, "chat">, string>> = {
@@ -226,6 +227,7 @@ const EMPTY: Record<Exclude<View, "chat">, string> = {
   tasks: "No scheduled tasks. Ask your Muse to remind you of something.",
   mail: "No Muse Mail yet.",
   files: "No files in this chat yet. Ask your Muse to make an image.",
+  orchestrator: "No orchestrated goals yet.",
 }
 
 function Card(props: { selected: boolean; id: string; children: ReactNode; onClick?: () => void; accent?: string; dense?: boolean }) {

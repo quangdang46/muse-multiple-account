@@ -952,7 +952,8 @@ export const HELP: [string, [string, string][]][] = [
       ["/auto-approve", "off|safe|all per account (t in /accounts); money, delete, send, credentials and destructive actions always ask"],
       ["/ + ↑↓ Tab", "slash menu completes commands and their arguments (policies, account names); Enter fills, Esc closes"],
       ["right-click", "that menu belongs to your terminal, not muse-cli"],
-      ["Alt+1…7", "Chat, Feed, Goals, Ideas, Tasks, Mail, Files"],
+      ["Alt+1…8", "Chat, Feed, Goals, Ideas, Tasks, Mail, Files, Orchestrator"],
+      ["Ctrl+O", "Orchestrator tab (goals, workers, needs-you); again for Chat"],
       ["Tab", "switch between the chat list and the main pane"],
       ["Ctrl+N", "new side chat"],
       ["Ctrl+B", "show or hide the chat list"],
@@ -1000,6 +1001,17 @@ export const HELP: [string, [string, string][]][] = [
       ["n  r  p", "new, rename, pin or unpin"],
       ["a  Del", "archive, delete"],
       ["Ctrl+Z", "undo an archive, right after"],
+    ],
+  ],
+  [
+    "Orchestrator",
+    [
+      ["Tab  ←→", "switch region: Goals, Workers, Needs you"],
+      ["↑↓ ↵", "move; Enter pauses/resumes a goal, nudges a task, opens a worker's chat, approves"],
+      ["p  P", "pause/resume goal · pause/resume everything (kill switch)"],
+      ["a  d", "Needs you: approve / deny the selected approval"],
+      ["n  x", "nudge a task or inbox item · resolve inbox / close task"],
+      ["r", "refresh the board (it also refreshes every 10 s here)"],
     ],
   ],
   [

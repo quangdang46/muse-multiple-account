@@ -207,6 +207,77 @@ export type Approval = {
   options: ApprovalOption[]
 }
 
+/** Orchestrator board (bridge `orchestrate_board`): goals the fleet is
+ *  pursuing, the per-account tasks under them, and what needs the user.
+ *  Timestamps may be epoch s/ms or ISO strings depending on the bridge. */
+export type OrchGoalStatus = "pursuing" | "paused" | "achieved" | "unmet" | "budget_limited"
+export type OrchTaskStatus = "open" | "working" | "waiting_approval" | "blocked" | "done" | "failed"
+export type OrchTime = string | number | null
+
+export type OrchGoal = {
+  id: string
+  title: string
+  objective?: string | null
+  done_criteria?: string | null
+  status: OrchGoalStatus
+  budget?: { max_nudges?: number | null; max_rounds?: number | null; max_minutes?: number | null; quota_percent?: number | null } | null
+  usage?: { nudges?: number | null; rounds?: number | null; started_at?: OrchTime } | null
+  orchestrator_account?: string | null
+  created_at?: OrchTime
+  updated_at?: OrchTime
+  closed_at?: OrchTime
+  close_reason?: string | null
+}
+
+export type OrchTask = {
+  id: string
+  goal_id: string
+  account_id?: string | null
+  session_id?: string | null
+  title: string
+  status: OrchTaskStatus
+  evidence?: string | null
+  note?: string | null
+  nudge_count?: number | null
+  last_nudge_at?: OrchTime
+  last_activity_at?: OrchTime
+  last_seen_seq?: number | null
+  created_at?: OrchTime
+  updated_at?: OrchTime
+  closed_at?: OrchTime
+}
+
+export type OrchInboxItem = {
+  id: string
+  kind: string
+  text: string
+  goal_id?: string | null
+  task_id?: string | null
+  account_id?: string | null
+  approval_id?: string | null
+  created_at?: OrchTime
+  resolved_at?: OrchTime
+}
+
+export type OrchestratorBoard = {
+  paused: boolean
+  orchestrator_account?: string | null
+  orchestrator_session_id?: string | null
+  goals: OrchGoal[]
+  tasks: OrchTask[]
+  inbox: OrchInboxItem[]
+}
+
+export type OrchAction = "pause_goal" | "resume_goal" | "pause_all" | "resume_all" | "resolve_inbox" | "nudge_task" | "close_task"
+export type OrchActionParams = {
+  action: OrchAction
+  goal_id?: string
+  task_id?: string
+  inbox_id?: string
+  evidence?: string
+  text?: string
+}
+
 export type Events = {
   ready: { version: string; demo: boolean; bridge_path?: string }
   connection: { account_id?: string; state: ConnectionState; detail?: string }
@@ -283,6 +354,8 @@ export type Methods = {
   files: [A & { limit?: number }, { files: ChatFile[] }]
   download: [A & { path: string; dir?: string }, { rows: { path: string; file?: string; bytes?: number; error?: string; skipped?: string }[] }]
   image_preview: [A & { path: string }, { data: string; mime: string; bytes: number }]
+  orchestrate_board: [{}, { board: OrchestratorBoard; accounts: Account[] }]
+  orchestrate_action: [OrchActionParams, { ok: boolean; board: OrchestratorBoard }]
   approvals: [A, { pending: Approval[] }]
   approval_decide: [A & { id: string; decision: string; revision?: number | null; scope?: string | null }, { ok: boolean }]
   dictation_start: [A & { recording_id: string }, { starting: boolean }]

@@ -11,6 +11,7 @@ import { Kbd } from "./components/common"
 import { Composer, type ComposerHandle } from "./components/Composer"
 import { Header } from "./components/Header"
 import { ApprovalBar, Approvals, Confirm, CopyMode, Detail, Help, ConnectPrompt, Palette, Prompt, QuoteMode, Toasts, AccountsOverview } from "./components/Overlays"
+import { ORCH_REGIONS, Orchestrator, orchEnter, orchRows } from "./components/Orchestrator"
 import { MAIL_SPLIT, PANEL_HINTS, Panel, feedDetail, feedMeta, goalDetail, ideaDetail, panelItems, runDetail, taskName } from "./components/Panels"
 import { SIDEBAR_WIDTH, Sidebar } from "./components/Sidebar"
 import { Splash } from "./components/Splash"
@@ -54,7 +55,7 @@ function StatusBar(props: { width: number; inlineSend: boolean; aligned: boolean
       ) : null}
       {approvals ? <Kbd k="F2" label={tiny ? "" : plural(approvals, "approval")} dim /> : null}
       <Kbd k="Ctrl+K" label={tiny || (panel && props.width < 70) ? "Palette" : "Command palette"} dim />
-      {props.width >= SIDEBAR_MIN ? <Kbd k="Tab" label={focus === "sidebar" ? "Back" : "Chats"} dim /> : null}
+      {props.width >= SIDEBAR_MIN ? <Kbd k="Tab" label={focus === "sidebar" ? "Back" : view === "orchestrator" ? "Region" : "Chats"} dim /> : null}
       <Kbd k="F1" label={tiny ? "" : "Help"} dim />
     </box>
   )
@@ -334,6 +335,54 @@ export function App() {
     return panelAction(name)
   }
 
+  function orchKey(name: string, shift: boolean): boolean {
+    const s = store.get()
+    const rows = orchRows(s)
+    const region = s.orchRegion
+    const list = rows[region]
+    const cur = Math.min(s.orchIndex[region], Math.max(0, list.length - 1))
+    const set = (i: number) => store.set({ orchIndex: { ...s.orchIndex, [region]: Math.max(0, Math.min(list.length - 1, i)) } })
+    const cycle = (d: number) => {
+      const at = ORCH_REGIONS.indexOf(region)
+      store.set({ orchRegion: ORCH_REGIONS[(at + d + ORCH_REGIONS.length) % ORCH_REGIONS.length]! })
+      return true
+    }
+    if (name === "tab") return cycle(shift ? -1 : 1)
+    if (name === "right" || name === "l") return cycle(1)
+    if (name === "left" || name === "h") return cycle(-1)
+    if (name === "up" || name === "k") return set(cur - 1), true
+    if (name === "down" || name === "j") return set(cur + 1), true
+    if (name === "home" || name === "g") return set(0), true
+    if (name === "end") return set(list.length - 1), true
+    if (name === "pageup") return set(cur - 5), true
+    if (name === "pagedown") return set(cur + 5), true
+    if (name === "r") return void ctl.loadOrchestrator(), true
+    if (name === "p" && shift) {
+      const paused = s.orchestrator.data?.paused
+      void ctl.orchAction({ action: paused ? "resume_all" : "pause_all" },
+        paused ? "Orchestration resumed" : "Orchestration paused")
+      return true
+    }
+    const row = list[cur]
+    if (!row) return false
+    if (name === "return" || name === "space") return orchEnter(ctl, row), true
+    if (name === "p" && row.kind === "goal") return orchEnter(ctl, row), true
+    if (name === "a" && row.kind === "approval") return void ctl.orchDecide(row.approval, true), true
+    if (name === "d" && row.kind === "approval") return void ctl.orchDecide(row.approval, false), true
+    if (name === "n" && (row.kind === "task" || row.kind === "inbox")) return orchEnter(ctl, row), true
+    if (name === "x" && row.kind === "inbox")
+      return void ctl.orchAction({ action: "resolve_inbox", inbox_id: row.item.id }, "Marked resolved"), true
+    if (name === "x" && row.kind === "task" && row.task.status !== "done" && row.task.status !== "failed") {
+      const task = row.task
+      ctl.setOverlay({ kind: "confirm", title: "Close this task?",
+        body: `“${task.title}” stops being tracked for “${row.goal.title}”.`,
+        confirm: "Close task", danger: true,
+        run: () => void ctl.orchAction({ action: "close_task", task_id: task.id }, `Closed “${task.title}”`) })
+      return true
+    }
+    return false
+  }
+
   useKeyboard((key) => {
     if (key.defaultPrevented || key.eventType === "release") return
     const s = store.get()
@@ -393,6 +442,7 @@ export function App() {
       if (account) return done(), void ctl.switchAccount(account.id)
     }
     if (key.ctrl && (name === "k" || name === "p")) return done(), ctl.setOverlay({ kind: "palette", query: "" })
+    if (key.ctrl && name === "o") return done(), ctl.go(s.view === "orchestrator" ? "chat" : "orchestrator")
     if (key.ctrl && name === "n") return done(), ctl.setOverlay({ kind: "prompt", title: "New chat", placeholder: "What's it about?", initial: "", action: "new_chat" })
     if (key.ctrl && name === "b") return done(), store.set({ sidebarOpen: !docked, sidebarPeek: false })
     if (key.ctrl && name === "z" && ctl.canUndo()) return done(), void ctl.undoArchive()
@@ -421,10 +471,14 @@ export function App() {
     }
     if (name === "f1") return done(), ctl.setOverlay({ kind: "help" })
     if (name === "f2" && s.approvals.length) return done(), ctl.setOverlay({ kind: "approvals" })
-    const digit = /^[1-7]$/.test(name) ? Number(name) : 0
+    const digit = /^[1-9]$/.test(name) && Number(name) <= VIEWS.length ? Number(name) : 0
     if (digit && (key.meta || key.option || s.focus !== "composer")) return done(), ctl.go(VIEWS[digit - 1]!.id)
     // Tab completes a slash command; the composer handles that itself.
     if (name === "tab" && s.focus === "composer" && composer.current?.menuOpen()) return
+    if (name === "tab" && !key.ctrl && s.view === "orchestrator" && s.focus === "list") {
+      done()
+      return void orchKey("tab", key.shift)
+    }
     if (name === "tab" && !key.ctrl) {
       done()
       if (s.focus === "sidebar") return store.set({ focus: s.view === "chat" ? "composer" : "list" })
@@ -455,7 +509,7 @@ export function App() {
         return ctl.go("chat")
       }
       if (name === "?" || (key.shift && name === "/")) return done(), ctl.setOverlay({ kind: "help" })
-      if (listKey(name)) return done()
+      if (s.view === "orchestrator" ? orchKey(name, key.shift) : listKey(name)) return done()
     }
   })
 
@@ -478,6 +532,8 @@ export function App() {
                 <ApprovalBar width={chatWidth} inset={chatInset} />
                 <Composer key={activeAccountId} ref={composer} width={mainWidth} inset={chatInset} compact={compact} inlineSend={inlineSend} focused={focus === "composer" && !overlay} />
               </>
+            ) : view === "orchestrator" ? (
+              <Orchestrator width={mainWidth - 4} />
             ) : (
               <Panel view={view} width={mainWidth - 4} />
             )}

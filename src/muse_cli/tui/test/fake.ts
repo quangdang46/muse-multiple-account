@@ -21,6 +21,8 @@ export type FakeOptions = {
   syncFails?: string
   /** Chrome profiles hold an extra muse.ai login to import (default true). */
   chromeImport?: boolean
+  /** orchestrate_board fails, like a bridge without the feature. */
+  orchFails?: boolean
 }
 
 const now = Date.now()
@@ -75,6 +77,60 @@ export function createFakeTransport(opts: FakeOptions = {}): Transport & { sent:
     msg(211, "assistant", "Work main chat: the sprint board is green.", 19),
   ]
   byAccount.work!.messages["s-sprint"] = [msg(220, "assistant", "Sprint board updated.", 10)]
+
+  // Orchestrator board seed: every goal/task status, plus inbox items.
+  const board: any = {
+    paused: false,
+    orchestrator_account: "personal",
+    orchestrator_session_id: null,
+    goals: [
+      { id: "og1", title: "Ship the release", objective: "Get v2 out the door", done_criteria: "Release tagged and notes posted",
+        status: "pursuing", budget: { max_nudges: 12, max_rounds: 6, max_minutes: 240, quota_percent: 80 },
+        usage: { nudges: 3, rounds: 2, started_at: now - 42 * min }, orchestrator_account: "personal",
+        created_at: now - 60 * min, updated_at: now - 2 * min, closed_at: null, close_reason: null },
+      { id: "og2", title: "Clean the inbox", objective: "Zero unread", done_criteria: "Inbox empty",
+        status: "paused", budget: { max_nudges: 5, max_rounds: 3, max_minutes: 60, quota_percent: 50 },
+        usage: { nudges: 1, rounds: 1, started_at: now - 90 * min }, orchestrator_account: "personal",
+        created_at: now - 120 * min, updated_at: now - 30 * min, closed_at: null, close_reason: null },
+      { id: "og3", title: "Book the venue", objective: "Find a hall", done_criteria: "Contract signed",
+        status: "achieved", budget: { max_nudges: 8, max_rounds: 4, max_minutes: 120, quota_percent: 60 },
+        usage: { nudges: 2, rounds: 2, started_at: now - 300 * min }, orchestrator_account: "personal",
+        created_at: now - 400 * min, updated_at: now - 200 * min, closed_at: now - 200 * min, close_reason: "done" },
+      { id: "og4", title: "Research competitors", objective: "Survey the market", done_criteria: "Report written",
+        status: "budget_limited", budget: { max_nudges: 4, max_rounds: 2, max_minutes: 45, quota_percent: 40 },
+        usage: { nudges: 4, rounds: 2, started_at: now - 50 * min }, orchestrator_account: "personal",
+        created_at: now - 80 * min, updated_at: now - 5 * min, closed_at: null, close_reason: null },
+    ],
+    tasks: [
+      { id: "ot1", goal_id: "og1", account_id: "research", session_id: "s-rel", title: "Draft release notes",
+        status: "working", evidence: null, note: null, nudge_count: 1, last_nudge_at: now - 10 * min,
+        last_activity_at: now - min, last_seen_seq: 42, created_at: now - 40 * min, updated_at: now - min, closed_at: null },
+      { id: "ot2", goal_id: "og1", account_id: "work", session_id: null, title: "Post the announcement",
+        status: "waiting_approval", evidence: null, note: null, nudge_count: 0, last_nudge_at: null,
+        last_activity_at: now - 3 * min, last_seen_seq: 7, created_at: now - 35 * min, updated_at: now - 3 * min, closed_at: null },
+      { id: "ot3", goal_id: "og1", account_id: "personal", session_id: null, title: "Tag the build",
+        status: "open", evidence: null, note: null, nudge_count: 0, last_nudge_at: null,
+        last_activity_at: null, last_seen_seq: null, created_at: now - 30 * min, updated_at: now - 30 * min, closed_at: null },
+      { id: "ot4", goal_id: "og2", account_id: "work", session_id: null, title: "Archive old threads",
+        status: "blocked", evidence: null, note: "Waiting on a label decision", nudge_count: 2, last_nudge_at: now - 20 * min,
+        last_activity_at: now - 25 * min, last_seen_seq: 3, created_at: now - 90 * min, updated_at: now - 25 * min, closed_at: null },
+      { id: "ot5", goal_id: "og3", account_id: "personal", session_id: null, title: "Sign the contract",
+        status: "done", evidence: "Signed copy in Drive", note: null, nudge_count: 0, last_nudge_at: null,
+        last_activity_at: now - 200 * min, last_seen_seq: 9, created_at: now - 300 * min, updated_at: now - 200 * min, closed_at: now - 200 * min },
+      { id: "ot6", goal_id: "og4", account_id: "research", session_id: null, title: "Scrape pricing pages",
+        status: "failed", evidence: null, note: "Site blocked the crawler", nudge_count: 3, last_nudge_at: now - 15 * min,
+        last_activity_at: now - 12 * min, last_seen_seq: 5, created_at: now - 70 * min, updated_at: now - 12 * min, closed_at: now - 12 * min },
+    ],
+    inbox: [
+      { id: "oi1", kind: "ask_user", text: "Which label scheme should archiving use?", goal_id: "og2",
+        task_id: "ot4", account_id: "work", approval_id: null, created_at: now - 4 * min, resolved_at: null },
+      { id: "oi2", kind: "idle", text: "Research went quiet on release notes", goal_id: "og1",
+        task_id: "ot1", account_id: "research", approval_id: null, created_at: now - 8 * min, resolved_at: null },
+      { id: "oi3", kind: "done", text: "Venue booked", goal_id: "og3", task_id: "ot5",
+        account_id: "personal", approval_id: null, created_at: now - 200 * min, resolved_at: now - 190 * min },
+    ],
+  }
+  const boardCopy = () => JSON.parse(JSON.stringify(board))
   let accountId = "personal"
   const data = () => byAccount[accountId] ?? byAccount.personal!
   const activeByAccount: Record<string, string | null> = { personal: null, work: null }
@@ -369,6 +425,32 @@ export function createFakeTransport(opts: FakeOptions = {}): Transport & { sent:
         recordingId = null
         setTimeout(() => emit({ event: "dictation", data: { recording_id, state: "done", text: "Hello from dictation." } }), delay)
         return { stopping: true }
+      }
+
+      case "orchestrate_board": {
+        if (opts.orchFails) throw { kind: "bad_request", message: "unknown method orchestrate_board" }
+        return { board: boardCopy(), accounts }
+      }
+      case "orchestrate_action": {
+        const goal = board.goals.find((g: any) => g.id === params.goal_id)
+        const task = board.tasks.find((t: any) => t.id === params.task_id)
+        const item = board.inbox.find((i: any) => i.id === params.inbox_id)
+        switch (params.action) {
+          case "pause_goal": if (goal) { goal.status = "paused"; goal.updated_at = Date.now() } break
+          case "resume_goal": if (goal) { goal.status = "pursuing"; goal.updated_at = Date.now() } break
+          case "pause_all": board.paused = true; break
+          case "resume_all": board.paused = false; break
+          case "resolve_inbox": if (item) item.resolved_at = Date.now(); break
+          case "nudge_task":
+            if (task) { task.nudge_count = (task.nudge_count ?? 0) + 1; task.last_nudge_at = Date.now()
+              if (task.status === "open" || task.status === "blocked") task.status = "working" }
+            break
+          case "close_task":
+            if (task) { task.status = "done"; task.evidence = params.evidence ?? "Closed by you"; task.closed_at = Date.now() }
+            break
+          default: throw { kind: "bad_request", message: `unknown action ${params.action}` }
+        }
+        return { ok: true, board: boardCopy() }
       }
       case "approvals":
         return { pending: approvals() }

@@ -55,7 +55,7 @@ class DemoMcpTest(unittest.TestCase):
             "muse_status", "muse_accounts", "muse_sync_chrome",
             "muse_chats", "muse_history", "muse_send", "muse_wait_reply",
             "muse_new_chat", "muse_approvals", "muse_approval_decide",
-            "muse_usage"])
+            "muse_usage", "muse_board", "muse_task_update"])
         for tool in tools:
             self.assertEqual(tool["inputSchema"]["type"], "object")
             self.assertFalse(tool["inputSchema"]["additionalProperties"])
