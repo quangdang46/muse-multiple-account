@@ -48,6 +48,7 @@ export type Account = {
   working?: boolean
   /** Epoch ms when the current stretch of work began; null when idle. */
   working_since?: number | null
+  status_seq?: number
   /** Epoch ms of the last sign of life from this account. */
   last_activity_at?: number | null
   activity?: AccountActivity
@@ -228,6 +229,7 @@ export type Events = {
     approvals?: number
     pending_approvals?: number
     unread?: number
+    status_seq?: number
   }
   auto_approved: { account_id?: string; id: string; action?: string; title?: string; risk?: string; policy?: string }
   dictation: { account_id?: string; recording_id: string } & (

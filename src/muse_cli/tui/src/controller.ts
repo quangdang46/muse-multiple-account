@@ -185,6 +185,20 @@ export class Controller {
       accounts: accounts.map((a) => {
         const old = s.accounts.find((x) => x.id === a.id)
         const merged: Account = { ...old, ...a, active: a.id === (activeId ?? s.activeAccountId) }
+        // A row snapshot computed before the last account_status event
+        // must not turn the spinner back off (or on): status_seq only
+        // rises, so an older row keeps the event's status fields.
+        if (old && a.status_seq !== undefined && old.status_seq !== undefined &&
+            a.status_seq < old.status_seq) {
+          Object.assign(merged, {
+            connection: old.connection, working: old.working,
+            thinking: old.thinking, working_since: old.working_since,
+            activity: old.activity, activity_label: old.activity_label,
+            approvals: old.approvals, pending_approvals: old.pending_approvals,
+            unread: old.unread, last_activity_at: old.last_activity_at,
+            status_seq: old.status_seq,
+          })
+        }
         // Keep the two approval counts in step whichever one arrived.
         const pending = a.pending_approvals ?? a.approvals
         if (pending !== undefined) merged.approvals = merged.pending_approvals = pending
@@ -289,10 +303,13 @@ export class Controller {
   private applyAccountStatus(d: Events["account_status"]) {
     const row = this.accountRow(d.account_id)
     if (!row) return
+    if (d.status_seq !== undefined && row.status_seq !== undefined &&
+        d.status_seq < row.status_seq) return   // stale snapshot
     const now = Date.now()
     const pending = d.pending_approvals ?? d.approvals ?? row.pending_approvals ?? row.approvals ?? 0
     const connection = d.connection ?? row.connection
     const patch: Partial<Account> = { last_activity_at: d.last_activity_at ?? row.last_activity_at ?? now }
+    if (d.status_seq !== undefined) patch.status_seq = d.status_seq
     if (d.connection) {
       patch.connection = d.connection
       if (d.connection === "online") patch.status = "signed_in"

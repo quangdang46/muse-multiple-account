@@ -74,7 +74,7 @@ chat / feed / goals / ideas / sessions / ...
   `title`, `pinned`, `archived`, `created_at_ms`, `updated_at_ms`,
   `unread_count`, `snippet` and `status`. `status: "active"` is the
   session lifecycle on every row, not agent work. The bridge polls it
-  (8 s focused / 16 s background per account) as the account-wide index:
+  (every 3 s per account, background included) as the account-wide index:
   a changed `updated_at_ms`/`snippet`/`status` triggers a `chat.history`
   probe of that chat to look for a draft, an active card, or an
   unanswered user message, so work in a chat other than the open one
@@ -96,6 +96,20 @@ chat / feed / goals / ideas / sessions / ...
   as live events, just a `sessions.updated` snippet. `send` therefore polls
   history instead of watching the stream. The `chat.stream` response stream
   itself carries only the send echo, then ends.
+- The web app's realtime "⌘ is working" is **`agent.status`** on that same
+  `chat.subscribe` stream: `payload.activity_code: "working"` with
+  `activity_text: "is working"`, later a non-working code (e.g. `"idle"`).
+  `task.status` (`payload.status: "running"` → a terminal status),
+  `sessions.updated`, and `approvals.snapshot` ride the same subscription.
+  The bridge keeps one persistent subscription per account (no
+  `session_id`, `after_stream_seq`/`after_chat_event_seq` cursors,
+  resubscribe with backoff when the server ends the stream — its
+  `requestTimeoutMs` is 30 s) and lights the account row from
+  `agent.status`/`task.status` as the event lands. Whether
+  `agent.status` also fires for side-chat work is not proven; threaded
+  work still surfaces via `sessions.updated` (immediate probe) plus the
+  3 s `sessions.list` poll, so worst-case spinner latency there is a few
+  seconds rather than instant.
 - `/api/session` can return 200 `{"status":"unavailable",
   "vm_resolution_issue":{"kind":"retryable"}}` while the VM restarts. The
   client raises a clean error (not KeyError); retry, or wake a known VM id
@@ -108,9 +122,12 @@ chat / feed / goals / ideas / sessions / ...
   the user echo past the baseline before any resend; unverifiable sends
   ask the user to check the transcript instead of duplicating.
 - Concurrent `_read_frame` calls from two threads split frames and corrupt
-  the stateful Noise decrypt (fatal BAD_DECRYPT). `Gateway` serializes
-  receives with a lock as a backstop, but callers must still keep exactly
-  one frame consumer at a time (`send` makes sequential unary calls only).
+  the stateful Noise decrypt (fatal BAD_DECRYPT). Exactly one thread — the
+  gateway's reader loop — ever receives/decrypts; it dispatches each
+  `ServiceFrame` to the queue registered for its `stream_id`, so unary
+  requests and the persistent `chat.subscribe` multiplex over the one
+  socket (the web client's model). Frames for unknown streams are
+  dropped; a reader failure fails every pending stream.
 - **Agent files** (`sandbox://workspace/<p>` in `payload.data.videos[]` /
   `images[]` / `fallback_text`): each entry carries `mime`, `byte_len` and
   `variants.original = https://<vm>.metaaivm.com/media/raw/workspace/<p>`.

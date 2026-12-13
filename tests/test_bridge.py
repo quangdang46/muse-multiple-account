@@ -561,7 +561,8 @@ class PollingTest(unittest.TestCase):
         self.advance(8)
         self.advance(8)
         self.assertEqual(self.messages(), [3])
-        self.assertTrue(self.events[-1][1]["message"]["push"])
+        message = [d for n, d in self.events if n == "message"][0]
+        self.assertTrue(message["message"]["push"])
 
     def test_main_chat_keeps_its_name(self):
         res = self.b.dispatch("open", {"session_id": None, "title": "About the weather"})
@@ -571,26 +572,24 @@ class PollingTest(unittest.TestCase):
     def test_idle_poll_is_slow(self):
         polls = lambda: sum(1 for m, _ in self.gw.calls if m == "chat.history")
         before = polls()
-        self.advance(4)
+        self.advance(2)
         self.assertEqual(polls(), before)
-        self.advance(4)
+        self.advance(2)   # idle_poll: 4 s focused
         self.assertEqual(polls(), before + 1)
 
     def test_draft_then_final(self):
         self.gw.events.append(ev(3, status=None, text="Hel"))
-        self.advance(8)
-        self.advance(8)
+        self.advance(4)   # idle cadence finds the draft
         self.gw.events[-1] = ev(3, status=None, text="Hello wor")
-        self.advance(8)
+        self.advance(2)   # working cadence re-reads it
         self.gw.events[-1] = ev(3, text="Hello world")
-        self.advance(8)
+        self.advance(2)
         self.assertEqual([n for n in names(self.events) if n != "unread"],
                          ["draft", "account_status", "draft", "message",
-                          "account_status", "account_status"])
+                          "account_status"])
         statuses = [d for n, d in self.events if n == "account_status"]
         self.assertEqual([d["activity"] for d in statuses],
-                         ["working", "idle", "idle"])
-        self.assertEqual(statuses[-1]["unread"], 2)
+                         ["working", "idle"])
         final = [d for n, d in self.events if n == "message"][0]
         self.assertEqual(final["message"]["text"], "Hello world")
 
@@ -669,18 +668,18 @@ class PollingTest(unittest.TestCase):
         self.assertEqual(self.events[-2], ("idle", {"session_id": None, "replied": True}))
         self.assertEqual(self.events[-1][1]["activity"], "idle")
 
-    def test_unread_every_30s(self):
-        for _ in range(8):
+    def test_unread_every_15s(self):
+        for _ in range(4):
             self.advance(4)
         unread = [d for n, d in self.events if n == "unread"]
         self.assertEqual(unread, [{"unread_count": 2}])
 
     def test_three_failures_go_offline_then_reconnect(self):
         self.gw.fail = GatewayError(500, "boom")
-        self.advance(8)
-        self.advance(8)
+        self.advance(4)
+        self.advance(4)
         self.assertNotIn("connection", names(self.events))
-        self.advance(8)
+        self.advance(4)
         self.assertEqual(self.events[-2][1]["state"], "offline")
         self.assertEqual(self.events[-1][1]["activity"], "offline")
         self.gw.fail = None
@@ -788,11 +787,11 @@ class AccountStatusTest(unittest.TestCase):
             self.assertEqual(row["last_activity_at"], 1_800_000_000_000)
             events.clear()
             # Polling the same draft neither re-emits draft nor status.
-            clock.t += 8
+            clock.t += 2   # working cadence
             b.tick()
             self.assertEqual(events, [])
             gw.events[-1] = ev(2, text="done", at=started + 1000)
-            clock.t += 8
+            clock.t += 2
             b.tick()
             self.assertEqual(names(events), ["message", "account_status"])
             self.assertFalse(events[-1][1]["working"])
@@ -927,14 +926,14 @@ class AccountStatusTest(unittest.TestCase):
         b.dispatch("open", {"session_id": None})
         events.clear()
         gw.events.append(ev(3, status=None, text=""))
-        clock.t += 16   # background idle poll
+        clock.t += 8   # background idle poll (4 s focused, doubled)
         b.tick()
         self.assertTrue(b.account_row()["working"])
         self.assertEqual([d["working"] for d in self.statuses(events)], [True])
         self.assertNotIn("draft", names(events))   # nothing to draw yet
         events.clear()
         gw.events[-1] = ev(3, text="answer")
-        clock.t += 16
+        clock.t += 2   # working cadence, background or not
         b.tick()
         self.assertFalse(b.account_row()["working"])
         self.assertEqual(b.account_row()["activity"], "idle")
@@ -955,7 +954,7 @@ class AccountStatusTest(unittest.TestCase):
             events.clear()
             gw.events.append(ev(3, role="user", text="do the long thing",
                                 at=int(now * 1000) - 5_000))
-            clock.t += 8
+            clock.t += 4   # idle cadence finds the external turn
             b.tick()
             row = b.account_row()
             self.assertTrue(row["working"])
@@ -963,7 +962,7 @@ class AccountStatusTest(unittest.TestCase):
             self.assertEqual([d["working"] for d in self.statuses(events)],
                              [True])
             gw.events.append(ev(4, text="finished", at=int(now * 1000)))
-            clock.t += 8
+            clock.t += 2   # working cadence sees the final reply
             b.tick()
             self.assertFalse(b.account_row()["working"])
             self.assertEqual([d["working"] for d in self.statuses(events)],
@@ -1034,11 +1033,12 @@ class AccountStatusTest(unittest.TestCase):
             self.assertFalse(b.account_row()["working"])
             self.assertEqual([d["working"] for d in self.statuses(events)],
                              [True, False])
-            # Cadence: 8 s focused, 16 s background.
-            self.assertEqual(bridge.SESSIONS_POLL, 8)
-            self.assertEqual(b.interval("sessions_poll"), 16)
+            # Cadence: 3 s for every account, background included — the
+            # account-wide fallback that bounds side-chat latency.
+            self.assertEqual(bridge.SESSIONS_POLL, 3)
+            self.assertEqual(b.interval("sessions_poll"), 3)
             b.background = False
-            self.assertEqual(b.interval("sessions_poll"), 8)
+            self.assertEqual(b.interval("sessions_poll"), 3)
 
     def test_probe_grace_when_evidence_slides_out_of_window(self):
         now = [1_800_000_000.0]
@@ -2057,6 +2057,8 @@ class ApprovalTest(unittest.TestCase):
                     b.drop_gw()
                     b.reconnect_at = clock.t + 10
                 sentinel_calls = gw.calls[:]
+                # Isolate expiry from the other pollers due by then.
+                b.next_sessions = b.next_poll = b.next_unread = clock.t + 60
                 clock.t += 3
                 wall.return_value += 3
                 b.tick()
@@ -2359,3 +2361,97 @@ class TransientClassificationTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class LiveSubscriptionTest(unittest.TestCase):
+    """chat.subscribe agent.status/task.status: the web "is working"."""
+
+    class LiveGW(FakeGW):
+        def __init__(self):
+            super().__init__()
+            self.sub_calls = []
+            self.on_record = None
+            self.subscribed = threading.Event()
+            self.return_first = False
+
+        def subscribe_records(self, method, body=None, on_record=None,
+                              stop_event=None):
+            self.sub_calls.append((method, body))
+            self.on_record = on_record
+            self.subscribed.set()
+            if self.return_first and len(self.sub_calls) == 1:
+                return   # server ended the stream; bridge resubscribes
+            stop_event.wait(10)
+
+    def make_live(self):
+        gw = self.LiveGW()
+        b, gw, clock, events = make(gw)
+        b.gw()
+        self.assertTrue(gw.subscribed.wait(5))
+        events.clear()
+        return b, gw, clock, events
+
+    def statuses(self, events):
+        return [d for n, d in events if n == "account_status"]
+
+    def test_agent_status_working_then_idle_is_immediate(self):
+        b, gw, clock, events = self.make_live()
+        try:
+            self.assertEqual(gw.sub_calls[0][0], "chat.subscribe")
+            self.assertNotIn("session_id", gw.sub_calls[0][1])
+            gw.on_record({"event": "agent.status", "seq": 41,
+                          "payload": {"activity_code": "working",
+                                      "activity_text": "is working"}})
+            # No poll/tick needed: the event alone lights the spinner.
+            self.assertEqual([d["working"] for d in self.statuses(events)],
+                             [True])
+            self.assertTrue(b.account_row()["working"])
+            self.assertEqual(b.account_row()["activity"], "working")
+            gw.on_record({"event": "agent.status", "seq": 42,
+                          "payload": {"activity_code": "idle"}})
+            self.assertEqual([d["working"] for d in self.statuses(events)],
+                             [True, False])
+            seqs = [d["status_seq"] for d in self.statuses(events)]
+            self.assertEqual(seqs, sorted(seqs))
+            self.assertEqual(len(set(seqs)), len(seqs))
+        finally:
+            b.drop_gw()
+
+    def test_task_status_and_poll_triggers(self):
+        b, gw, clock, events = self.make_live()
+        try:
+            gw.on_record({"event": "task.status",
+                          "payload": {"status": "running"}})
+            self.assertTrue(b.account_row()["working"])
+            gw.on_record({"event": "task.status",
+                          "payload": {"status": "completed"}})
+            self.assertFalse(b.account_row()["working"])
+            b.next_sessions = b.next_approvals = clock.t + 60
+            gw.on_record({"event": "sessions.updated",
+                          "payload": {"action": "activity"}})
+            self.assertLessEqual(b.next_sessions, clock.t)
+            gw.on_record({"event": "approvals.snapshot", "payload": {}})
+            self.assertLessEqual(b.next_approvals, clock.t)
+        finally:
+            b.drop_gw()
+
+    def test_resubscribes_with_cursors_after_stream_ends(self):
+        gw = self.LiveGW()
+        gw.return_first = True
+        b, gw, clock, events = make(gw)
+        try:
+            b.gw()
+            deadline = time.time() + 5
+            while len(gw.sub_calls) < 2 and time.time() < deadline:
+                time.sleep(0.02)
+            self.assertEqual(len(gw.sub_calls), 2)
+            self.assertIn("after_stream_seq", gw.sub_calls[1][1])
+            self.assertIn("after_chat_event_seq", gw.sub_calls[1][1])
+        finally:
+            b.drop_gw()
+
+    def test_gateway_without_subscription_still_works(self):
+        b, gw, clock, events = make()   # FakeGW has no subscribe_records
+        b.gw()
+        self.assertEqual(b.state[0], "online")
+        self.assertFalse(b.account_row()["working"])

@@ -36,19 +36,24 @@ def _reload_media():
         importlib.reload(ice_tcp)
 
 SEND_POLL = 1      # seconds between history reads from `send` until `idle`
-IDLE_POLL = 8      # seconds between history reads otherwise
-UNREAD_POLL = 30   # seconds between unread-count reads while online
-# sessions.list is the only account-wide signal: work can run in a chat
-# other than the one the tracker polls (started on web/phone/MCP, or a
-# side chat). 8 s focused / 16 s background (interval() doubles it) is
-# one small call per account gateway; a history probe follows only for
-# sessions whose updated_at/snippet/status changed (see poll_sessions).
-SESSIONS_POLL = 8  # seconds between sessions.list reads while online
-# shortcut: 5 s matches the app's approval latency; egress.approvals is large,
-# upgrade to a snapshot subscription or adaptive poll if bandwidth matters.
-APPROVAL_POLL = 5  # seconds between sentinel approval reads while online
+WORKING_POLL = 2   # tracked-chat history cadence while it is working
+IDLE_POLL = 4      # tracked-chat history cadence while idle (focused;
+                   # background doubles it, see interval())
+UNREAD_POLL = 15   # seconds between unread-count reads while online
+# The realtime signal is chat.subscribe: agent.status activity_code
+# "working" (the web app's "is working"), task.status, sessions.updated
+# and approvals.snapshot arrive as they happen on the multiplexed
+# gateway socket. sessions.list remains the account-wide fallback for
+# work the subscription does not name (side chats): 3 s for every
+# account, focused or background, is one small call per gateway, and a
+# history probe follows only for sessions whose fingerprint changed.
+SESSIONS_POLL = 3  # seconds between sessions.list reads while online
+# approvals.snapshot pushes trigger an immediate read; this poll is the
+# fallback when the subscription is down. egress.approvals is large, so
+# background accounts read it at half this cadence.
+APPROVAL_POLL = 3  # seconds between sentinel approval reads while online
 POLL_LIMIT = 40    # events per poll; a tool/card burst can pass 20 in 16 s
-WORKING_REPROBE = 30    # re-read a working non-tracked chat this often (s),
+WORKING_REPROBE = 3     # re-read a working non-tracked chat this often (s),
                         # in case sessions.list stops changing before it ends
 WORKING_GRACE_MS = 120_000       # keep working this long after the last
                                  # draft/card evidence if the newest user
@@ -1128,6 +1133,7 @@ class Backend:
     unread_poll = UNREAD_POLL
     sessions_poll = SESSIONS_POLL
     approval_poll = APPROVAL_POLL
+    working_poll = WORKING_POLL
     quiet = QUIET
     wait = WAIT
     demo = False
@@ -1182,9 +1188,25 @@ class Backend:
         # worker thread polls. _activity_at_ms is wall-clock epoch ms,
         # unlike last_activity above (monotonic, for keepalive).
         self._status_lock = threading.Lock()
+        self._status_emit_lock = threading.Lock()
+        self._status_seq = 0
         self._working_since_ms = None
         self._activity_at_ms = None
         self._status_snapshot = None
+        # Live chat.subscribe state (agent.status/task.status): the same
+        # signal behind the web app's "is working". Guarded by
+        # _status_lock; the subscription thread writes, status readers
+        # (worker + request threads) read.
+        self._live_agent_working = False
+        self._live_task_running = False
+        self._live_since_ms = None
+        self._live_connected = False
+        self._live_disconnected_at = 0.0   # clock() when the stream died
+        self._sub_thread = None
+        self._sub_stop = None
+        self._sub_gateway = None
+        self._sub_generation = 0
+        self._sub_failures = 0
 
     # -- state the plain chat shares (overridden by the demo) ---------------
     def load_state(self):
@@ -1207,11 +1229,18 @@ class Backend:
             browser=browser, profile=profile, account_target=self.account_id))
 
     def interval(self, name):
-        """Poll cadence; background accounts poll slower, sends stay fast."""
+        """Poll cadence; background accounts poll slower, sends stay fast.
+
+        sessions_poll is exempt from the background slowdown: it is the
+        account-wide working index, and 3 s for every account is what
+        keeps a side-chat turn's spinner latency under ~5 s even when
+        the live subscription misses it.
+        """
         base = getattr(self, name)
-        if not self.background or name == "send_poll":
+        if not self.background or name in ("send_poll", "working_poll",
+                                           "sessions_poll"):
             return base
-        return base * (4 if name == "approval_poll" else 2)
+        return base * 2
 
     def download_dir(self):
         return os.path.expanduser(DOWNLOADS)
@@ -1266,6 +1295,20 @@ class Backend:
         now_ms = _now_ms()
         states = self._work_states(now_ms)
         working_states = [s for s in states if s.get("working")]
+        # Live subscription evidence (agent.status/task.status). Trusted
+        # while the stream is up; after it drops, only for a short grace
+        # so a dead subscription cannot spin the row forever — the poll
+        # evidence above then decides.
+        with self._status_lock:
+            live = bool(self._live_agent_working or self._live_task_running)
+            live_fresh = live and (self._live_connected or
+                                   self.clock() - self._live_disconnected_at <= 15)
+            live_since = self._live_since_ms if live_fresh else None
+            status_seq = self._status_seq
+        if live_fresh:
+            working_states.append({"working": True, "since_ms": live_since,
+                                   "card_activity": None, "card_at_ms": None,
+                                   "last_activity_at_ms": None})
         working = bool(working_states)
         # Newest explicit card activity names the work; a status-less
         # card only does so in scan/work_state when it is that chat's
@@ -1320,6 +1363,7 @@ class Backend:
             "pending_approvals": pending,
             "approvals": pending,
             "unread": self.unread_count,
+            "status_seq": status_seq,
         }
 
     def _refresh_account_status(self):
@@ -1327,18 +1371,191 @@ class Backend:
 
         last_activity_at is deliberately not part of the snapshot: draft
         text growing every poll must not spam the app. The row (accounts
-        method) always carries the fresh value.
+        method) always carries the fresh value. Compute+emit are
+        serialized and each emitted snapshot carries a rising
+        status_seq, so a subscription-thread update and a poll update
+        can never reach the app out of order (the app also drops rows
+        whose status_seq is older than the last event it applied).
         """
-        status = self._account_status()
-        snapshot = tuple(status[key] for key in (
-            "connection", "working", "thinking", "working_since",
-            "activity", "pending_approvals", "approvals", "unread"))
+        with self._status_emit_lock:
+            status = self._account_status()
+            snapshot = tuple(status[key] for key in (
+                "connection", "working", "thinking", "working_since",
+                "activity", "pending_approvals", "approvals", "unread"))
+            with self._status_lock:
+                if snapshot == self._status_snapshot:
+                    return False
+                self._status_snapshot = snapshot
+                self._status_seq += 1
+                status["status_seq"] = self._status_seq
+            self.emit("account_status", status)
+            return True
+
+    # -- live subscription (chat.subscribe) ---------------------------------
+    # The web app's "⌘ is working" is agent.status activity_code
+    # "working" on this stream, alongside task.status, sessions.updated
+    # and approvals.snapshot. One persistent subscription per account on
+    # the same multiplexed gateway socket gives near-realtime spinner
+    # on/off; the adaptive polls remain the fallback for side chats and
+    # for whenever the stream is down. No session_id is sent: like the
+    # web client's main subscription, this is the account-level feed
+    # (main-chat deltas plus account signals); threaded work still
+    # surfaces through sessions.updated + the 3 s sessions poll.
+    _SUB_CAPABILITIES = ["hotel_results", "chat_cancel", "delta_stream",
+                         "custom_reactions",
+                         "custom_reactions_facebook_thumbs_up_v1",
+                         "voice_reply_captions", "voice_user_live_transcript"]
+
+    def _start_subscription(self, gw):
+        if self.demo or not hasattr(gw, "subscribe_records"):
+            return
         with self._status_lock:
-            if snapshot == self._status_snapshot:
-                return False
-            self._status_snapshot = snapshot
-        self.emit("account_status", status)
-        return True
+            if self._sub_gateway is gw and self._sub_thread is not None \
+                    and self._sub_thread.is_alive():
+                return
+            self._sub_generation += 1
+            generation = self._sub_generation
+            stop = threading.Event()
+            self._sub_stop = stop
+            self._sub_gateway = gw
+            thread = threading.Thread(
+                target=self._subscription_loop, args=(gw, generation, stop),
+                name=f"muse-subscribe-{self.account_id}", daemon=True)
+            self._sub_thread = thread
+        thread.start()
+
+    def _stop_subscription(self):
+        with self._status_lock:
+            self._sub_generation += 1
+            if self._sub_stop is not None:
+                self._sub_stop.set()
+            self._sub_stop = None
+            self._sub_gateway = None
+            self._live_connected = False
+            self._live_disconnected_at = self.clock()
+            self._live_agent_working = False
+            self._live_task_running = False
+            self._live_since_ms = None
+
+    def _subscription_current(self, gw, generation, stop):
+        return (not stop.is_set() and generation == self._sub_generation
+                and self._gw is gw)
+
+    def _subscription_loop(self, gw, generation, stop):
+        cursors = {"stream": 0, "chat": 0}
+        backoff = 1
+        while self._subscription_current(gw, generation, stop):
+            clean_end = False
+            try:
+                gw.subscribe_records(
+                    "chat.subscribe",
+                    body={"after_stream_seq": cursors["stream"],
+                          "after_chat_event_seq": cursors["chat"],
+                          "capabilities": list(self._SUB_CAPABILITIES)},
+                    on_record=lambda rec: self._live_record(
+                        rec, gw, generation, stop, cursors),
+                    stop_event=stop)
+                # Server ended the stream (its requestTimeoutMs is 30 s,
+                # so this is routine): resubscribe from the cursors.
+                clean_end = True
+                backoff = 1
+            except BaseException as e:
+                if not self._subscription_current(gw, generation, stop):
+                    return
+                with self._status_lock:
+                    self._sub_failures += 1
+                    failures = self._sub_failures
+                if failures == 1:
+                    log_exception(
+                        f"live subscription failed for {self.account_id} "
+                        "(poll fallback stays on)", e)
+                if getattr(gw, "dead", False):
+                    # Wake the worker so it redials and a fresh gateway
+                    # gets a fresh subscription.
+                    now = self.clock()
+                    self.next_poll = min(self.next_poll, now)
+                    self.next_sessions = min(self.next_sessions, now)
+                    return
+            with self._status_lock:
+                self._live_connected = False
+                self._live_disconnected_at = self.clock()
+            self._refresh_account_status()
+            if stop.wait(0.1 if clean_end else backoff):
+                return
+            if not clean_end:
+                backoff = min(backoff * 2, 15)
+
+    def _live_record(self, rec, gw, generation, stop, cursors):
+        if not self._subscription_current(gw, generation, stop):
+            return
+        payload = rec.get("payload") if isinstance(rec.get("payload"), dict) else {}
+        for key, fields in (("stream", ("seq", "stream_seq")),
+                            ("chat", ("chat_event_seq",))):
+            for field in fields:
+                for src in (rec, payload):
+                    value = src.get(field)
+                    if isinstance(value, (int, float)) and not isinstance(value, bool):
+                        cursors[key] = max(cursors[key], int(value))
+        name = str(rec.get("event") or rec.get("event_name")
+                   or rec.get("type") or "")
+        ts_ms = _valid_ms(rec.get("ts_ms") or payload.get("ts_ms")
+                          or rec.get("occurred_at_ms"))
+        now = self.clock()
+        with self._status_lock:
+            self._live_connected = True
+            self._sub_failures = 0
+        if name == "agent.status":
+            code = _norm_status(payload.get("activity_code")
+                                or payload.get("status"))
+            text = str(payload.get("activity_text") or "").lower()
+            with self._status_lock:
+                if code == "working" or "is working" in text:
+                    if not self._live_agent_working:
+                        self._live_since_ms = ts_ms or _now_ms()
+                    self._live_agent_working = True
+                elif code:
+                    self._live_agent_working = False
+                    if not self._live_task_running:
+                        self._live_since_ms = None
+            self._note_activity(ts_ms)
+            if code == "working":
+                # Confirm with history/sessions promptly; the spinner
+                # itself lights from this event alone.
+                self.next_poll = min(self.next_poll, now)
+                self.next_sessions = min(self.next_sessions, now + 1)
+            self._refresh_account_status()
+        elif name == "task.status":
+            status = _norm_status(payload.get("status"))
+            with self._status_lock:
+                if status == "running" or _is_active_status(status):
+                    if not self._live_task_running:
+                        self._live_since_ms = self._live_since_ms or ts_ms or _now_ms()
+                    self._live_task_running = True
+                elif status:
+                    self._live_task_running = False
+                    if not self._live_agent_working:
+                        self._live_since_ms = None
+            self._note_activity(ts_ms)
+            self.next_poll = min(self.next_poll, now)
+            self._refresh_account_status()
+        elif name == "sessions.updated":
+            # Work may have started in a side chat: probe account-wide
+            # on the next worker tick (<=1 s) instead of the 3 s poll.
+            self.next_sessions = min(self.next_sessions, now)
+            self._note_activity(ts_ms)
+        elif name == "approvals.snapshot":
+            self.next_approvals = min(self.next_approvals, now)
+            self._note_activity(ts_ms)
+        elif name.startswith("delta.") or name.startswith("message."):
+            self.next_poll = min(self.next_poll, now)
+            if name != "delta.message_done":
+                with self._status_lock:
+                    if not self._live_agent_working:
+                        self._live_since_ms = self._live_since_ms or ts_ms or _now_ms()
+                    self._live_agent_working = True
+                self._refresh_account_status()
+        elif name in ("res", "subscribed") or payload.get("subscribed"):
+            self._refresh_account_status()
 
     # -- connection --------------------------------------------------------
     def set_state(self, state, detail=None):
@@ -1374,15 +1591,17 @@ class Backend:
             # First sessions probe soon (catch work already in flight at
             # startup), staggered by account so seven accounts connecting
             # at once do not all list sessions in the same second.
-            stagger = sum(self.account_id.encode()) % 8
-            self.next_sessions = now + 1 + stagger
-            self.next_approvals = now + (8 if self.background else 2)
+            stagger = (sum(self.account_id.encode()) % 30) / 10
+            self.next_sessions = now + 0.2 + stagger
+            self.next_approvals = now + (2 if self.background else 1)
             self.approval_failures = 0
             self.note_health("signed_in", vm_id=self._gw.vm_id)
             self.set_state("online")
+            self._start_subscription(self._gw)
         return self._gw
 
     def drop_gw(self):
+        self._stop_subscription()
         if self._gw is not None:
             try:
                 self._gw.close()
@@ -1522,6 +1741,14 @@ class Backend:
         self.cache_history(t.session_id, events)
         t.update(events, self.clock())
         self._refresh_account_status()
+        if not t.sending:
+            # Adaptive: a working tracked chat is re-read every 2 s so
+            # the spinner drops within ~2 s of the final reply even if
+            # the live idle event is missed; idle relaxes to 4/8 s.
+            working = t.work_state()["working"] or self._live_agent_working \
+                or self._live_task_running
+            self.next_poll = self.clock() + (
+                self.working_poll if working else self.interval("idle_poll"))
 
     def fetch_approvals(self):
         # A hung sentinel must not block the single worker thread for the route's 30 s.
@@ -1631,8 +1858,8 @@ class Backend:
     # The tracker polls one chat; work in any other chat (side chat, or a
     # turn started on web/phone/MCP in a chat this app is not showing)
     # was invisible, so every account row read idle. sessions.list is
-    # the account-wide index: poll it at sessions_poll cadence (8 s
-    # focused, 16 s background) and probe history only for chats that
+    # the account-wide index: poll it every sessions_poll (3 s, every
+    # account) and probe history only for chats that
     # look active. Unread stays on chat.unread_count: per-session
     # unread_count sums are not proven to be the same total.
     def poll_sessions(self):
@@ -1685,6 +1912,18 @@ class Backend:
                 or status in ("busy", "generating")
             reprobe = known.get("working") and self.clock() \
                 - (known.get("probed_at") or 0) >= WORKING_REPROBE
+            if status_working:
+                # Explicit working-ish session status is evidence on its
+                # own, even if the history probe below fails.
+                with self._status_lock:
+                    prev = self._session_work.get(sid) or {}
+                    self._session_work[sid] = {
+                        **prev, "working": True, "answered": False,
+                        "since_ms": prev.get("since_ms") or updated or now_ms,
+                        "grace_until_ms": now_ms + WORKING_GRACE_MS,
+                        "last_activity_at_ms": updated or prev.get(
+                            "last_activity_at_ms"),
+                        "probed_at": prev.get("probed_at") or 0}
             if changed or first_recent or status_working or reprobe:
                 suspects.append((updated, sid, row))
         # Chats that vanished (deleted/archived) stop counting as work.
@@ -2025,6 +2264,7 @@ class Backend:
             "last_activity_at": status["last_activity_at"],
             "activity": status["activity"],
             "activity_label": status["activity_label"],
+            "status_seq": status["status_seq"],
             "auto_approve": self.auto_approve,
             "active": not self.background})
         return row

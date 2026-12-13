@@ -349,6 +349,7 @@ class Gateway:
         self._send_lock = threading.Lock()
         self._recv_lock = threading.Lock()
         self._chunks = {}   # chunk_id -> {chunk_index: payload}, guarded by _recv_lock
+        self._mux_state = None
 
     # -- low-level framing -------------------------------------------------
     def _send_envelope(self, service_id, frame_bytes):
@@ -363,22 +364,107 @@ class Gateway:
                 self.dead = True
                 raise TransientError() from None
 
-    def _read_frame(self, deadline=None):
+    def _mux(self):
+        """Multiplex state, created lazily for test-constructed gateways."""
+        state = getattr(self, "_mux_state", None)
+        if state is None:
+            state = {"lock": threading.Lock(), "streams": {},
+                     "reader": None, "closed": False, "error": None}
+            self._mux_state = state
+        return state
+
+    def _register_stream(self, sid):
+        state = self._mux()
+        q = queue_mod.Queue()
+        with state["lock"]:
+            if state["closed"]:
+                raise TransientError()
+            if state["error"] is not None:
+                raise state["error"]
+            state["streams"][sid] = q
+        return q
+
+    def _unregister_stream(self, sid):
+        state = self._mux()
+        with state["lock"]:
+            state["streams"].pop(sid, None)
+
+    def _fail_streams(self, err):
+        state = self._mux()
+        with state["lock"]:
+            queues = list(state["streams"].values())
+            state["streams"].clear()
+            if state["error"] is None and not state["closed"]:
+                state["error"] = err
+        for q in queues:
+            q.put(err)
+
+    def _ensure_reader(self):
+        """Start the one frame consumer; it dispatches by stream_id.
+
+        This is what lets a long-lived chat.subscribe coexist with unary
+        requests on the same Noise socket, the way the web client (and
+        muse-ai-connector) multiplex streams. Exactly one thread ever
+        decrypts, so Noise state cannot be split across consumers.
+        """
+        state = self._mux()
+        with state["lock"]:
+            if state["closed"]:
+                raise TransientError()
+            if state["error"] is not None:
+                raise state["error"]
+            reader = state["reader"]
+            if reader is not None and reader.is_alive():
+                return
+            reader = threading.Thread(target=self._reader_loop,
+                                      name="muse-gateway-reader", daemon=True)
+            state["reader"] = reader
+        reader.start()
+
+    def _reader_loop(self):
+        state = self._mux()
+        while not state["closed"]:
+            try:
+                sf = self._read_frame(idle_timeout=1)
+            except WebSocketTimeout:
+                continue
+            except BaseException as e:
+                if not state["closed"]:
+                    self.dead = True
+                    self._fail_streams(
+                        e if isinstance(e, Exception) else TransientError())
+                return
+            with state["lock"]:
+                q = state["streams"].get(sf.stream_id)
+            if q is not None:
+                q.put(sf)
+            # Unknown stream: a late frame for a timed-out/cancelled
+            # request, or a server push we did not subscribe to. Drop it
+            # rather than misrouting it into another call.
+
+    def _read_frame(self, deadline=None, idle_timeout=None):
         # Serialized so two threads can never interleave ws.recv / Noise
         # decrypt (which corrupts the transport state -> BAD_DECRYPT).
-        # Callers must still avoid *logical* races: only one thread should
-        # be consuming frames at a time, or responses get misrouted.
+        # In normal operation only _reader_loop calls this.
+        if not hasattr(self, "_recv_lock"):
+            self._recv_lock = threading.Lock()
+            self._chunks = {}
         with self._recv_lock:
             # A reply bigger than one Noise message (65535 bytes) arrives as
             # several transport frames sharing a chunk_id; only the joined
             # payload is a ServiceResponse. Keep reading until it is whole.
             while True:
-                remaining = None if deadline is None else deadline - time.monotonic()
-                if remaining is not None and remaining <= 0:
-                    raise TimeoutError("gateway response timed out")
+                if deadline is not None:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise TimeoutError("gateway response timed out")
+                else:
+                    remaining = idle_timeout
                 try:
                     data, _flags = self.ws.recv(timeout=remaining)
                 except WebSocketTimeout:
+                    if deadline is None and idle_timeout is not None:
+                        raise
                     self.dead = True
                     raise TimeoutError("gateway response timed out") from None
                 except CurlError:
@@ -439,13 +525,34 @@ class Gateway:
             h2 = req.headers.add()
             h2.key = "content-type"
             h2.value = "application/json"
-        frame = ServiceFrame(stream_id=self.stream)
+        state = self._mux()
+        with state["lock"]:
+            sid = self.stream
+            self.stream += 1
+        frame = ServiceFrame(stream_id=sid)
         frame.request.CopyFrom(req)
-        sid = self.stream
-        self.stream += 1
-        self._send_envelope(SERVICE_IDS.get(route.get("service", "daemon"), 0),
-                            frame.SerializeToString())
+        # Register before sending: the reader may dispatch the first
+        # response frame the instant it arrives. chat.stream is
+        # fire-and-forget (only the send echo comes back, and nobody
+        # reads it), so its frames are dropped unregistered instead of
+        # accumulating in a queue nobody drains.
+        if method != "chat.stream":
+            self._register_stream(sid)
+        try:
+            self._send_envelope(SERVICE_IDS.get(route.get("service", "daemon"), 0),
+                                frame.SerializeToString())
+        except BaseException:
+            self._unregister_stream(sid)
+            raise
         return sid
+
+    def _stream_queue(self, sid):
+        state = self._mux()
+        with state["lock"]:
+            q = state["streams"].get(sid)
+        if q is None:
+            raise TransientError()
+        return q
 
     # -- unary request/response --------------------------------------------
     def _exchange(self, method, path_params, body, query, timeout, route, sink):
@@ -465,6 +572,7 @@ class Gateway:
                 query = merged
             body = None
         sid = self._open(method, path_params, body, query, route=route)
+        q = self._stream_queue(sid)
         status, headers, err, done = None, {}, [], False
         deadline = time.monotonic() + timeout
 
@@ -472,27 +580,35 @@ class Gateway:
             if data:
                 (sink if 200 <= status < 300 else err.append)(data)
 
-        while time.monotonic() < deadline and not done:
-            sf = self._read_frame(deadline=deadline)
-            if sf.stream_id != sid:
-                continue
-            kind = sf.WhichOneof("kind")
-            if kind == "response":
-                status = sf.response.status
-                headers = {h.key.lower(): h.value for h in sf.response.headers}
-                feed(bytes(sf.response.body))
-                done = sf.response.end_body
-            elif kind == "body_chunk" and status is not None:
-                feed(bytes(sf.body_chunk.data))
-                done = sf.body_chunk.end_body
-            elif kind == "reset":
-                raise GatewayError(-1, f"stream reset {sf.reset.code}: {sf.reset.reason}")
+        try:
+            self._ensure_reader()
+            while not done:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError(f"{method} response did not finish within {timeout:.0f}s")
+                try:
+                    sf = q.get(timeout=min(remaining, 0.05))
+                except queue_mod.Empty:
+                    continue
+                if isinstance(sf, BaseException):
+                    raise sf
+                kind = sf.WhichOneof("kind")
+                if kind == "response":
+                    status = sf.response.status
+                    headers = {h.key.lower(): h.value for h in sf.response.headers}
+                    feed(bytes(sf.response.body))
+                    done = sf.response.end_body
+                elif kind == "body_chunk" and status is not None:
+                    feed(bytes(sf.body_chunk.data))
+                    done = sf.body_chunk.end_body
+                elif kind == "reset":
+                    raise GatewayError(-1, f"stream reset {sf.reset.code}: {sf.reset.reason}")
+        finally:
+            self._unregister_stream(sid)
         if status is None:
             raise TimeoutError(f"no response for {method}")
         if status < 200 or status >= 300:
             raise GatewayError(status, b"".join(err)[:500].decode("utf-8", "replace"))
-        if not done:
-            raise TimeoutError(f"{method} response did not finish within {timeout:.0f}s")
         return headers
 
     def request(self, method, path_params=None, body=None, query=None, timeout=None,
@@ -539,6 +655,89 @@ class Gateway:
         return d.get("result", d) if isinstance(d, dict) else d
 
     # -- subscriptions (ndjson event streams) -------------------------------
+    def _consume_subscription(self, sid, on_record=None, max_records=None,
+                              idle_timeout=None, overall_timeout=None,
+                              stop_event=None, collect=True):
+        """Consume one subscription stream; returns raw record bytes.
+
+        Runs on the caller's thread while _reader_loop dispatches frames,
+        so unary requests on other streams proceed concurrently. With no
+        idle/overall timeout this blocks until the stream ends, errors,
+        or stop_event is set (the stream is then unregistered; late
+        frames are dropped by the reader).
+        """
+        q = self._stream_queue(sid)
+        buf, records = b"", []
+        status, err = None, []
+        started = time.monotonic()
+        last_record = started
+        try:
+            self._ensure_reader()
+            while True:
+                if stop_event is not None and stop_event.is_set():
+                    break
+                now = time.monotonic()
+                if overall_timeout is not None and now - started >= overall_timeout:
+                    break
+                if idle_timeout is not None and now - last_record >= idle_timeout:
+                    break
+                if max_records is not None and len(records) >= max_records:
+                    break
+                waits = [0.5]
+                if overall_timeout is not None:
+                    waits.append(max(0.01, overall_timeout - (now - started)))
+                if idle_timeout is not None:
+                    waits.append(max(0.01, idle_timeout - (now - last_record)))
+                try:
+                    sf = q.get(timeout=min(waits))
+                except queue_mod.Empty:
+                    continue
+                if isinstance(sf, BaseException):
+                    raise sf
+                kind = sf.WhichOneof("kind")
+                ended = False
+                if kind == "response":
+                    status = sf.response.status
+                    if sf.response.body:
+                        if 200 <= status < 300:
+                            buf += bytes(sf.response.body)
+                        else:
+                            err.append(bytes(sf.response.body))
+                    ended = sf.response.end_body
+                elif kind == "body_chunk":
+                    if status is not None and not (200 <= status < 300):
+                        err.append(bytes(sf.body_chunk.data))
+                    else:
+                        buf += bytes(sf.body_chunk.data)
+                    ended = sf.body_chunk.end_body
+                elif kind == "reset":
+                    raise GatewayError(-1, f"stream reset {sf.reset.code}: {sf.reset.reason}")
+                while b"\n" in buf:
+                    line, buf = buf.split(b"\n", 1)
+                    if line.strip():
+                        if collect:
+                            records.append(line)
+                        else:
+                            records = [line]   # count only; never accumulate
+                        last_record = time.monotonic()
+                        if on_record:
+                            on_record(line)
+                        if max_records is not None and len(records) >= max_records:
+                            break
+                if ended:
+                    break
+            if buf.strip() and (max_records is None or len(records) < max_records):
+                if collect:
+                    records.append(buf)
+                if on_record:
+                    on_record(buf)
+            if status is not None and not (200 <= status < 300):
+                raise GatewayError(
+                    status, b"".join(err)[:500].decode("utf-8", "replace"))
+            return records
+        finally:
+            self._unregister_stream(sid)
+
     def subscribe_raw(self, method, path_params=None, body=None, query=None,
                       max_records=100, idle_timeout=10, overall_timeout=120,
                       on_record=None):
@@ -548,61 +747,33 @@ class Gateway:
         callers that show events live instead of after the stream ends.
         """
         sid = self._open(method, path_params, body, query)
-        buf, records = b"", []
-        q: queue_mod.Queue = queue_mod.Queue()
-        stop = False
+        return self._consume_subscription(
+            sid, on_record=on_record, max_records=max_records,
+            idle_timeout=idle_timeout, overall_timeout=overall_timeout)
 
-        def reader():
+    def subscribe_records(self, method, path_params=None, body=None, query=None,
+                          on_record=None, stop_event=None):
+        """Block consuming a subscription, calling on_record(dict) live.
+
+        This is the persistent-monitor form: no record/idle/overall caps.
+        It returns when the server ends the stream or stop_event is set,
+        and raises on wire/status errors so the caller can resubscribe
+        with its last seen seq cursors.
+        """
+        sid = self._open(method, path_params, body, query)
+
+        def deliver(line):
+            if on_record is None:
+                return
             try:
-                while not stop:
-                    q.put(self._read_frame())
-            except Exception as e:  # noqa: BLE001
-                q.put(e)
+                record = json.loads(line)
+            except (ValueError, UnicodeDecodeError):
+                return
+            if isinstance(record, dict):
+                on_record(record)
 
-        threading.Thread(target=reader, daemon=True).start()
-        deadline = time.time() + overall_timeout
-        idle = time.time() + idle_timeout
-        try:
-            while time.time() < deadline and len(records) < max_records:
-                try:
-                    sf = q.get(timeout=2)
-                except queue_mod.Empty:
-                    if time.time() > idle:
-                        break
-                    continue
-                if isinstance(sf, Exception):
-                    raise sf
-                if sf.stream_id != sid:
-                    continue
-                idle = time.time() + idle_timeout
-                kind = sf.WhichOneof("kind")
-                if kind == "response":
-                    if sf.response.body:
-                        buf += bytes(sf.response.body)
-                    if sf.response.end_body and not buf:
-                        break
-                elif kind == "body_chunk":
-                    buf += bytes(sf.body_chunk.data)
-                    if sf.body_chunk.end_body:
-                        break
-                elif kind == "reset":
-                    break
-                while b"\n" in buf:
-                    line, buf = buf.split(b"\n", 1)
-                    if line.strip():
-                        records.append(line)
-                        if on_record:
-                            on_record(line)
-                        if len(records) >= max_records:
-                            break
-        finally:
-            nonlocal_stop = True
-            stop = nonlocal_stop
-        if buf.strip():
-            records.append(buf)
-            if on_record:
-                on_record(buf)
-        return records
+        self._consume_subscription(
+            sid, on_record=deliver, stop_event=stop_event, collect=False)
 
     def subscribe_json(self, *a, **kw):
         out = []
@@ -614,6 +785,12 @@ class Gateway:
         return out
 
     def close(self):
+        state = self._mux()
+        with state["lock"]:
+            already = state["closed"]
+            state["closed"] = True
+        if not already:
+            self._fail_streams(TransientError())
         try:
             self.ws.close()
         except Exception:  # noqa: BLE001

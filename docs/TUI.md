@@ -23,8 +23,10 @@ python -m muse_cli.bridge  (muse_cli/bridge.py)  ── owns the Gateway
   its own worker thread, so every account's WebSocket has exactly one
   consumer while accounts connect, poll and send in parallel. A supervisor
   routes each request by its `account_id` param (absent = the focused
-  account) and tags every event with `account_id`. Background accounts poll
-  unread/approvals/idle history at a slower cadence; sends always poll fast.
+  account) and tags every event with `account_id`. Every account keeps a
+  live `chat.subscribe` for realtime working status; background accounts
+  poll unread/approvals/idle history at a slower cadence, sends always
+  poll fast, and `sessions.list` runs every 3 s for all accounts.
   One account signing out or going offline never blocks the others.
   Requests are handled concurrently (one thread per request line, responses
   matched by `id` and may arrive out of order): a minutes-long dedicated
@@ -272,13 +274,13 @@ once and Deny.
 | ------------ | ---- | ---- |
 | `ready`      | `{"version", "demo"}` | first line, before any connection |
 | `connection` | `{"state": "connecting"\|"online"\|"offline"\|"auth_needed", "detail"}` | connection state changes |
-| `account_status` | `{"id", "account_id", "connection", "working", "thinking", "working_since", "last_activity_at", "activity", "activity_label", "pending_approvals", "approvals", "unread"}` | the account's working/activity snapshot changed (connection, working start/end, activity, approvals or unread); deduped, so polls do not spam it |
+| `account_status` | `{"id", "account_id", "connection", "working", "thinking", "working_since", "last_activity_at", "activity", "activity_label", "pending_approvals", "approvals", "unread", "status_seq"}` | the account's working/activity snapshot changed (connection, working start/end, activity, approvals or unread); deduped, so polls do not spam it. `status_seq` only rises per account; the app drops events/rows with an older seq so a stale poll snapshot cannot turn the spinner off |
 | `message`    | `{"session_id", "message": Message}` | a new final message in the active chat (user or assistant), ordered by seq |
 | `draft`      | `{"session_id", "message": Message}` | the assistant's in-progress reply changed (`final: false`) |
 | `thinking`   | `{"session_id", "since_ms"}` | after `send`, until the first reply |
 | `idle`       | `{"session_id", "replied": bool}` | the agent went quiet after a send (10 s after the last reply, or 300 s with no reply) |
-| `unread`     | unread-count payload | every 30 s while online |
-| `approvals`  | `{"pending": [Approval]}` | a pending approval appeared, changed or cleared (polled every 5 s) |
+| `unread`     | unread-count payload | every 15 s while online |
+| `approvals`  | `{"pending": [Approval]}` | a pending approval appeared, changed or cleared (pushed via `approvals.snapshot` trigger, polled every 3 s focused / 6 s background as fallback) |
 | `dictation`  | `{"recording_id", "state": "installing"\|"recording"\|"partial"\|"done"\|"error"}` | the voice extra is being added, first microphone audio, live or final transcript, or failure |
 | `voice_call` | `{"attempt_id", "state": "connecting"\|"installing"\|"active"\|"ended"\|"error", "reason"?, "message"?, "kind"?}` | a call changed state; `ended` and `error` end it. `installing` means the voice extra is being added, and `connecting` follows. `kind` is `"auth"` when the login expired. |
 | `log`        | `{"level", "text"}` | notices worth a toast |
@@ -298,11 +300,16 @@ yet (a turn started on web/phone/MCP, and the silent stretches between
 messages while tools/subagents run; proactive pushes do not answer it,
 and an unanswered message with no session activity for over two hours
 stops counting). Detection: the tracker polls the open chat as below,
-and every account also polls `sessions.list` (8 s focused, 16 s
-background, staggered per account at connect) — a chat whose
-`updated_at_ms`/`snippet`/`status` changed, that was updated in the last
-30 minutes when first seen, or that is already known working (re-probed
-every 30 s) gets a history probe (at most three per poll) whose newest
+The primary signal is realtime: one persistent `chat.subscribe` per
+account delivers `agent.status` (`activity_code: "working"` — the web
+app's "is working") and `task.status` as they happen, and
+`sessions.updated`/`approvals.snapshot` trigger immediate probes. As the
+account-wide fallback every account also polls `sessions.list` (every
+3 s, background included, staggered per account at connect) — a chat
+whose `updated_at_ms`/`snippet`/`status` changed, that was updated in
+the last 30 minutes when first seen, or that is already known working
+(re-probed every 3 s) gets a history probe (at most three per poll)
+whose newest
 events are scanned for draft/card/unanswered evidence. A final reply
 answers the turn and clears working at once; evidence merely sliding
 out of the history window keeps a two-minute grace. `sessions.list`
@@ -318,8 +325,9 @@ tool/browser only when the newest draft/message card actually shows it
 (kind/title/status), then `working`, then `idle`. `unread` is unchanged.
 
 Each account runtime tracks one active chat (`open` for that account). It
-polls that chat's history: every 1 s from `send` until `idle`, otherwise
-every 8 s (16 s in the background), and emits `message` for every final
+polls that chat's history: every 1 s from `send` until `idle`, every
+2 s while that chat is working, otherwise every 4 s (8 s in the
+background), and emits `message` for every final
 message newer than the last one it reported. That covers proactive pushes
 too. A poll failure never kills the loop; three failures in a row emit
 `connection` `offline` and the bridge reconnects with backoff. Every event
