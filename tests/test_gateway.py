@@ -6,6 +6,7 @@ import json
 import os
 import tempfile
 import threading
+import time
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from unittest.mock import MagicMock, patch
@@ -244,6 +245,7 @@ class ResponseDeadlineTest(unittest.TestCase):
             if timeout is None:
                 raise AssertionError("socket wait has no time limit")
             clock[0] += timeout
+            time.sleep(0.01)   # the reader's idle wait, compressed
             raise WebSocketTimeout("no data")
         gw.ws.recv.side_effect = recv
         return gw, clock
@@ -410,3 +412,59 @@ class ExtractRoutesTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class MultiplexTest(unittest.TestCase):
+    def idle_after(self, gw, opens=2):
+        # A real socket blocks (then idle-times-out) once frames run
+        # out; the list side_effect would raise StopIteration instead.
+        frames = list(gw.ws.recv.side_effect)
+        def recv(timeout=None):
+            # A real server cannot answer stream 8 before it is opened;
+            # preloaded mock frames must wait for both opens.
+            while len(getattr(gw, "sent", [])) < opens:
+                time.sleep(0.005)
+            if frames:
+                return frames.pop(0)
+            time.sleep(0.01)
+            raise WebSocketTimeout("idle")
+        gw.ws.recv.side_effect = recv
+        return gw
+
+    def test_subscription_and_unary_request_interleave(self):
+        # The live chat.subscribe (stream 7) must not swallow the unary
+        # response (stream 8), nor the other way round: one reader
+        # thread dispatches frames by stream_id.
+        working = b'{"event":"agent.status","payload":{"activity_code":"working"}}\n'
+        idle = b'{"event":"agent.status","payload":{"activity_code":"idle"}}\n'
+        gw = self.idle_after(sending_gateway([
+            frame_payload(7, "response", b"", status=200),
+            frame_payload(7, "body_chunk", working),
+            frame_payload(8, "response", b'{"ok":true}', end=True),
+            frame_payload(7, "body_chunk", idle, end=True),
+        ]))
+        records = []
+        sub = threading.Thread(
+            target=lambda: gw.subscribe_records(
+                "chat.subscribe", body={}, on_record=records.append),
+            daemon=True)
+        sub.start()
+        deadline = time.time() + 5
+        while not gw.sent and time.time() < deadline:
+            time.sleep(0.005)   # subscription takes stream 7 first
+        self.assertEqual(gw.call_json("identity"), {"ok": True})
+        sub.join(5)
+        self.assertFalse(sub.is_alive())
+        self.assertEqual([r["payload"]["activity_code"] for r in records],
+                         ["working", "idle"])
+        gw.close()
+
+    def test_subscription_error_status_raises(self):
+        gw = self.idle_after(sending_gateway([
+            frame_payload(7, "response", b'{"error":"nope"}', end=True,
+                          status=500),
+        ]), opens=1)
+        with self.assertRaises(GatewayError):
+            gw.subscribe_records("chat.subscribe", body={},
+                                 on_record=lambda rec: None)
+        gw.close()

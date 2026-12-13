@@ -636,6 +636,38 @@ describe("Controller", () => {
     expect(row("personal").working).toBe(false)
   })
 
+  test("stale status_seq snapshots never turn the spinner off", async () => {
+    const fake = createFakeTransport()
+    const store = new Store()
+    const ctl = new Controller(new Bridge(fake), store)
+    await ctl.boot()
+    await until(() => store.get().accounts.some((a) => a.id === "personal"))
+    await Bun.sleep(50)   // let boot's account refreshes land first
+    const row = () => store.get().accounts.find((a) => a.id === "personal")!
+    const since = Date.now() - 5_000
+    fake.emitEvent("account_status", { account_id: "personal", connection: "online",
+      thinking: true, working: true, working_since: since, activity: "working",
+      activity_label: "working", approvals: 0, pending_approvals: 0,
+      unread: 0, status_seq: 5 })
+    await until(() => row().working === true)
+    // An older snapshot arriving late (poll response computed before the
+    // live event) must not win, as event or as an accounts row.
+    fake.emitEvent("account_status", { account_id: "personal", connection: "online",
+      thinking: false, working: false, working_since: null, activity: "idle",
+      activity_label: "idle", approvals: 0, pending_approvals: 0,
+      unread: 0, status_seq: 4 })
+    fake.emitEvent("accounts_updated", { accounts: store.get().accounts.map((a) =>
+      a.id === "personal"
+        ? { ...a, working: false, thinking: false, working_since: null,
+            activity: "idle" as const, activity_label: "idle", status_seq: 4 }
+        : a) })
+    await Bun.sleep(30)
+    expect(row().working).toBe(true)
+    expect(row().activity).toBe("working")
+    expect(row().working_since).toBe(since)
+    expect(row().status_seq).toBe(5)
+  })
+
   test("connection events keep sign-in status; rescan reconnects an expired account", async () => {
     const fake = createFakeTransport()
     const store = new Store()
