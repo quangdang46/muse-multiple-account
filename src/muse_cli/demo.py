@@ -16,6 +16,7 @@ import zlib
 
 from .bridge import Backend, BadRequest, _str, normalize_approvals
 from .gateway import GatewayError
+from .orchestrator import Board
 
 MAIN = "demo-main"
 
@@ -863,3 +864,53 @@ class DemoBackend(Backend):
         # No microphone or media engine in the demo: the call just connects.
         time.sleep(0.4)
         return _DemoCall()
+
+
+def demo_board():
+    """In-memory orchestrator board seed for --demo, every state shown."""
+    board = Board(path=None)
+    board.set_orchestrator("personal", "demo-orchestrator")
+    now = board.now_ms()
+
+    goal = board.add_goal(
+        "Ship the Q4 launch plan",
+        "Get the Q4 launch plan reviewed, priced, and ready to send.",
+        done_criteria="Pricing signed off and the launch email drafted.",
+        orchestrator_account="personal")
+    working = board.add_task(goal["id"], "research", "demo-q4",
+                             "Draft the pricing section")
+    board.record_nudge(working["id"])
+    board.update_task(working["id"], status="working",
+                      last_activity_at=now - 4 * MINUTE)
+    done = board.add_task(goal["id"], "work", "demo-sprint",
+                          "Collect client follow-ups")
+    board.close_task(done["id"],
+                     "Follow-up list posted in the Sprint board chat.")
+    board.data["goals"][0]["usage"].update(rounds=3)
+
+    goal = board.add_goal(
+        "Plan the Lisbon trip",
+        "Book flights and a Chiado guesthouse for early October.",
+        done_criteria="Flights held and guesthouse shortlist confirmed.",
+        orchestrator_account="personal")
+    waiting = board.add_task(goal["id"], "work", "demo-lisbon",
+                             "Hold the Friday flight")
+    board.update_task(waiting["id"], status="waiting_approval",
+                      last_activity_at=now - 12 * MINUTE)
+    idle = board.add_task(goal["id"], "research", "demo-guesthouse",
+                          "Compare Chiado guesthouses")
+    board.update_task(idle["id"], status="open",
+                      last_activity_at=now - 2 * HOUR)
+    board.data["goals"][1]["usage"].update(rounds=1, nudges=1)
+
+    board.add_inbox(
+        "approval", "Approval needs your decision: hold the Friday flight "
+        "(payment).", goal_id=goal["id"], task_id=waiting["id"],
+        account_id="work", approval_id="demo-approval-1")
+    board.add_inbox(
+        "idle", "Worker idle for 2h on 'Compare Chiado guesthouses'.",
+        goal_id=goal["id"], task_id=idle["id"], account_id="research")
+    board.add_inbox(
+        "ask_user", "Should the Lisbon trip stay in Chiado, or is Alfama "
+        "acceptable if it is cheaper?", goal_id=goal["id"])
+    return board

@@ -24,7 +24,7 @@ export function Header(props: { width: number; divider: boolean }) {
 
   const connLabel = { online: "online", connecting: "connecting", offline: "offline", auth_needed: "sign in" }[conn]
   const connColor = { online: theme.green, connecting: theme.yellow, offline: theme.red, auth_needed: theme.yellow }[conn]
-  const labels = props.width >= 62 + connLabel.length + (unread > 0 ? 6 : 0) + (demo ? 5 : 0)
+  const labels = props.width >= 74 + connLabel.length + (unread > 0 ? 6 : 0) + (demo ? 5 : 0)
   const usage = usageBadge(account?.usage)
   const level = usageLevel(account?.usage)
   const usageColor = level === "crit" ? theme.red : level === "warn" ? theme.yellow : theme.textMuted

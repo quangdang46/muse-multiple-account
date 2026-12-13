@@ -12,6 +12,7 @@ export const SLASH = [
   { cmd: "/tasks", args: "", desc: "Scheduled tasks" },
   { cmd: "/mail", args: "", desc: "Muse Mail inbox" },
   { cmd: "/files", args: "", desc: "Files in this chat" },
+  { cmd: "/orchestrator", args: "", desc: "Fleet goals, workers, needs-you (Ctrl+O)" },
   { cmd: "/history", args: "", desc: "Load older messages" },
   { cmd: "/account", args: "[name|number]", desc: "Switch account" },
   { cmd: "/accounts", args: "", desc: "Accounts overview" },

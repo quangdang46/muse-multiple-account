@@ -138,6 +138,19 @@ The list uses short summaries for common diagnostics.
 Consecutive runs with the same outcome and explanation share one note while
 keeping each timestamp, grouped by day when all outcomes match.
 
+### Orchestrator tab
+
+The **Orchestrator** tab is a view on the local orchestrator board
+(`~/.config/muse-cli/orchestrator.json`): goals with status and budget
+usage, open tasks pinned to their worker account and side chat, the
+unresolved inbox (questions for you, budget stops, never-list
+approvals handed back to a human), and whether the kill switch
+(`muse orchestrate pause`) is on. The board is the source of truth —
+the tab reflects changes made by the watchdog
+(`muse orchestrate run`), the CLI, or an MCP client alike, and
+finished tasks drop out of the open list instead of being re-reported.
+Design, CLI and policy: [docs/ORCHESTRATOR.md](ORCHESTRATOR.md).
+
 ### Launcher
 
 - Finds Bun (`bun` on PATH, else `~/.bun/bin/bun`). Bun 1.3.14 or later.

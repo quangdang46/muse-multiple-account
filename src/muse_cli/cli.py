@@ -2462,6 +2462,322 @@ def cmd_mcp(args):
     mcp.main(demo=demo)
 
 
+# -- orchestrator: one account directs the others through a local board --
+#
+# The board (muse_cli.orchestrator.Board, persisted under CONFIG_DIR) is
+# the source of truth: every task is pinned to one worker account and one
+# side-chat session, and snapshots carry open tasks only, so a finished
+# task is never nudged or re-reported. orchestrator.py imports the bridge,
+# which imports this module, so it is only ever imported lazily here.
+
+_ORCH_GOAL_STATUSES = ("pursuing", "paused", "achieved", "unmet",
+                       "budget_limited")
+_ORCH_CLOSED_TASK_STATUSES = ("done", "failed")
+
+
+def _orch_fail(message):
+    print(f"orchestrate error: {message}", file=sys.stderr)
+    sys.exit(2)
+
+
+def _orch_board():
+    """(board, BoardError) for the board under CONFIG_DIR."""
+    try:
+        from .orchestrator import Board, BoardError
+    except ImportError as e:
+        _orch_fail(f"orchestrator module unavailable: {e}")
+    return Board(CONFIG_DIR), BoardError
+
+
+def _orch(fn):
+    """Run fn(board); a BoardError is a clean exit 2, not a traceback."""
+    board, board_error = _orch_board()
+    try:
+        return fn(board)
+    except board_error as e:
+        _orch_fail(str(e) or type(e).__name__)
+
+
+def _orch_account_id(wanted, what="account"):
+    """Canonical account id for an id or label; clear error if unknown."""
+    if not isinstance(wanted, str) or not wanted.strip():
+        _orch_fail(f"{what} is required (see `muse accounts list`)")
+    wanted = wanted.strip()
+    accounts, _active = account_store.list_accounts(CONFIG_DIR)
+    for acct in accounts:
+        if acct["id"] == wanted:
+            return acct["id"]
+    matches = [a for a in accounts
+               if (a.get("label") or "").lower() == wanted.lower()]
+    if len(matches) == 1:
+        return matches[0]["id"]
+    known = ", ".join(a["id"] for a in accounts)
+    if len(matches) > 1:
+        _orch_fail(f"{what} '{wanted}' is ambiguous; use an id: "
+                   + ", ".join(a["id"] for a in matches))
+    _orch_fail(f"unknown {what} '{wanted}' (known: {known}); "
+               "add it with `muse accounts add <label>` or import it "
+               "with `muse accounts sync-chrome`")
+
+
+def _orch_text(value, what):
+    if not isinstance(value, str) or not value.strip():
+        _orch_fail(f"{what} must be a non-empty string")
+    return value.strip()
+
+
+def _orch_supervisor():
+    """The real bridge Supervisor, with its log events on stderr."""
+    from .bridge import Supervisor
+
+    def emit(name, data):
+        if name in ("log", "accounts_updated", "auto_approved",
+                    "orchestrator", "orchestrate"):
+            print(f"orchestrate: {name}: {data}", file=sys.stderr,
+                  flush=True)
+
+    return Supervisor(emit)
+
+
+def _orch_new_chat(account_id, title):
+    """Start a side chat on a worker account; returns its session_id."""
+    supervisor = _orch_supervisor()
+    try:
+        result = supervisor.dispatch(
+            "new_chat", {"account_id": account_id, "title": title})
+    finally:
+        close = getattr(supervisor, "close", None)
+        if close is not None:
+            close()
+    chat = result.get("chat") if isinstance(result, dict) else None
+    session_id = (chat or {}).get("session_id") \
+        or (result.get("session_id") if isinstance(result, dict) else None)
+    if not session_id:
+        _orch_fail(f"new_chat on account '{account_id}' returned no "
+                   "session_id; the task was not added")
+    return session_id
+
+
+def cmd_orchestrate_goal_add(args):
+    title = _orch_text(args.title, "--title")
+    objective = _orch_text(args.objective, "--objective")
+    criteria = getattr(args, "criteria", None) or ""
+    orchestrator = None
+    if getattr(args, "orch_orchestrator", None):
+        orchestrator = _orch_account_id(args.orch_orchestrator,
+                                        "orchestrator account")
+    budget = {}
+    for flag, key in (("max_nudges", "max_nudges"),
+                      ("max_rounds", "max_rounds"),
+                      ("max_minutes", "max_minutes"),
+                      ("quota", "quota_percent")):
+        value = getattr(args, flag, None)
+        if value is None:
+            continue
+        if isinstance(value, bool) or not isinstance(value, int) \
+                or value <= 0:
+            _orch_fail(f"--{flag.replace('_', '-')} must be a positive "
+                       "integer")
+        if key == "quota_percent" and value > 100:
+            _orch_fail("--quota must be a percent from 1 to 100")
+        budget[key] = value
+
+    def add(board):
+        goal = board.add_goal(title, objective, done_criteria=criteria,
+                              orchestrator_account=orchestrator,
+                              budget=budget or None)
+        if orchestrator:
+            board.set_orchestrator(orchestrator)
+        return goal
+
+    out(_orch(add))
+
+
+def cmd_orchestrate_goal_list(args):
+    status = getattr(args, "status", None)
+    if status is not None and status not in _ORCH_GOAL_STATUSES:
+        _orch_fail("--status must be one of: "
+                   + ", ".join(_ORCH_GOAL_STATUSES))
+
+    def listing(board):
+        rows = []
+        for goal in board.list_goals(status=status):
+            tasks = board.list_tasks(goal_id=goal["id"])
+            open_count = sum(1 for t in tasks
+                             if t.get("status")
+                             not in _ORCH_CLOSED_TASK_STATUSES)
+            done_count = sum(1 for t in tasks
+                             if t.get("status") == "done")
+            failed_count = sum(1 for t in tasks
+                               if t.get("status") == "failed")
+            rows.append({**goal, "open_tasks": open_count,
+                         "done_tasks": done_count,
+                         "tasks": {"open": open_count, "done": done_count,
+                                   "failed": failed_count,
+                                   "total": len(tasks)}})
+        return {"goals": rows}
+
+    out(_orch(listing))
+
+
+def cmd_orchestrate_goal_show(args):
+    def show(board):
+        goal = board.get_goal(args.id)
+        return {"goal": goal,
+                "tasks": board.list_tasks(goal_id=goal["id"])}
+
+    out(_orch(show))
+
+
+def _cmd_orchestrate_goal_status(args, status):
+    def change(board):
+        goal = board.set_goal_status(args.id, status)
+        return goal or board.get_goal(args.id)
+
+    out(_orch(change))
+
+
+def cmd_orchestrate_goal_pause(args):
+    _cmd_orchestrate_goal_status(args, "paused")
+
+
+def cmd_orchestrate_goal_resume(args):
+    _cmd_orchestrate_goal_status(args, "pursuing")
+
+
+def cmd_orchestrate_task_add(args):
+    goal_id = _orch_text(args.goal, "--goal")
+    title = _orch_text(args.title, "--title")
+    account_id = _orch_account_id(args.orch_account, "worker account")
+    session_id = getattr(args, "session", None)
+    new_chat = bool(getattr(args, "new_chat", False))
+    if session_id and new_chat:
+        _orch_fail("use either --session SID or --new-chat, not both")
+    if session_id is not None:
+        session_id = _orch_text(session_id, "--session")
+    if not session_id and not new_chat:
+        # Never fall back to the main chat: that is how a task ends up
+        # pinned to the wrong conversation and nudged forever.
+        _orch_fail("a task must be pinned to one side chat: pass "
+                   "--session SID (from `muse --account "
+                   f"{account_id} threads`) or --new-chat to start one "
+                   "on the worker. Tasks are never attached to the "
+                   "main chat by default.")
+
+    def add(board):
+        board.get_goal(goal_id)  # fail before creating an orphan chat
+        sid = session_id or _orch_new_chat(account_id, title)
+        return board.add_task(goal_id, account_id, sid, title)
+
+    out(_orch(add))
+
+
+def cmd_orchestrate_task_list(args):
+    goal_id = getattr(args, "goal", None)
+    open_only = bool(getattr(args, "open", False))
+    out(_orch(lambda board: {
+        "tasks": board.list_tasks(goal_id=goal_id, open_only=open_only)}))
+
+
+def cmd_orchestrate_task_close(args):
+    evidence = getattr(args, "evidence", None)
+    if not isinstance(evidence, str) or not evidence.strip():
+        _orch_fail("closing a task requires --evidence: quote the "
+                   "proof it is done (a result, a link, a test run), "
+                   "not just a claim")
+    status = "failed" if getattr(args, "failed", False) else "done"
+
+    def close(board):
+        task = board.close_task(args.id, evidence.strip(), status=status)
+        return task or board.get_task(args.id)
+
+    out(_orch(close))
+
+
+def cmd_orchestrate_status(_args):
+    """Board summary only; never connects to an account."""
+
+    def status(board):
+        public = board.public()
+        counts = {name: 0 for name in _ORCH_GOAL_STATUSES}
+        for goal in board.list_goals():
+            if goal.get("status") in counts:
+                counts[goal["status"]] += 1
+            elif goal.get("status"):
+                counts[goal["status"]] = 1
+        inbox = board.list_inbox(unresolved_only=True)
+        return {
+            "paused": bool(public.get("paused")),
+            "orchestrator_account": public.get("orchestrator_account"),
+            "orchestrator_session_id":
+                public.get("orchestrator_session_id"),
+            "goals": counts,
+            "goal_counts": counts,
+            "open_tasks": len(board.list_tasks(open_only=True)),
+            "inbox": inbox,
+            "inbox_unresolved": len(inbox),
+        }
+
+    out(_orch(status))
+
+
+def _cmd_orchestrate_set_paused(paused):
+    def change(board):
+        board.set_paused(paused)
+        return {"paused": paused}
+
+    out(_orch(change))
+
+
+def cmd_orchestrate_pause(_args):
+    _cmd_orchestrate_set_paused(True)
+
+
+def cmd_orchestrate_resume(_args):
+    _cmd_orchestrate_set_paused(False)
+
+
+def cmd_orchestrate_run(args):
+    interval = getattr(args, "interval", 60)
+    idle_minutes = getattr(args, "idle_minutes", 30)
+    if isinstance(interval, bool) or not isinstance(interval, (int, float)) \
+            or interval <= 0:
+        _orch_fail("--interval must be a positive number of seconds")
+    if isinstance(idle_minutes, bool) \
+            or not isinstance(idle_minutes, (int, float)) \
+            or idle_minutes <= 0:
+        _orch_fail("--idle-minutes must be a positive number")
+    try:
+        from .orchestrator import Board, BoardError, Watchdog
+    except ImportError as e:
+        _orch_fail(f"orchestrator module unavailable: {e}")
+    print("orchestrate: this machine must stay on and awake for "
+          "coordination to run; closing the lid or quitting this "
+          "process pauses the watchdog (the board itself is saved).",
+          file=sys.stderr, flush=True)
+    if getattr(args, "dry_run", False):
+        print("orchestrate: dry run — decisions are reported, "
+              "nothing is sent.", file=sys.stderr, flush=True)
+    supervisor = _orch_supervisor()
+    try:
+        try:
+            watchdog = Watchdog(supervisor, Board(CONFIG_DIR),
+                                dry_run=bool(getattr(args, "dry_run",
+                                                     False)),
+                                idle_seconds=int(idle_minutes * 60))
+            if getattr(args, "once", False):
+                out(watchdog.tick())
+            else:
+                watchdog.run(interval=interval)
+        except BoardError as e:
+            _orch_fail(str(e) or type(e).__name__)
+    finally:
+        # KeyboardInterrupt propagates to main(), which exits 130.
+        close = getattr(supervisor, "close", None)
+        if close is not None:
+            close()
+
+
 def build_parser():
     ap = argparse.ArgumentParser(prog=os.path.basename(sys.argv[0]) or "muse", description="CLI for your personal muse.ai agent")
     ap.add_argument("--version", action="version",
@@ -2618,6 +2934,163 @@ def build_parser():
                    help="serve the made-up demo accounts; never touches "
                         "muse.ai")
     p.set_defaults(fn=cmd_mcp)
+    p = sub.add_parser(
+        "orchestrate",
+        help="one account orchestrates the others toward a goal "
+             "(local board + watchdog; see docs/ORCHESTRATOR.md)",
+        description=(
+            "Coordinate several muse.ai accounts toward one goal. One "
+            "account is the orchestrator (it decides); the others are "
+            "workers. A local board under ~/.config/muse-cli is the "
+            "source of truth: each task is pinned to one worker account "
+            "and one side-chat session, and snapshots carry open tasks "
+            "only, so finished work is never nudged or re-reported.\n"
+            "\n"
+            "`orchestrate run` is the watchdog: it watches the pinned "
+            "sessions, asks the orchestrator for decisions, and carries "
+            "them out within the goal's budget and the never-list "
+            "(money/delete/send/credential approvals always reach a "
+            "human). This machine must stay on and awake while it runs; "
+            "the board itself is saved, so stopping and resuming is "
+            "safe. `orchestrate pause` is the global kill switch.\n"
+            "\n"
+            "Every subcommand prints JSON. Board-only commands (goal/"
+            "task/status/pause/resume) never connect to an account; "
+            "only `task add --new-chat` and `run` do."),
+        epilog=(
+            "examples:\n"
+            "  muse orchestrate goal add --title \"Ship the report\" \\\n"
+            "      --objective \"Research, draft and verify the Q3 report\" \\\n"
+            "      --criteria \"Final doc linked, numbers checked\" \\\n"
+            "      --orchestrator personal --max-nudges 40 --quota 80\n"
+            "  muse orchestrate task add --goal <goal-id> --account work \\\n"
+            "      --title \"Draft section 1\" --new-chat\n"
+            "  muse orchestrate task add --goal <goal-id> --account research \\\n"
+            "      --title \"Verify the numbers\" --session <session-id>\n"
+            "  muse orchestrate status\n"
+            "  muse orchestrate run --dry-run --once   # one tick, send nothing\n"
+            "  muse orchestrate run                    # watchdog loop (Ctrl-C stops)\n"
+            "  muse orchestrate task close <task-id> \\\n"
+            "      --evidence \"Doc linked in chat, seq 42; tests pass\"\n"
+            "  muse orchestrate pause                  # kill switch; resume undoes it"),
+        formatter_class=argparse.RawDescriptionHelpFormatter)
+    o = p.add_subparsers(dest="orch_op", required=True)
+    p = o.add_parser("goal", help="orchestrator goals on the board")
+    g = p.add_subparsers(dest="orch_goal_op", required=True)
+    p = g.add_parser("add", help="add a goal the workers pursue",
+                     description="Add a goal to the board. --orchestrator "
+                                 "names the deciding account (validated "
+                                 "against the registry) and makes it the "
+                                 "board's orchestrator. Budget flags cap "
+                                 "how far the watchdog may go before it "
+                                 "stops and asks a human.")
+    p.add_argument("--title", required=True, help="short goal title")
+    p.add_argument("--objective", required=True,
+                   help="what done looks like, in full")
+    p.add_argument("--criteria", default="",
+                   help="done criteria the orchestrator checks evidence "
+                        "against")
+    p.add_argument("--orchestrator", dest="orch_orchestrator", default=None,
+                   metavar="ACCOUNT",
+                   help="orchestrator account id or label "
+                        "(see `muse accounts list`)")
+    p.add_argument("--max-nudges", type=int, default=None, metavar="N",
+                   help="budget: most worker nudges for this goal")
+    p.add_argument("--max-rounds", type=int, default=None, metavar="N",
+                   help="budget: most orchestrator decision rounds")
+    p.add_argument("--max-minutes", type=int, default=None, metavar="N",
+                   help="budget: most wall-clock minutes pursuing it")
+    p.add_argument("--quota", type=int, default=None, metavar="PERCENT",
+                   help="budget: stop at this percent of the "
+                        "orchestrator account's plan quota (1-100)")
+    p.set_defaults(fn=cmd_orchestrate_goal_add)
+    p = g.add_parser("list", help="list goals with open/done task counts")
+    p.add_argument("--status", default=None,
+                   choices=list(_ORCH_GOAL_STATUSES),
+                   help="only goals in this status")
+    p.set_defaults(fn=cmd_orchestrate_goal_list)
+    p = g.add_parser("show", help="show one goal and all its tasks")
+    p.add_argument("id", help="goal id from `orchestrate goal list`")
+    p.set_defaults(fn=cmd_orchestrate_goal_show)
+    p = g.add_parser("pause", help="pause one goal (others keep running)")
+    p.add_argument("id", help="goal id from `orchestrate goal list`")
+    p.set_defaults(fn=cmd_orchestrate_goal_pause)
+    p = g.add_parser("resume", help="resume a paused goal")
+    p.add_argument("id", help="goal id from `orchestrate goal list`")
+    p.set_defaults(fn=cmd_orchestrate_goal_resume)
+    p = o.add_parser("task", help="worker tasks pinned to account+session")
+    t = p.add_subparsers(dest="orch_task_op", required=True)
+    p = t.add_parser(
+        "add", help="pin a task to a worker account and one side chat",
+        description="Add a task for one worker account. It must be "
+                    "pinned to a single side chat: --session SID for an "
+                    "existing one, or --new-chat to start one on the "
+                    "worker. There is no main-chat default — that is "
+                    "how tasks used to land in the wrong conversation.")
+    p.add_argument("--goal", required=True, metavar="ID",
+                   help="goal id from `orchestrate goal list`")
+    p.add_argument("--account", dest="orch_account", required=True,
+                   metavar="ID",
+                   help="worker account id (or label; see "
+                        "`muse accounts list`)")
+    p.add_argument("--title", required=True, help="short task title")
+    session_group = p.add_mutually_exclusive_group()
+    session_group.add_argument("--session", default=None, metavar="SID",
+                   help="existing side-chat session_id on the worker "
+                        "(see `muse --account <id> threads`)")
+    session_group.add_argument("--new-chat", action="store_true",
+                   help="start a new side chat on the worker and pin "
+                        "the task to it (connects to that account)")
+    p.set_defaults(fn=cmd_orchestrate_task_add)
+    p = t.add_parser("list", help="list tasks (all, one goal, open only)")
+    p.add_argument("--goal", default=None, metavar="ID",
+                   help="only tasks of this goal")
+    p.add_argument("--open", action="store_true",
+                   help="only open tasks (not done/failed)")
+    p.set_defaults(fn=cmd_orchestrate_task_list)
+    p = t.add_parser(
+        "close", help="close a task; --evidence is required",
+        description="Close a task as done (or --failed). Evidence is "
+                    "mandatory: quote the proof — a result, a link, a "
+                    "test run — so the orchestrator never has to take "
+                    "a bare claim of done.")
+    p.add_argument("id", help="task id from `orchestrate task list`")
+    p.add_argument("--evidence", required=True, metavar="E",
+                   help="proof the task is done (or why it failed)")
+    p.add_argument("--failed", action="store_true",
+                   help="close as failed instead of done")
+    p.set_defaults(fn=cmd_orchestrate_task_close)
+    o.add_parser("status",
+                 help="board summary (paused, orchestrator, goal "
+                      "counts, open tasks, unresolved inbox); "
+                      "connects to no account"
+                 ).set_defaults(fn=cmd_orchestrate_status)
+    o.add_parser("pause",
+                 help="global kill switch: watchdog sends nothing "
+                      "until `orchestrate resume`"
+                 ).set_defaults(fn=cmd_orchestrate_pause)
+    o.add_parser("resume",
+                 help="clear the kill switch"
+                 ).set_defaults(fn=cmd_orchestrate_resume)
+    p = o.add_parser(
+        "run", help="run the watchdog loop (this machine must stay on)",
+        description="Run the watchdog: watch every pinned worker "
+                    "session, ask the orchestrator account for "
+                    "decisions when something changes or goes idle, "
+                    "and carry them out within budget and policy. "
+                    "This machine must stay on and awake — closing "
+                    "the lid pauses coordination; the board is saved, "
+                    "so rerunning resumes where it left off. Ctrl-C "
+                    "stops cleanly (exit 130). Logs go to stderr.")
+    p.add_argument("--dry-run", action="store_true",
+                   help="report decisions without sending anything")
+    p.add_argument("--once", action="store_true",
+                   help="run one tick, print its report as JSON, exit")
+    p.add_argument("--interval", type=int, default=60, metavar="SECONDS",
+                   help="seconds between ticks (default 60)")
+    p.add_argument("--idle-minutes", type=int, default=30, metavar="N",
+                   help="nudge a worker idle this long (default 30)")
+    p.set_defaults(fn=cmd_orchestrate_run)
     p = sub.add_parser("doctor",
                        help="diagnose accounts, logins, dedicated browser and Bun")
     p.add_argument("--account", dest="doctor_account", default=None, metavar="ID",

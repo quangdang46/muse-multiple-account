@@ -24,6 +24,7 @@ from .chat import QUIET, WAIT, is_not_found, load_state, save_state
 from .dictation import Dictation, DictationError, card_recorder
 from .gateway import (AuthError, GatewayError, TransientError, fetch_voyager_token,
                       is_transient, load_cookies)
+from .orchestrator import Board, BoardError
 from .voice_call import VoiceCall, VoiceCallError, VoiceGateway, cosmos_call
 
 
@@ -77,7 +78,8 @@ METHODS = ("connect", "accounts", "account_check", "account_add", "account_remov
            "session_op", "status", "feed", "feed_react", "goals", "goal", "ideas", "idea",
            "idea_exec", "tasks", "task_runs", "task_pause", "task_resume", "email", "email_thread",
            "files", "download", "image_preview", "approvals", "approval_decide", "dictation_start", "dictation_stop",
-           "voice_call_start", "voice_call_stop", "ping", "shutdown")
+           "voice_call_start", "voice_call_stop", "orchestrate_board",
+           "orchestrate_action", "ping", "shutdown")
 SESSION_OPS = ("rename", "pin", "unpin", "archive", "unarchive", "delete")
 REACTIONS = ("like", "love", "dislike")
 FILE_KEYS = ("seq", "message_id", "path", "kind", "mime", "label", "byte_len")
@@ -2974,6 +2976,10 @@ class Supervisor:
         self._lock = threading.RLock()
         self.audio_owner = None
         self.runtimes = {}
+        self._demo_board = None
+        if demo:
+            from .demo import demo_board
+            self._demo_board = demo_board()
         if backends is None:
             backends, active_id = self._make_backends(demo, active_id)
         for backend in backends:
@@ -3106,6 +3112,11 @@ class Supervisor:
         if method == "accounts":
             return {"accounts": self.account_rows(),
                     "active_account_id": self.active_id}, []
+        if method == "orchestrate_board":
+            return {"board": self._orchestrator_board().public(),
+                    "accounts": self.account_rows()}, []
+        if method == "orchestrate_action":
+            return self._orchestrate_action(params), []
         if method == "account_add":
             return self._add_account(params), []
         if method == "account_remove":
@@ -3203,6 +3214,76 @@ class Supervisor:
                         if isinstance(row, dict):
                             row.setdefault("account_id", account_id)
         return result, after
+
+    def _orchestrator_board(self):
+        # Demo mutates its in-memory seed; real boards are re-read per
+        # call so CLI/watchdog writes show up without a restart.
+        if self.demo:
+            if self._demo_board is None:
+                from .demo import demo_board
+                self._demo_board = demo_board()
+            return self._demo_board
+        try:
+            return Board(cli.CONFIG_DIR)
+        except BoardError as e:
+            raise BadRequest(str(e)) from None
+
+    def _orchestrate_action(self, params):
+        action = params.get("action")
+        board = self._orchestrator_board()
+
+        def need(field):
+            value = params.get(field)
+            if not isinstance(value, str) or not value.strip():
+                raise BadRequest(f"'{field}' must be a non-empty string")
+            return value
+
+        try:
+            if action == "pause_all":
+                board.set_paused(True)
+            elif action == "resume_all":
+                board.set_paused(False)
+            elif action == "pause_goal":
+                board.set_goal_status(need("goal_id"), "paused")
+            elif action == "resume_goal":
+                board.set_goal_status(need("goal_id"), "pursuing")
+            elif action == "resolve_inbox":
+                board.resolve_inbox(need("inbox_id"))
+            elif action == "close_task":
+                board.close_task(need("task_id"), need("evidence"))
+            elif action == "nudge_task":
+                task = board.get_task(need("task_id"))
+                if task["status"] not in ("open", "working",
+                                          "waiting_approval", "blocked"):
+                    raise BadRequest(f"task '{task['id']}' is closed")
+                text = params.get("text")
+                if text is not None and (not isinstance(text, str)
+                                         or not text.strip()):
+                    raise BadRequest("'text' must be a non-empty string")
+                text = text or (
+                    f"Reminder: please continue '{task['title']}'. "
+                    "Report concrete evidence when it is done, or say "
+                    "exactly what is blocking you.")
+                if not self.demo:
+                    # Send into the task's exact session, never whatever
+                    # chat happens to be tracked on that account.
+                    board.record_sent(Board.sent_hash(task["id"], text),
+                                      task["id"])
+                    self.dispatch("open", {
+                        "account_id": task["account_id"],
+                        "session_id": task["session_id"],
+                        "title": task["title"], "limit": 20})
+                    self.dispatch("send", {
+                        "account_id": task["account_id"],
+                        "session_id": task["session_id"], "text": text})
+                board.record_nudge(task["id"], count_budget=False)
+                board.audit("task_nudged", task_id=task["id"],
+                            demo=self.demo)
+            else:
+                raise BadRequest(f"unknown orchestrate action '{action}'")
+        except BoardError as e:
+            raise BadRequest(str(e)) from None
+        return {"ok": True, "board": board.public()}
 
     def _spawn_runtime(self, acct):
         """Start monitoring a newly registered account; caller holds _lock."""

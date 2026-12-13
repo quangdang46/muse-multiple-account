@@ -2,7 +2,7 @@ import { ATTACH_MAX_COUNT, attachmentFromBytes, imagePathFromPaste, mimeFromName
 import { Bridge, BridgeError } from "./bridge"
 import { readClipboardImage } from "./clipboard"
 import { sortTasks, usageDetail } from "./format"
-import type { Account, AccountActivity, Approval, ApprovalOption, Chat, ChromeSyncSummary, Events, Message, Methods, Task, TaskRun } from "./protocol"
+import type { Account, AccountActivity, Approval, ApprovalOption, Chat, ChromeSyncSummary, Events, Message, Methods, OrchActionParams, Task, TaskRun } from "./protocol"
 import { Store, VIEWS, mergeMessages, type AccountNotice, type DetailBody, type Overlay, type Pending, type Quote, type State, type Toast, type View } from "./store"
 
 const HISTORY = 60
@@ -958,7 +958,7 @@ export class Controller {
         sidebarIndex: 0, sidebarAccountIndex: null, feed: { status: "idle" }, goals: { status: "idle" },
         ideas: { status: "idle" }, tasks: { status: "idle" }, mail: { status: "idle" },
         mailThread: { status: "idle" }, files: { status: "idle" },
-        selected: { chat: 0, feed: 0, goals: 0, ideas: 0, tasks: 0, mail: 0, files: 0 },
+        selected: { chat: 0, feed: 0, goals: 0, ideas: 0, tasks: 0, mail: 0, files: 0, orchestrator: 0 },
       }),
       accounts: this.s.accounts.map((a) => ({ ...a, active: a.id === accountId })),
       activeAccountId: accountId, overlay: null, sidebarPeek: false,
@@ -1731,10 +1731,72 @@ export class Controller {
 
   go(view: View) {
     this.store.set({ view, focus: view === "chat" ? "composer" : "list", overlay: null })
-    if (view !== "chat") this.loadView(view)
+    // The board is fleet-wide and cheap; entering the tab always refetches
+    // (the view then polls while it stays open).
+    if (view === "orchestrator") void this.loadOrchestrator()
+    else if (view !== "chat") this.loadView(view)
+  }
+
+  /** Fetch the orchestrator board. Not scoped to the focused account:
+   *  the fleet view must not follow account switches. A failed refresh
+   *  keeps the last board on screen and toasts once per error streak. */
+  private orchLoading: Promise<void> | null = null
+
+  loadOrchestrator(): Promise<void> {
+    // Entering the tab, the 10 s poll and post-action refreshes can
+    // overlap; one in-flight fetch serves them all.
+    this.orchLoading ??= (async () => {
+      const cur = this.s.orchestrator
+      this.store.set({ orchestrator: { ...cur, status: "loading" } })
+      try {
+        const res = await this.bridge.request("orchestrate_board", {})
+        this.setAccounts(res.accounts)
+        this.store.set({ orchestrator: { status: "ready", data: res.board, at: Date.now() } })
+      } catch (e) {
+        this.store.set({ orchestrator: { ...cur, status: "error", error: errText(e) } })
+        if (cur.status !== "error") this.toast(`Orchestrator: ${errText(e)}`, "error")
+      } finally {
+        this.orchLoading = null
+      }
+    })()
+    return this.orchLoading
+  }
+
+  /** One board mutation; the bridge answers with the fresh board. */
+  async orchAction(params: OrchActionParams, done?: string) {
+    try {
+      const res = await this.bridge.request("orchestrate_action", params)
+      if (res.board) this.store.set({ orchestrator: { status: "ready", data: res.board, at: Date.now() } })
+      else await this.loadOrchestrator()
+      if (done) this.toast(done, "success")
+    } catch (e) {
+      this.toast(`Orchestrator: ${errText(e)}`, "error")
+      void this.loadOrchestrator()
+    }
+  }
+
+  /** Approve/deny from Needs-You: the user is pressing the key, so the
+   *  never-list still shows here — it just never auto-approves. Uses
+   *  allow_once/deny exactly like the approvals picker. */
+  async orchDecide(a: Approval, allow: boolean) {
+    const option = a.options.find((o) => o.kind === (allow ? "allow_once" : "deny"))
+    if (!option) {
+      this.toast("That approval needs the full review — press F2.", "info")
+      this.setOverlay({ kind: "approvals" })
+      return
+    }
+    await this.decideApproval(a, option)
+    void this.loadOrchestrator()
+  }
+
+  /** Jump from a worker row into that account's chat. */
+  openWorker(accountId: string) {
+    if (accountId !== this.s.activeAccountId) void this.switchAccount(accountId)
+    this.go("chat")
   }
 
   async loadView(view: View, force = false) {
+    if (view === "orchestrator") return this.loadOrchestrator()
     const accountId = this.s.activeAccountId
     const key = view as Exclude<View, "chat">
     if (view === "chat") return
