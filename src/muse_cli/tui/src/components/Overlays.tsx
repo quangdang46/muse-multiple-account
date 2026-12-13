@@ -963,6 +963,18 @@ export const HELP: [string, [string, string][]][] = [
     ],
   ],
   [
+    "Account status",
+    [
+      ["⠋ 2m", "working (or running a tool / browser task) for 2m — the spinner animates"],
+      ["⚠", "waiting for your approval (F2 reviews it)"],
+      ["●", "idle, ready"],
+      ["✕", "offline (the ✕ at a row's end removes that account)"],
+      ["!", "sign-in needed — ⟳ Import rescans Chrome profiles"],
+      ["◌", "connecting"],
+      ["⠋2 · ⚠1 · ●4", "fleet summary: 2 working, 1 approval, 4 idle; /accounts spells it out"],
+    ],
+  ],
+  [
     "Chat",
     [
       ["↵", "send"],

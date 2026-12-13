@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test"
-import { accountActivity, accountStatusCompact, accountStatusLabel, accountsStatusSummary, workingDuration } from "../src/account-status"
+import { SPINNER_FRAMES, accountActivity, accountStatusCompact, accountStatusLabel, accountsStatusSummary, accountsStatusSummaryCompact, spinnerFrame, workingDuration } from "../src/account-status"
 import { Bridge, BridgeError, type Transport } from "../src/bridge"
 import { Controller, chromeSyncText, countUnread } from "../src/controller"
 import { accountPill, ago, cadence, clock, cookieExpiry, fileName, fuzzyScore, meterBar, parseDate, plural, truncate, truncateTitle, usageBadge, usageDetail, usageLevel, when, whenAgo, zone } from "../src/format"
@@ -501,11 +501,22 @@ describe("Controller", () => {
     expect(accountActivity(at({ pending_approvals: 1, connection: "offline" }))).toBe("offline")
     expect(accountStatusLabel(at({ activity: "approval", activity_label: "waiting approval",
       pending_approvals: 1 }), now)).toBe("⚠ approval")
-    expect(accountStatusCompact(at({ activity: "working", working_since: now - 2 * 60_000 }), now)).toBe("◐ 2m")
-    expect(accountStatusCompact(at({ activity: "tool", working_since: now - 45_000 }), now)).toBe("⚙ 45s")
-    expect(accountStatusCompact(at({ activity: "browser", working_since: now - 60_000 }), now)).toBe("◎ 1m")
+    // Compact sidebar icon: working/tool/browser all spin with the
+    // elapsed time attached; the frame advances with the tick and
+    // cycles through every braille frame.
+    expect(accountStatusCompact(at({ activity: "working", working_since: now - 2 * 60_000 }), now)).toBe("⠋2m")
+    expect(accountStatusCompact(at({ activity: "tool", working_since: now - 45_000 }), now, 1)).toBe("⠙45s")
+    expect(accountStatusCompact(at({ activity: "browser", working_since: now - 60_000 }), now, 2)).toBe("⠹1m")
+    expect(accountStatusCompact(at({ activity: "working" }), now, 3)).toBe("⠸")
+    const frames = SPINNER_FRAMES.map((_, tick) =>
+      accountStatusCompact(at({ activity: "working", working_since: now - 60_000 }), now, tick))
+    expect(frames).toEqual(SPINNER_FRAMES.map((f) => `${f}1m`))
+    expect(spinnerFrame(SPINNER_FRAMES.length)).toBe(SPINNER_FRAMES[0])
     expect(accountStatusCompact(at({ pending_approvals: 1 }), now)).toBe("⚠")
-    expect(accountStatusCompact(at({ activity: "idle" }), now)).toBe("○")
+    expect(accountStatusCompact(at({ activity: "idle" }), now)).toBe("●")
+    expect(accountStatusCompact(at({ connection: "offline" }), now)).toBe("✕")
+    expect(accountStatusCompact(at({ connection: "auth_needed", status: "signed_out" }), now)).toBe("!")
+    expect(accountStatusCompact(at({ connection: "connecting", status: "unknown" }), now)).toBe("◌")
     expect(workingDuration(now - 65 * 60_000, now)).toBe("1h05m")
     expect(workingDuration(null, now)).toBe("")
 
@@ -521,6 +532,23 @@ describe("Controller", () => {
     expect(accountsStatusSummary([])).toBe("")
     expect(accountsStatusSummary([at({ connection: "offline" }), at({ activity: "idle" })]))
       .toBe("1 offline · 1 idle")
+    // The sidebar/header form is icon + count, same order; the
+    // overview keeps the words above.
+    expect(accountsStatusSummaryCompact(fleet)).toBe("⠋3 · ⚠1 · ●4")
+    expect(accountsStatusSummaryCompact(fleet, { tick: 1 })).toBe("⠙3 · ⚠1 · ●4")
+    expect(accountsStatusSummaryCompact(fleet, { short: true })).toBe("⠋3 · ⚠1")
+    expect(accountsStatusSummaryCompact([at({ activity: "idle" }), at({ activity: "idle" })])).toBe("●2")
+    expect(accountsStatusSummaryCompact([at({ activity: "idle" })], { short: true })).toBe("")
+    expect(accountsStatusSummaryCompact([])).toBe("")
+    expect(accountsStatusSummaryCompact([
+      at({ connection: "offline" }), at({ connection: "auth_needed", status: "signed_out" }),
+      at({ connection: "connecting", status: "unknown" }), at({ activity: "idle" }),
+    ])).toBe("✕1 · !1 · ◌1 · ●1")
+    // Help explains every icon the sidebar can show.
+    const help = HELP.flatMap(([, rows]) => rows.map(([k, d]) => `${k} ${d}`)).join("\n")
+    for (const word of ["working", "approval", "idle", "offline", "sign-in", "connecting", "fleet summary"]) {
+      expect(help).toContain(word)
+    }
   })
 
   test("account_status and activity events patch rows without resetting working_since", async () => {

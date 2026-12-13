@@ -338,6 +338,10 @@ class World:
             if text != p["display_text"]:
                 ev["display_text"] = p["display_text"] = p["content"] = text
                 ev["display_text_updated_at_ms"] = p["display_text_updated_at_ms"] = int(self.wall() * 1000)
+                # Like the real server, a growing draft moves the
+                # session's updated_at/snippet: that is what the
+                # account-wide working probe watches.
+                self._touch(st["sid"], text)
             if n == len(st["chunks"]):
                 p["status"] = "completed"
                 self._touch(st["sid"], text)

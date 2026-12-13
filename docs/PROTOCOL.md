@@ -63,7 +63,23 @@ chat / feed / goals / ideas / sessions / ...
 - `chat.history`: GET query params only; `transcript_mode` is rejected, omit
   it; `session_id` scopes to a side chat; `limit` works. History events use
   `event_name` (`message.user` / `message.assistant`), carry the text in both
-  top-level and `payload.display_text`, and are the source of truth.
+  top-level and `payload.display_text`, and are the source of truth. A reply
+  still being written is a `message.assistant` with no `payload.status` (or
+  only an in-flight one) and may have empty text while the agent thinks or
+  runs a tool before writing; only a terminal status (`completed`, …) is a
+  final reply. Between messages of a long turn there may be no draft at
+  all: the newest `message.user` having no final assistant reply after it
+  (proactive pushes excluded) is the working signal then.
+- `sessions.list` rows carry `session_id`, `is_primary`/`is_thread`,
+  `title`, `pinned`, `archived`, `created_at_ms`, `updated_at_ms`,
+  `unread_count`, `snippet` and `status`. `status: "active"` is the
+  session lifecycle on every row, not agent work. The bridge polls it
+  (8 s focused / 16 s background per account) as the account-wide index:
+  a changed `updated_at_ms`/`snippet`/`status` triggers a `chat.history`
+  probe of that chat to look for a draft, an active card, or an
+  unanswered user message, so work in a chat other than the open one
+  still lights the account row. Unread stays on `chat.unread_count`;
+  per-session `unread_count` sums are not proven to be the same total.
 - Proactive pushes (Telegram drafts, background task updates) have a
   **self-referential `reply_to_message_id`**. A genuine assistant reply can
   leave it empty or quote a different message. That is how `send` tells a
@@ -114,7 +130,13 @@ chat / feed / goals / ideas / sessions / ...
   markdown version. Names in `display_text` are wrapped in Unicode isolates
   (U+2068/U+2069). A browser task that updates is re-sent with a new `seq`
   and the same `payload.id`; when `data.activity_title_source` is `state`,
-  `display_text` is only the status ("Task completed").
+  `display_text` is only the status ("Task completed"). Card status is
+  not always in `data.display_state`/`data.status`: other kinds carry
+  `data.state` (string or `{status}` object), `data.activity_state` or
+  `data.phase`, and a `browser_task` with `activity_title_source: "state"`
+  puts the status in `display_text` itself with the page in
+  `data.current_site` (`domain`, `page_title`). A work card may have no
+  caption at all while running.
 - **User uploads** (a photo sent from the phone app): the text is
   `[image:<mime> workspace/<p>]` and `payload.metadata.attachments[]` has
   `{path: "workspace/<p>", mime_type, filename, bytes_len, width, height}`.

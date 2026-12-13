@@ -12,6 +12,15 @@ export function isWorkingKind(kind: AccountActivity): boolean {
   return WORKING_KINDS.has(kind)
 }
 
+/** Braille spinner frames; a working account's status icon cycles
+ *  through these instead of sitting on a static dot. */
+export const SPINNER_FRAMES = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"] as const
+
+export function spinnerFrame(tick: number): string {
+  const n = SPINNER_FRAMES.length
+  return SPINNER_FRAMES[((tick % n) + n) % n]!
+}
+
 /** Pending approvals, from either row field the bridge may send. */
 export function pendingApprovals(account: Account): number {
   return Math.max(0, account.pending_approvals ?? account.approvals ?? 0)
@@ -97,25 +106,27 @@ export function accountStatusLabel(account: Account, now = Date.now()): string {
   return `${base} ${dur}`
 }
 
-const COMPACT_ICON: Record<AccountActivity, string> = {
-  working: "◐",
-  tool: "⚙",
-  browser: "◎",
+// One glyph per state for the one-line sidebar row; working kinds
+// spin instead (see accountStatusCompact). The full wording stays on
+// the overview cards (accountStatusLabel) and in the help overlay.
+const COMPACT_ICON: Record<Exclude<AccountActivity, "working" | "tool" | "browser">, string> = {
   approval: "⚠",
-  idle: "○",
+  idle: "●",
   offline: "✕",
-  auth: "⚠",
-  connecting: "…",
+  auth: "!",
+  connecting: "◌",
 }
 
-/** Icon + duration for a narrow row: "◐ 2m", "⚙ 45s", "◎ 1m", "⚠",
- *  "○", "✕", "…". Approval/auth keep just the warning mark. */
-export function accountStatusCompact(account: Account, now = Date.now()): string {
+/** Status icon for the sidebar row, replacing the old second status
+ *  line: a spinner frame + elapsed time while working ("⠙2m",
+ *  "⠹45s" — tool/browser spin too), else "⚠" approval, "●" idle,
+ *  "✕" offline, "!" sign-in needed, "◌" connecting. `tick` advances
+ *  the spinner; callers tick it only while some account works. */
+export function accountStatusCompact(account: Account, now = Date.now(), tick = 0): string {
   const kind = accountActivity(account)
-  const icon = COMPACT_ICON[kind]
-  if (!isWorkingKind(kind)) return icon
+  if (!isWorkingKind(kind)) return COMPACT_ICON[kind as keyof typeof COMPACT_ICON]
   const dur = workingDuration(account.working_since, now)
-  return dur ? `${icon} ${dur}` : icon
+  return `${spinnerFrame(tick)}${dur}`
 }
 
 export type AccountStatusCounts = {
@@ -137,10 +148,10 @@ export function accountStatusCounts(accounts: Account[]): AccountStatusCounts {
   return counts
 }
 
-/** "2 working · 1 approval · 4 idle" — only non-zero parts, attention
- *  first. All-idle still reads plainly ("4 idle"); no accounts, "".
- *  `short` (header) drops idle/connecting, so a quiet fleet shows
- *  nothing instead of clutter. */
+/** Full-word fleet summary for the accounts overview, where there is
+ *  room: "2 working · 1 approval · 4 idle" — only non-zero parts,
+ *  attention first. All-idle still reads plainly ("4 idle"); no
+ *  accounts, "". `short` drops idle/connecting. */
 export function accountsStatusSummary(accounts: Account[], opts: { short?: boolean } = {}): string {
   if (!accounts.length) return ""
   const c = accountStatusCounts(accounts)
@@ -151,5 +162,26 @@ export function accountsStatusSummary(accounts: Account[], opts: { short?: boole
   if (c.auth) parts.push(`${c.auth} sign-in`)
   if (!opts.short && c.connecting) parts.push(`${c.connecting} connecting`)
   if (!opts.short && c.idle) parts.push(`${c.idle} idle`)
+  return parts.join(" · ")
+}
+
+/** Icon fleet summary for the sidebar/header: "⠋2 · ⚠1 · ●4" —
+ *  same counts and order as accountsStatusSummary, one glyph each
+ *  (spinner frame for working, ⚠ approval, ✕ offline, ! sign-in,
+ *  ◌ connecting, ● idle). `short` (header) drops idle/connecting,
+ *  so a quiet fleet shows nothing instead of clutter. */
+export function accountsStatusSummaryCompact(
+  accounts: Account[],
+  opts: { short?: boolean; tick?: number } = {},
+): string {
+  if (!accounts.length) return ""
+  const c = accountStatusCounts(accounts)
+  const parts: string[] = []
+  if (c.working) parts.push(`${spinnerFrame(opts.tick ?? 0)}${c.working}`)
+  if (c.approval) parts.push(`⚠${c.approval}`)
+  if (c.offline) parts.push(`✕${c.offline}`)
+  if (c.auth) parts.push(`!${c.auth}`)
+  if (!opts.short && c.connecting) parts.push(`◌${c.connecting}`)
+  if (!opts.short && c.idle) parts.push(`●${c.idle}`)
   return parts.join(" · ")
 }

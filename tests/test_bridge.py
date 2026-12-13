@@ -57,6 +57,8 @@ class FakeGW:
 
     def __init__(self):
         self.events = []
+        self.events_by_session = {}
+        self.sessions = []
         self.fail = None
         self.calls = []
         self.opened = []
@@ -67,10 +69,13 @@ class FakeGW:
         if self.fail:
             raise self.fail
         if method == "chat.history":
-            evs = list(self.events)
+            evs = list(self.events_by_session.get(
+                (body or {}).get("session_id"), self.events))
             if body.get("before_seq"):
                 evs = [e for e in evs if e["seq"] < body["before_seq"]]
             return {"chat_events": evs[-body.get("limit", 20):]}
+        if method == "sessions.list":
+            return {"sessions": [dict(s) for s in self.sessions]}
         if method == "chat.unread_count":
             return {"unread_count": 2}
         if method == "identity":
@@ -777,7 +782,8 @@ class AccountStatusTest(unittest.TestCase):
             row = b.account_row()
             self.assertTrue(row["working"])
             self.assertTrue(row["thinking"])
-            self.assertEqual(row["working_since"], started)
+            # The turn began at the unanswered user message, before the draft.
+            self.assertEqual(row["working_since"], started - 1000)
             self.assertEqual(row["activity"], "working")
             self.assertEqual(row["last_activity_at"], 1_800_000_000_000)
             events.clear()
@@ -909,6 +915,221 @@ class AccountStatusTest(unittest.TestCase):
                          ["unread", "account_status", "unread"])
         self.assertEqual(events[1][1]["unread"], 2)
         self.assertEqual(b.account_row()["unread"], 2)
+
+    def test_empty_draft_from_background_poll_is_working(self):
+        # The agent is thinking/running a tool before any text: the
+        # status-less assistant event has no text, maps to no message,
+        # and used to be dropped by Tracker.update entirely.
+        b, gw, clock, events = make()
+        b.background = True
+        gw.events = [ev(1, role="user"), ev(2, text="done")]
+        b.dispatch("connect", {})
+        b.dispatch("open", {"session_id": None})
+        events.clear()
+        gw.events.append(ev(3, status=None, text=""))
+        clock.t += 16   # background idle poll
+        b.tick()
+        self.assertTrue(b.account_row()["working"])
+        self.assertEqual([d["working"] for d in self.statuses(events)], [True])
+        self.assertNotIn("draft", names(events))   # nothing to draw yet
+        events.clear()
+        gw.events[-1] = ev(3, text="answer")
+        clock.t += 16
+        b.tick()
+        self.assertFalse(b.account_row()["working"])
+        self.assertEqual(b.account_row()["activity"], "idle")
+        self.assertEqual(self.statuses(events)[0]["working"], False)
+
+    def test_unanswered_user_message_is_working_until_final(self):
+        # A turn started elsewhere (web/phone/MCP): no draft yet, just a
+        # user message with no final reply. That alone is working, and
+        # it bridges silent tool/subagent stretches between messages.
+        now = 1_800_000_000.0
+        with patch("muse_cli.bridge.time.time", return_value=now):
+            b, gw, clock, events = make()
+            gw.events = [ev(1, role="user", at=int(now * 1000) - 60_000),
+                         ev(2, text="done", at=int(now * 1000) - 59_000)]
+            b.dispatch("connect", {})
+            b.dispatch("open", {"session_id": None})
+            self.assertFalse(b.account_row()["working"])
+            events.clear()
+            gw.events.append(ev(3, role="user", text="do the long thing",
+                                at=int(now * 1000) - 5_000))
+            clock.t += 8
+            b.tick()
+            row = b.account_row()
+            self.assertTrue(row["working"])
+            self.assertEqual(row["working_since"], int(now * 1000) - 5_000)
+            self.assertEqual([d["working"] for d in self.statuses(events)],
+                             [True])
+            gw.events.append(ev(4, text="finished", at=int(now * 1000)))
+            clock.t += 8
+            b.tick()
+            self.assertFalse(b.account_row()["working"])
+            self.assertEqual([d["working"] for d in self.statuses(events)],
+                             [True, False])
+        # A chat already abandoned mid-turn at open does not spin.
+        with patch("muse_cli.bridge.time.time", return_value=now):
+            b, gw, clock, events = make()
+            gw.events = [ev(1, role="user",
+                            at=int(now * 1000) - 3 * 3600_000)]
+            b.dispatch("connect", {})
+            b.dispatch("open", {"session_id": None})
+            self.assertFalse(b.account_row()["working"])
+
+    def test_work_in_other_session_found_by_sessions_probe(self):
+        # Work runs in a side chat while the tracker polls main: only
+        # sessions.list (updated_at/snippet change) can reveal it.
+        now = 1_800_000_000.0
+        now_ms = int(now * 1000)
+        with patch("muse_cli.bridge.time.time", return_value=now):
+            b, gw, clock, events = make()
+            b.background = True
+            gw.events = [ev(1, role="user", at=now_ms - 3600_000),
+                         ev(2, text="done", at=now_ms - 3599_000)]
+            gw.events_by_session["side"] = [
+                ev(1, role="user", text="old", at=now_ms - 7200_000,
+                   session_id="side"),
+                ev(2, text="old answer", at=now_ms - 7199_000,
+                   session_id="side")]
+            gw.sessions = [
+                {"session_id": "main-uuid", "is_primary": True,
+                 "updated_at_ms": now_ms - 3599_000, "snippet": "done",
+                 "status": "active", "unread_count": 0},
+                {"session_id": "side", "is_thread": True,
+                 "updated_at_ms": now_ms - 7199_000, "snippet": "old answer",
+                 "status": "active", "unread_count": 0}]
+            b.dispatch("connect", {})
+            b.dispatch("open", {"session_id": None})
+            events.clear()
+            b.poll_sessions()
+            self.assertFalse(b.account_row()["working"])
+            # status "active" alone never counts; nothing probed yet.
+            probes = [body for m, body in gw.calls
+                      if m == "chat.history" and (body or {}).get("session_id")]
+            self.assertEqual(probes, [])
+            # A turn starts in the side chat from elsewhere: user message
+            # plus an empty draft, sessions row moves.
+            gw.events_by_session["side"] += [
+                ev(3, role="user", text="research this", at=now_ms - 30_000,
+                   session_id="side"),
+                ev(4, status=None, text="", at=now_ms - 20_000,
+                   session_id="side")]
+            gw.sessions[1].update(updated_at_ms=now_ms - 20_000,
+                                  snippet="research this")
+            b.poll_sessions()
+            row = b.account_row()
+            self.assertTrue(row["working"])
+            self.assertEqual(row["working_since"], now_ms - 30_000)
+            self.assertEqual([d["working"] for d in self.statuses(events)],
+                             [True])
+            probes = [body for m, body in gw.calls
+                      if m == "chat.history" and (body or {}).get("session_id")]
+            self.assertEqual([p["session_id"] for p in probes], ["side"])
+            # Final reply lands there; the fingerprint moves again.
+            gw.events_by_session["side"][-1] = ev(
+                4, text="researched", at=now_ms, session_id="side")
+            gw.sessions[1].update(updated_at_ms=now_ms, snippet="researched")
+            b.poll_sessions()
+            self.assertFalse(b.account_row()["working"])
+            self.assertEqual([d["working"] for d in self.statuses(events)],
+                             [True, False])
+            # Cadence: 8 s focused, 16 s background.
+            self.assertEqual(bridge.SESSIONS_POLL, 8)
+            self.assertEqual(b.interval("sessions_poll"), 16)
+            b.background = False
+            self.assertEqual(b.interval("sessions_poll"), 8)
+
+    def test_probe_grace_when_evidence_slides_out_of_window(self):
+        now = [1_800_000_000.0]
+        with patch("muse_cli.bridge.time.time", side_effect=lambda: now[0]):
+            b, gw, clock, events = make()
+            gw.events = [ev(1, role="user"), ev(2, text="done")]
+            gw.events_by_session["side"] = [
+                ev(1, role="user", text="go",
+                   at=int(now[0] * 1000) - 10_000, session_id="side")]
+            b.dispatch("connect", {})
+            b.dispatch("open", {"session_id": None})
+            b._probe_session("side", {"updated_at_ms": int(now[0] * 1000)})
+            self.assertTrue(b.account_row()["working"])
+            # Next window no longer contains the user message or a final
+            # reply to it (only a proactive push): grace keeps working…
+            gw.events_by_session["side"] = [
+                ev(9, text="push", reply_to="assistant-msg-9",
+                   at=int(now[0] * 1000), session_id="side")]
+            b._probe_session("side", {"updated_at_ms": int(now[0] * 1000)})
+            self.assertTrue(b.account_row()["working"])
+            # …but only for the grace period.
+            now[0] += bridge.WORKING_GRACE_MS / 1000 + 1
+            self.assertFalse(b.account_row()["working"])
+
+    def test_browser_and_tool_card_state_fields(self):
+        # Real browser_task shape: status under data.state, the caption
+        # is the state itself, the page is in current_site.
+        card = bridge.to_message(widget(
+            3, "browser_task", text="Task running",
+            data={"state": "running", "activity_title_source": "state",
+                  "current_site": {"domain": "example.com",
+                                   "page_title": "Your trip"}}))["card"]
+        self.assertEqual((card["status"], card["title"], card["subtitle"]),
+                         ("running", "Your trip", "example.com"))
+        b, gw, clock, events = make()
+        b.dispatch("connect", {})
+        b.dispatch("open", {"session_id": None})
+        events.clear()
+        gw.events.append(widget(
+            3, "browser_task", text="Task running",
+            data={"state": "running", "activity_title_source": "state",
+                  "current_site": {"domain": "example.com",
+                                   "page_title": "Your trip"}}))
+        clock.t += 8
+        b.tick()
+        row = b.account_row()
+        self.assertTrue(row["working"])
+        self.assertEqual(row["activity"], "browser")
+        # Terminal state in the same field ends it: not invented work.
+        gw.events.append(widget(
+            4, "browser_task", text="Task completed", wid="w3",
+            data={"state": "completed", "activity_title_source": "state",
+                  "current_site": {"domain": "example.com",
+                                   "page_title": "Your trip"}}))
+        clock.t += 8
+        b.tick()
+        self.assertFalse(b.account_row()["working"])
+        # A caption-less tool card with a nested state still surfaces.
+        gw.events.append(widget(
+            5, "shell_command", text="",
+            data={"state": {"status": "in_progress"}}))
+        clock.t += 8
+        b.tick()
+        row = b.account_row()
+        self.assertTrue(row["working"])
+        self.assertEqual(row["activity"], "tool")
+
+    def test_scan_events_signals(self):
+        now_ms = 1_800_000_000_000
+        # Empty draft, in-flight status, push does not answer.
+        state = bridge.scan_events(
+            [ev(1, role="user", at=now_ms - 1000),
+             ev(2, status=None, text="", at=now_ms)], now_ms=now_ms)
+        self.assertTrue(state["working"] and state["draft"]
+                        and state["unanswered"])
+        self.assertFalse(bridge.to_message(
+            ev(2, status="streaming", text="half"))["final"])
+        state = bridge.scan_events(
+            [ev(1, role="user", at=now_ms - 1000),
+             ev(2, text="push", reply_to="assistant-msg-2", at=now_ms)],
+            now_ms=now_ms)
+        self.assertTrue(state["working"] and state["unanswered"])
+        # Final reply answers; stale unanswered expires.
+        state = bridge.scan_events(
+            [ev(1, role="user", at=now_ms - 1000),
+             ev(2, text="done", at=now_ms)], now_ms=now_ms)
+        self.assertFalse(state["working"])
+        self.assertTrue(state["answered"])
+        state = bridge.scan_events(
+            [ev(1, role="user", at=now_ms - 3 * 3600_000)], now_ms=now_ms)
+        self.assertFalse(state["working"])
 
 
 class SwitchCacheTest(unittest.TestCase):

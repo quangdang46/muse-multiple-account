@@ -94,24 +94,85 @@ describe("App", () => {
     const f = await frame((x) => x.includes("Accounts") && x.includes("28%") && x.includes("∞"))
     expect(f).toContain("Personal")
     expect(f).toContain("Work")
-    // Focused account gets a plan/reset subline in the sidebar.
-    expect(f).toContain("Plus")
+    // One line per account: the plan/reset text no longer takes a
+    // subline in the docked sidebar (the badge stays; the overview
+    // card and the wide picker still spell the plan out).
+    expect(f).not.toContain("Plus")
   })
 
-  test("sidebar and header show per-account working status and fleet summary", async () => {
+  test("sidebar accounts are one icon line each; header fleet is icon counts", async () => {
     const { frame } = await mount(144, 44)
     // Fake fleet: Personal idle, Work blocked on approval, Research
-    // working for about two minutes.
-    const f = await frame((x) => x.includes("working 2m") && x.includes("⚠ approval"))
-    expect(f).toContain("idle · 2 unread")
-    expect(f).toContain("⚠ approval · 1 unread")
-    expect(f).toContain("1 working · 1 approval · 1 idle")
-    // Header carries the short form; usage/shortcut/rename/remove stay.
-    expect(f.split("\n")[0]).toContain("1 working · 1 approval")
-    expect(f).toContain("^1")
-    expect(f).toContain("✎")
-    expect(f).toContain("✕")
-    expect(f).toContain("28%")
+    // working for about two minutes. Status is an icon on the row
+    // itself — no second "idle"/"working 2m" line under any account.
+    const spin = /[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏]/
+    const f = await frame((x) => x.includes("Research") && x.includes("⚠1") && x.includes("28%") && x.includes("∞"))
+    const side = f.split("\n").map((l) => l.slice(0, 39))
+    // Line 0 is the header, which also names the focused account.
+    const at = (label: string) => 1 + side.slice(1).findIndex((l) => l.includes(label))
+    const [personal, work, research] = [at("Personal"), at("Work"), at("Research")]
+    expect(work).toBe(personal + 1)
+    expect(research).toBe(work + 1)
+    expect(side[personal]).toContain("●")
+    expect(side[personal]).toMatch(/28%\s+2\s+\^1/)
+    expect(side[work]).toContain("⚠")
+    expect(side[work]).toMatch(/∞\s+1\s+\^2/)
+    expect(side[research]).toMatch(new RegExp(`${spin.source}\\d+m`))
+    expect(side[research]).toContain("^3")
+    for (const i of [personal, work, research]) {
+      expect(side[i]).toContain("✎")
+      expect(side[i]).toContain("✕")
+    }
+    const sidebar = side.join("\n")
+    expect(sidebar).not.toContain("idle")
+    expect(sidebar).not.toContain("working")
+    expect(sidebar).not.toContain("approval")
+    // Fleet summary is icon + count in the sidebar, short form (no
+    // idle tail) in the header.
+    expect(sidebar).toMatch(new RegExp(`${spin.source}1 · ⚠1 · ●1`))
+    expect(f.split("\n")[0]).toContain("⠋1 · ⚠1")
+    expect(f.split("\n")[0]).not.toContain("working")
+    // The spinner actually animates: a later frame shows a different
+    // braille frame on the working row.
+    const first = side[research]!.match(spin)![0]
+    await frame((x) => {
+      const line = x.split("\n").map((l) => l.slice(0, 39)).find((l) => l.includes("Research"))
+      const m = line?.match(spin)
+      return !!m && m[0] !== first
+    })
+  })
+
+  test("sidebar renders an icon per account state, one line each", async () => {
+    const { frame, store } = await mount(144, 44)
+    await frame((x) => x.includes("Research"))
+    const now = Date.now()
+    const row = (id: string, label: string, patch: object) => ({
+      id, label, status: "signed_in", connection: "online", has_cookies: true,
+      unread: 0, approvals: 0, pending_approvals: 0, working: false, thinking: false,
+      working_since: null, ...patch,
+    }) as any
+    store.set({ accounts: [
+      row("off", "OfflineAcct", { connection: "offline", activity: "offline" }),
+      row("sign", "SigninAcct", { connection: "auth_needed", status: "signed_out", activity: "auth" }),
+      row("conn", "ConnectingAcct", { connection: "connecting", status: "unknown", activity: "connecting" }),
+      row("tool", "ToolAcct", { activity: "tool", working: true, thinking: true, working_since: now - 45_000 }),
+      row("browse", "BrowserAcct", { activity: "browser", working: true, thinking: true, working_since: now - 60_000 }),
+      row("idle", "IdleAcct", { activity: "idle" }),
+    ] })
+    const spin = /[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏]/
+    const f = await frame((x) => x.includes("IdleAcct") && x.includes("◌1"))
+    const side = f.split("\n").map((l) => l.slice(0, 39))
+    const line = (label: string) => side.find((l) => l.includes(label))!
+    const labels = ["OfflineAcct", "SigninAcct", "ConnectingAcct", "ToolAcct", "BrowserAcct", "IdleAcct"]
+    const indices = labels.map((label) => side.findIndex((l) => l.includes(label)))
+    expect(indices).toEqual(indices.map((_, i) => indices[0]! + i))
+    expect(line("OfflineAcct")).toMatch(/✕\s+OfflineAcct/)
+    expect(line("SigninAcct")).toMatch(/!\s+SigninAcct/)
+    expect(line("ConnectingAcct")).toMatch(/◌\s+ConnectingAcct/)
+    expect(line("ToolAcct")).toMatch(new RegExp(`${spin.source}\\d+s\\s+ToolAcct`))
+    expect(line("BrowserAcct")).toMatch(new RegExp(`${spin.source}\\d+m\\s+BrowserAcct`))
+    expect(line("IdleAcct")).toMatch(/●\s+IdleAcct/)
+    expect(side.join("\n")).toMatch(new RegExp(`${spin.source}2 · ✕1 · !1 · ◌1 · ●1`))
   })
 
   test("sidebar hints account actions; ↑ selects an account, x removes it", async () => {
