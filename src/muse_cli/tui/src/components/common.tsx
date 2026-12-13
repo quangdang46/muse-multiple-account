@@ -1,10 +1,9 @@
 import { TextAttributes } from "@opentui/core"
+import { spinnerFrame } from "../account-status"
 import { gradientAt, gradientWave, theme } from "../theme"
 
-const SPIN = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"]
-
 export function spinner(tick: number) {
-  return SPIN[tick % SPIN.length]!
+  return spinnerFrame(tick)
 }
 
 // Text with one gradient color per character. `phase` shifts it for shimmer.

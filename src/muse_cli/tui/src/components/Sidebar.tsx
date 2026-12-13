@@ -1,9 +1,9 @@
 import { TextAttributes, type ScrollBoxRenderable } from "@opentui/core"
 import { useEffect, useRef, useState } from "react"
-import { accountActivity, accountStatusCompact, accountStatusLabel, accountsStatusSummary, isWorkingKind } from "../account-status"
+import { accountActivity, accountStatusCompact, accountsStatusSummaryCompact, isWorkingKind } from "../account-status"
 import { useApp, useDims, useNow, useS, useTick } from "../context"
 import { ago, truncate, truncateTitle, usageBadge, usageLevel, usageSummary, width } from "../format"
-import { mix, theme } from "../theme"
+import { theme } from "../theme"
 import { Kbd, spinner } from "./common"
 
 export const SIDEBAR_WIDTH = 32
@@ -22,19 +22,21 @@ export function Sidebar({ width: columns = SIDEBAR_WIDTH, picker = false }: { wi
   const bridgePath = useS((s) => s.bridgePath)
   const [hoverAction, setHoverAction] = useState<string | null>(null)
   const syncBusy = useS((st) => st.syncBusy)
-  // Working durations tick here only — the rest of the app does not
-  // re-render for a sidebar clock. The blink tick runs only while some
-  // account is actually working.
-  const now = useNow(15_000)
+  // The working spinner ticks here only — the rest of the app does not
+  // re-render for a sidebar animation. The interval runs only while
+  // some account is actually working (useTick cleans it up otherwise),
+  // and each frame re-reads the clock so elapsed times stay current.
+  const idleNow = useNow(15_000)
   const anyWorking = accounts.some((a) => isWorkingKind(accountActivity(a)))
-  const blink = useTick(700, anyWorking)
+  const spinTick = useTick(120, anyWorking)
+  const now = anyWorking ? Date.now() : idleNow
   const loading = sessions.status === "loading" && !sessions.data
   const tick = useTick(80, loading)
   const scroll = useRef<ScrollBoxRenderable>(null)
   const focused = focus === "sidebar"
   const dims = useDims()
-  // Short terminals: the status lines stay, the hint/version footer go,
-  // so the chat list keeps its rows.
+  // Short terminals: the hint/version footer go, so the chat list
+  // keeps its rows (accounts are one line each either way).
   const short = dims.height > 0 && dims.height <= 28
   const list = sessions.data ?? []
   const contentWidth = columns - (picker ? 2 : 1)
@@ -52,12 +54,18 @@ export function Sidebar({ width: columns = SIDEBAR_WIDTH, picker = false }: { wi
   const unreadWidth = unreadLabel.length
   const metadataGap = picker ? 3 : 0
   const titleInset = picker ? 4 : 3
-  // Fleet summary under Accounts; when the full counts don't fit, the
-  // idle/connecting tail drops instead of truncating mid-count.
-  const fleetFull = accountsStatusSummary(accounts)
+  // Fleet summary under Accounts, icon + count ("⠋2 · ⚠1 · ●4");
+  // when it doesn't fit, the idle/connecting tail drops instead of
+  // truncating mid-count.
+  const fleetFull = accountsStatusSummaryCompact(accounts, { tick: spinTick })
   const fleetAvail = Math.max(6, contentWidth - titleInset - 1)
   const fleetSummary = width(fleetFull) <= fleetAvail ? fleetFull
-    : accountsStatusSummary(accounts, { short: true }) || fleetFull
+    : accountsStatusSummaryCompact(accounts, { short: true, tick: spinTick }) || fleetFull
+  // One status icon (+ elapsed time while working) per account, on
+  // the account's only line. The column is padded to the widest
+  // status so labels stay aligned while one account spins.
+  const statuses = accounts.map((a) => accountStatusCompact(a, now, spinTick))
+  const statusWidth = Math.max(1, ...statuses.map((s) => width(s)))
   const titleWidths = rows.map(({ unread }) => contentWidth - titleInset - (picker ? 3 + unreadWidth + metadataGap + dateWidth : unread ? 4 + width(unread) : 2))
   const titles = rows.map(({ title }, i) => truncate(title, titleWidths[i]!))
   const labels = new Map<string, number>()
@@ -103,89 +111,87 @@ export function Sidebar({ width: columns = SIDEBAR_WIDTH, picker = false }: { wi
             const on = a.id === activeAccountId
             const selected = focused && accountIndex === i
             const kind = accountActivity(a)
-            // Green idle, gently blinking yellow while working, red for
-            // approval/offline, steady yellow when sign-in is needed.
-            const dot = kind === "idle" ? theme.green
-              : isWorkingKind(kind) ? (blink % 2 ? mix(theme.yellow, theme.bg, 0.55) : theme.yellow)
+            // Status icon replaces the dot: spinning yellow + elapsed
+            // time while working, ⚠ red approval, ● green idle, ✕ red
+            // offline, ! yellow sign-in, ◌ faint connecting.
+            const status = statuses[i]!
+            const statusColor = kind === "idle" ? theme.green
+              : isWorkingKind(kind) || kind === "auth" ? theme.yellow
               : kind === "approval" || kind === "offline" ? theme.red
-              : kind === "auth" ? theme.yellow : theme.textFaint
-            const statusColor = isWorkingKind(kind) ? theme.yellow
-              : kind === "approval" || kind === "offline" ? theme.red
-              : kind === "auth" ? theme.yellow
-              : kind === "idle" ? theme.textMuted : theme.textFaint
+              : theme.textFaint
             const badges = a.unread ? String(a.unread > 99 ? "99+" : a.unread) : ""
             const usage = usageBadge(a.usage)
             const level = usageLevel(a.usage)
             const usageColor = level === "crit" ? theme.red : level === "warn" ? theme.yellow : theme.textMuted
-            const summary = on ? usageSummary(a.usage) : ""
-            // Status under the label, unread beside it; a row too narrow
-            // for the words falls back to icon + duration.
-            const statusAvail = Math.max(6, contentWidth - titleInset - 2)
-            const unreadText = a.unread ? `${a.unread > 99 ? "99+" : a.unread} unread` : ""
-            const fullStatus = [accountStatusLabel(a, now), unreadText].filter(Boolean).join(" · ")
-            const status = width(fullStatus) <= statusAvail ? fullStatus
-              : [accountStatusCompact(a, now), a.unread ? String(a.unread > 99 ? "99+" : a.unread) : ""]
-                  .filter(Boolean).join(" · ")
-            const labelWidth = Math.max(6, contentWidth - titleInset - width(badges) - (badges ? 1 : 0) - width(usage) - (usage ? 1 : 0) - 16)
+            const shortcut = `^${i + 1}`
+            // The right cluster (usage, unread, ^N, ✎, ✕) and the
+            // status icon + time never shrink; the label truncates
+            // first on a narrow row.
+            const rightWidth = (usage ? width(usage) + 1 : 0) + (badges ? width(badges) + 1 : 0)
+              + width(shortcut) + 1 + 6
+            const labelAvail = contentWidth - (picker ? 0 : 1) - (1 + statusWidth + 1) - rightWidth
+            // Plan/reset text rides the same line only when the whole
+            // label plus it fit (the wide picker); the usage badge
+            // stays either way and opens the detail on click.
+            const plan = on ? usageSummary(a.usage) : ""
+            const summary = plan && width(a.label) + 1 + width(plan) <= labelAvail ? plan : ""
+            const labelWidth = Math.max(3, labelAvail - (summary ? width(summary) + 1 : 0))
             const hoveredRemove = hoverAction === `remove:${a.id}`
             const hoveredRename = hoverAction === `rename:${a.id}`
             return (
-              <box key={a.id} flexDirection="column" flexShrink={0} backgroundColor={selected ? theme.selection : on ? theme.card : undefined}>
-                <box flexDirection="row" height={1} flexShrink={0}
-                  {...(picker ? {} : { border: ["left"] as const, borderStyle: "heavy" as const, borderColor: on ? theme.link : theme.bg })}
-                  onMouseDown={() => { ctl.store.set({ sidebarAccountIndex: i, focus: "sidebar" }); void ctl.switchAccount(a.id) }}>
-                  <text width={titleInset - (picker ? 0 : 1)} flexShrink={0} selectable={false} wrapMode="none">
-                    <span fg={selected ? theme.metaBlue : dot}>{selected ? "›" : "●"}</span><span>{picker ? "  " : " "}</span>
-                  </text>
-                  <text fg={on ? theme.text : theme.textMuted} attributes={on ? TextAttributes.BOLD : 0}
-                    selectable={false} wrapMode="none" maxWidth={labelWidth}>
-                    {truncate(a.label, labelWidth)}
-                  </text>
-                  <box flexGrow={1} />
-                  {usage ? <text fg={usageColor} attributes={level === "warn" || level === "crit" ? TextAttributes.BOLD : 0} selectable={false} marginRight={1}>{usage}</text> : null}
-                  {badges ? <text fg={theme.link} attributes={TextAttributes.BOLD} selectable={false} marginRight={1}>{badges}</text> : null}
-                  <text fg={theme.textFaint} selectable={false} marginRight={1}>{`^${i + 1}`}</text>
-                  <box flexShrink={0} backgroundColor={hoveredRename || selected ? theme.selection : undefined}
-                    onMouseOver={() => setHoverAction(`rename:${a.id}`)}
-                    onMouseOut={() => setHoverAction((h) => (h === `rename:${a.id}` ? null : h))}
-                    onMouseDown={(e) => {
-                      // Rename this account without switching to it first.
-                      e.stopPropagation()
-                      ctl.store.set({ sidebarAccountIndex: i, focus: "sidebar" })
-                      ctl.promptRenameAccount(a.id)
-                    }}>
-                    <text fg={hoveredRename || selected ? theme.link : theme.textMuted}
-                      attributes={TextAttributes.BOLD} selectable={false}>{` ✎ `}</text>
+              <box key={a.id} flexDirection="row" height={1} flexShrink={0}
+                backgroundColor={selected ? theme.selection : on ? theme.card : undefined}
+                {...(picker ? {} : { border: ["left"] as const, borderStyle: "heavy" as const, borderColor: on ? theme.link : theme.bg })}
+                onMouseDown={() => { ctl.store.set({ sidebarAccountIndex: i, focus: "sidebar" }); void ctl.switchAccount(a.id) }}>
+                <text flexShrink={0} selectable={false} wrapMode="none">
+                  <span fg={theme.metaBlue} attributes={TextAttributes.BOLD}>{selected ? "›" : " "}</span>
+                  <span fg={statusColor}
+                    attributes={kind === "approval" || isWorkingKind(kind) ? TextAttributes.BOLD : 0}>
+                    {status + " ".repeat(statusWidth - width(status) + 1)}
+                  </span>
+                </text>
+                <text fg={on ? theme.text : theme.textMuted} attributes={on ? TextAttributes.BOLD : 0}
+                  selectable={false} wrapMode="none" maxWidth={labelWidth} flexShrink={1}>
+                  {truncate(a.label, labelWidth)}
+                </text>
+                {summary ? (
+                  <box flexShrink={0} marginLeft={1}
+                    onMouseDown={(e) => { e.stopPropagation(); void ctl.showUsage(a.id) }}>
+                    <text fg={theme.textFaint} selectable={false} wrapMode="none">{summary}</text>
                   </box>
-                  <box flexShrink={0} backgroundColor={hoveredRemove || selected ? theme.selection : undefined}
-                    onMouseOver={() => setHoverAction(`remove:${a.id}`)}
-                    onMouseOut={() => setHoverAction((h) => (h === `remove:${a.id}` ? null : h))}
-                    onMouseDown={(e) => {
-                      // Remove this account without switching to it first.
-                      e.stopPropagation()
-                      ctl.store.set({ sidebarAccountIndex: i, focus: "sidebar" })
-                      ctl.confirmRemoveAccount(a.id)
-                    }}>
-                    <text fg={hoveredRemove || selected ? theme.red : theme.textMuted}
-                      attributes={TextAttributes.BOLD} selectable={false}>{` ✕ `}</text>
+                ) : null}
+                <box flexGrow={1} />
+                {usage ? (
+                  <box flexShrink={0} marginRight={1}
+                    onMouseDown={(e) => { e.stopPropagation(); void ctl.showUsage(a.id) }}>
+                    <text fg={usageColor} attributes={level === "warn" || level === "crit" ? TextAttributes.BOLD : 0} selectable={false}>{usage}</text>
                   </box>
+                ) : null}
+                {badges ? <text fg={theme.link} attributes={TextAttributes.BOLD} selectable={false} marginRight={1} flexShrink={0}>{badges}</text> : null}
+                <text fg={theme.textFaint} selectable={false} marginRight={1} flexShrink={0}>{shortcut}</text>
+                <box flexShrink={0} backgroundColor={hoveredRename || selected ? theme.selection : undefined}
+                  onMouseOver={() => setHoverAction(`rename:${a.id}`)}
+                  onMouseOut={() => setHoverAction((h) => (h === `rename:${a.id}` ? null : h))}
+                  onMouseDown={(e) => {
+                    // Rename this account without switching to it first.
+                    e.stopPropagation()
+                    ctl.store.set({ sidebarAccountIndex: i, focus: "sidebar" })
+                    ctl.promptRenameAccount(a.id)
+                  }}>
+                  <text fg={hoveredRename || selected ? theme.link : theme.textMuted}
+                    attributes={TextAttributes.BOLD} selectable={false}>{` ✎ `}</text>
                 </box>
-                <box flexDirection="row" height={1} flexShrink={0} paddingLeft={titleInset + (picker ? 0 : 1)}
-                  {...(picker ? {} : { border: ["left"] as const, borderStyle: "heavy" as const, borderColor: on ? theme.link : theme.bg })}
-                  onMouseDown={() => { ctl.store.set({ sidebarAccountIndex: i, focus: "sidebar" }); void ctl.switchAccount(a.id) }}>
-                  <text fg={statusColor}
-                    attributes={kind === "approval" || isWorkingKind(kind) ? TextAttributes.BOLD : 0}
-                    selectable={false} wrapMode="none" flexShrink={0}>
-                    {truncate(status, statusAvail)}
-                  </text>
-                  {summary ? (
-                    <box flexShrink={1} marginLeft={1}
-                      onMouseDown={(e) => { e.stopPropagation(); void ctl.showUsage(a.id) }}>
-                      <text fg={theme.textFaint} selectable={false} wrapMode="none">
-                        {truncate(`· ${summary}`, Math.max(0, statusAvail - width(status) - 1))}
-                      </text>
-                    </box>
-                  ) : null}
+                <box flexShrink={0} backgroundColor={hoveredRemove || selected ? theme.selection : undefined}
+                  onMouseOver={() => setHoverAction(`remove:${a.id}`)}
+                  onMouseOut={() => setHoverAction((h) => (h === `remove:${a.id}` ? null : h))}
+                  onMouseDown={(e) => {
+                    // Remove this account without switching to it first.
+                    e.stopPropagation()
+                    ctl.store.set({ sidebarAccountIndex: i, focus: "sidebar" })
+                    ctl.confirmRemoveAccount(a.id)
+                  }}>
+                  <text fg={hoveredRemove || selected ? theme.red : theme.textMuted}
+                    attributes={TextAttributes.BOLD} selectable={false}>{` ✕ `}</text>
                 </box>
               </box>
             )

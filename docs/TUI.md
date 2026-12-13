@@ -103,6 +103,16 @@ python -m muse_cli.bridge  (muse_cli/bridge.py)  ── owns the Gateway
   and all choices fit; resize or use the Muse app if they do not fit. `r`
   refreshes, `Esc` closes, and `F2` reopens. Known deadlines clear requests
   locally even if the approval service is unavailable or Muse disconnects.
+- The account list is one line per account: a status icon, the label, then
+  usage, unread, `^N`, `✎` rename and `✕` remove. The icon is an animated
+  braille spinner with elapsed time while working (tool/browser tasks spin
+  too), `⚠` waiting for approval, `●` idle, `✕` offline, `!` sign-in needed,
+  `◌` connecting; the label truncates before the icon or the right-hand
+  badges do. The fleet summary above the list (and in the header, minus the
+  idle tail) is icon + count, e.g. `⠋2 · ⚠1 · ●4`. `F1` explains the icons;
+  `/accounts` overview cards keep the full wording ("working 2m",
+  "⚠ approval", "idle", …). The spinner ticks about every 120 ms inside the
+  sidebar only, and only while some account is working.
 - `Ctrl+R` (or **Quote a message…** in the palette) opens a picker of the
   chat's messages. `Ctrl+R` with text selected within one transcript message
   quotes that entire message; a selection across messages opens the picker.
@@ -229,7 +239,10 @@ once and Deny.
 ```
 
 - `at_ms` is `occurred_at_ms` (fallback `display_text_updated_at_ms`).
-- `final` is false while the assistant is still writing (no `status`).
+- `final` is false while the assistant is still writing (no `status`, or
+  only an in-flight one such as `streaming`/`in_progress`; only a terminal
+  status is final). An empty such draft becomes no message at all, but the
+  bridge still counts it as work (below).
 - `push` is true for proactive assistant messages: their
   `reply_to_message_id` points at the message itself. The bridge's send
   tracker and `cli.is_reply` both use that self-reference check.
@@ -277,10 +290,23 @@ The app matches them by `recording_id` and ignores events after cancellation.
 
 Account rows (the `accounts` method, and `account_status` events) carry
 the working/status contract: `working` (bool; `thinking` is its alias) is
-true while a send from this app is in flight, an assistant draft/pending
-reply is unfinished — including work started elsewhere that the tracker
-merely observes — or the newest message card shows an active tool/browser
-task. `working_since` is the epoch-ms start of that work (null when not
+true account-wide, not just in the open chat — while a send from this app
+is in flight, an assistant draft/pending reply is unfinished (empty
+drafts included), a message card shows an active tool/browser task, or
+the newest user message in a chat has no final assistant reply after it
+yet (a turn started on web/phone/MCP, and the silent stretches between
+messages while tools/subagents run; proactive pushes do not answer it,
+and an unanswered message with no session activity for over two hours
+stops counting). Detection: the tracker polls the open chat as below,
+and every account also polls `sessions.list` (8 s focused, 16 s
+background, staggered per account at connect) — a chat whose
+`updated_at_ms`/`snippet`/`status` changed, that was updated in the last
+30 minutes when first seen, or that is already known working (re-probed
+every 30 s) gets a history probe (at most three per poll) whose newest
+events are scanned for draft/card/unanswered evidence. A final reply
+answers the turn and clears working at once; evidence merely sliding
+out of the history window keeps a two-minute grace. `sessions.list`
+status `active` is the session lifecycle, never work by itself. `working_since` is the epoch-ms start of that work (null when not
 working) and `last_activity_at` the epoch-ms of the latest message, draft,
 approval or connection activity (null before any). `activity` is one of
 `working`, `tool`, `browser`, `approval`, `idle`, `offline`, `auth`,

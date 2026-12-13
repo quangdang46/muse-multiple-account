@@ -1,5 +1,5 @@
 import { TextAttributes } from "@opentui/core"
-import { accountActivity, accountsStatusSummary } from "../account-status"
+import { accountActivity, accountsStatusSummaryCompact } from "../account-status"
 import { useApp, useS, useTick } from "../context"
 import { usageBadge, usageLevel, width } from "../format"
 import { VIEWS } from "../store"
@@ -29,10 +29,11 @@ export function Header(props: { width: number; divider: boolean }) {
   const level = usageLevel(account?.usage)
   const usageColor = level === "crit" ? theme.red : level === "warn" ? theme.yellow : theme.textMuted
   const showUsage = !!usage && props.width >= 96
-  // Fleet status in short form ("2 working · 1 approval"); quiet fleets
-  // and narrow headers show nothing. It replaces the other-accounts
-  // badge until there is room for both.
-  const fleet = accounts.length > 1 ? accountsStatusSummary(accounts, { short: true }) : ""
+  // Fleet status in short icon form ("⠋2 · ⚠1"); quiet fleets and
+  // narrow headers show nothing. It replaces the other-accounts badge
+  // until there is room for both. The frame is static here — the
+  // sidebar owns the spinner tick.
+  const fleet = accounts.length > 1 ? accountsStatusSummaryCompact(accounts, { short: true }) : ""
   const showFleet = !!fleet && props.width >= 96 + width(fleet)
   const fleetColor = accounts.some((a) => accountActivity(a) === "approval") ? theme.red : theme.yellow
   const showOtherUnread = otherUnread > 0 && (!showFleet || props.width >= 132 + width(fleet))
