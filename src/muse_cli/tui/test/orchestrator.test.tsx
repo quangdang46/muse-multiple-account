@@ -2,7 +2,7 @@ import { afterEach, describe, expect, test } from "bun:test"
 import { testRender } from "@opentui/react/test-utils"
 import { App } from "../src/app"
 import { Bridge } from "../src/bridge"
-import { orchRows } from "../src/components/Orchestrator"
+import { bar, orchHints, orchRows } from "../src/components/Orchestrator"
 import { AppContext } from "../src/context"
 import { Controller } from "../src/controller"
 import type { Approval } from "../src/protocol"
@@ -59,24 +59,25 @@ const approval = (overrides: Partial<Approval> = {}): Approval => ({
 
 describe("Orchestrator tab", () => {
   test("renders goals, workers and needs-you with every status", async () => {
-    const { fake, frame, open, store } = await mount()
+    const { fake, frame, open, store } = await mount(120, 64)
     fake.setApprovals([approval()], "work")
     const f = await open()
     expect(store.get().view).toBe("orchestrator")
     expect(fake.sent.some((r) => r.method === "orchestrate_board")).toBe(true)
     // Goals + tasks, all statuses from the seed board.
-    for (const text of ["Goals", "Ship the release", "pursuing", "nudges 3/12", "rounds 2/6",
+    for (const text of ["GOALS", "Ship the release", "pursuing", "nudges", "3/12", "rounds", "2/6",
       "Draft release notes", "waiting approval", "Tag the build",
       "Clean the inbox", "paused", "Archive old threads", "blocked",
       "Book the venue", "achieved", "Signed copy in Drive",
       "Research competitors", "budget limited", "Scrape pricing pages", "failed"])
       expect(f).toContain(text)
     // Workers with live status + usage.
-    for (const text of ["Workers", "Personal", "Work", "28%"]) expect(f).toContain(text)
+    for (const text of ["WORKERS", "Personal", "Work", "28%", "█", "░"]) expect(f).toContain(text)
     // Needs-you: the pending approval and the unresolved inbox items,
     // but not the resolved one.
-    for (const text of ["Needs you", "Post the announcement", "Approve", "Deny",
-      "Which label scheme", "Research went quiet", "Nudge", "Resolved"])
+    for (const text of ["NEEDS YOU", "Post the announcement", "[A] Approve", "[D] Deny",
+      "Which label scheme", "Research went quiet", "[N] Nudge", "[R] Resolved",
+      "╭", "╰", "pursuing", "needs you"])
       expect(f).toContain(text)
     expect(f).not.toContain("Venue booked")
     expect(f).toContain("Pause all")
@@ -98,7 +99,7 @@ describe("Orchestrator tab", () => {
         { action: "resume_goal", goal_id: "og1" },
       ])
     s.mockInput.pressKey("P", { shift: true }) // kill switch
-    await frame((x) => x.includes("⏸ paused") && x.includes("Resume all"))
+    await frame((x) => x.includes("PAUSED") && x.includes("Resume all"))
     expect(fake.sent.at(-1)).toMatchObject({ method: "orchestrate_action", params: { action: "pause_all" } })
   })
 
@@ -106,7 +107,7 @@ describe("Orchestrator tab", () => {
     const { frame, open, setup: s, store } = await mount()
     await open()
     s.mockInput.pressTab()
-    await frame((x) => x.includes("▸ Workers"))
+    await frame((x) => x.includes("▸ WORKERS"))
     s.mockInput.pressArrow("down") // Personal -> Work
     s.mockInput.pressEnter()
     await frame((x) => x.includes("Message your Muse"))
@@ -121,9 +122,9 @@ describe("Orchestrator tab", () => {
     await open()
     s.mockInput.pressTab()
     s.mockInput.pressTab()
-    await frame((x) => x.includes("▸ Needs you"))
+    await frame((x) => x.includes("▸ NEEDS YOU"))
     s.mockInput.pressKey("a") // approval is first: allow_once on its account
-    await frame((x) => x.includes("Approved") && !x.includes("Approve   Deny"))
+    await frame((x) => x.includes("Approved") && !x.includes("[A] Approve"))
     expect(fake.sent.filter((r) => r.method === "approval_decide").map((r) => r.params))
       .toEqual([{ account_id: "work", id: "ap-orch", decision: "allow_once", revision: 1 }])
     s.mockInput.pressEnter() // newest inbox item -> nudge its task
@@ -131,7 +132,7 @@ describe("Orchestrator tab", () => {
     expect(fake.sent.filter((r) => r.method === "orchestrate_action").map((r) => r.params))
       .toEqual([{ action: "nudge_task", task_id: "ot4" }])
     s.mockInput.pressArrow("down")
-    s.mockInput.pressKey("x") // older inbox item -> resolve
+    s.mockInput.pressKey("r") // older inbox item -> resolve ([R] Resolved)
     await frame((x) => x.includes("Marked resolved") && !x.includes("Research went quiet"))
     expect(fake.sent.filter((r) => r.method === "orchestrate_action").map((r) => r.params))
       .toEqual([
@@ -144,7 +145,7 @@ describe("Orchestrator tab", () => {
     const { frame, setup: s, store } = await mount(120, 42, { orchFails: true })
     s.mockInput.pressKey("o", { ctrl: true })
     const f = await frame((x) => x.includes("Couldn't load the board"))
-    expect(f).toContain("Workers") // accounts still render from state
+    expect(f).toContain("WORKERS") // accounts still render from state
     expect(f).toContain("Personal")
     expect(store.get().orchestrator.status).toBe("error")
     s.mockInput.pressKey("o", { ctrl: true }) // Ctrl+O again -> back to chat
@@ -156,7 +157,7 @@ describe("Orchestrator tab", () => {
     const { open, store } = await mount(64, 42)
     const f = await open()
     expect(f).toContain("Orchestrator")
-    expect(f).toContain("Goals")
+    expect(f).toContain("GOALS")
     expect(f).toContain("Ship the release")
     for (const line of f.split("\n")) expect([...line].length).toBeLessThanOrEqual(64)
     expect(store.get().view).toBe("orchestrator")
@@ -179,5 +180,27 @@ describe("Orchestrator tab", () => {
     }
     expect(orchRows(s).needs.map((r) => r.kind === "approval" ? r.approval.id : r.kind === "inbox" ? r.item.id : ""))
       .toEqual(["ap-orch", "new", "old"])
+  })
+})
+
+describe("orchestrator helpers", () => {
+  test("bar renders filled and empty cells", () => {
+    expect(bar(0, 4, 8)).toBe("░░░░░░░░")
+    expect(bar(2, 4, 8)).toBe("████░░░░")
+    expect(bar(9, 4, 8)).toBe("████████")
+    expect(bar(1, 0, 4)).toBe("░░░░")
+  })
+
+  test("hints follow region and selected row", () => {
+    const s = initialState()
+    s.accounts = [{ id: "work", label: "Work" } as any]
+    s.approvals = [{ ...approval(), account_id: "work" }]
+    s.orchestrator = { status: "ready", data: { paused: false, goals: [], tasks: [], inbox: [] } }
+    s.orchRegion = "needs"
+    expect(orchHints(s).map(([k]) => k)).toEqual(["a", "d", "Tab", "P"])
+    s.orchRegion = "workers"
+    expect(orchHints(s)[0]).toEqual(["↵", "Open chat"])
+    s.orchRegion = "goals"
+    expect(orchHints(s).map(([k]) => k)).toEqual(["Tab", "P"])
   })
 })
