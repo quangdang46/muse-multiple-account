@@ -149,6 +149,15 @@ approvals handed back to a human), and whether the kill switch
 the tab reflects changes made by the watchdog
 (`muse orchestrate run`), the CLI, or an MCP client alike, and
 finished tasks drop out of the open list instead of being re-reported.
+Layout: a summary bar (pursuing / working / needs-you / budget, kill
+switch), then bordered GOALS, WORKERS and NEEDS YOU panels — the
+focused panel has a blue border, the selected row is highlighted, and
+the footer hints follow the focused region. `Tab` moves between
+panels, `↑↓` selects, `Enter` is the row's main action (pause/resume
+goal, nudge task, open worker chat, approve); Needs-You cards also
+take `a`/`d` (approve/deny), `n` (nudge) and `r` (resolved), `x`
+closes a task, and `Shift+P` is the kill switch. Narrow terminals
+stack the panels in one scroll.
 Design, CLI and policy: [docs/ORCHESTRATOR.md](ORCHESTRATOR.md).
 
 ### Launcher

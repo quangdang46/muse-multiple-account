@@ -11,14 +11,16 @@ import { Kbd } from "./components/common"
 import { Composer, type ComposerHandle } from "./components/Composer"
 import { Header } from "./components/Header"
 import { ApprovalBar, Approvals, Confirm, CopyMode, Detail, Help, ConnectPrompt, Palette, Prompt, QuoteMode, Toasts, AccountsOverview } from "./components/Overlays"
-import { ORCH_REGIONS, Orchestrator, orchEnter, orchRows } from "./components/Orchestrator"
+import { ORCH_REGIONS, Orchestrator, orchEnter, orchHints, orchRows } from "./components/Orchestrator"
 import { MAIL_SPLIT, PANEL_HINTS, Panel, feedDetail, feedMeta, goalDetail, ideaDetail, panelItems, runDetail, taskName } from "./components/Panels"
 import { SIDEBAR_WIDTH, Sidebar } from "./components/Sidebar"
 import { Splash } from "./components/Splash"
 import { Transcript } from "./components/Transcript"
 
 function StatusBar(props: { width: number; inlineSend: boolean; aligned: boolean }) {
-  const { ctl } = useApp()
+  const { ctl, store } = useApp()
+  // Orchestrator hints follow the focused region and selected row.
+  useS((s) => s.orchRegion); useS((s) => s.orchIndex); useS((s) => s.orchestrator)
   const focus = useS((s) => s.focus)
   const view = useS((s) => s.view)
   const awaiting = useS((s) => s.awaiting)
@@ -27,7 +29,8 @@ function StatusBar(props: { width: number; inlineSend: boolean; aligned: boolean
   const off = useS((s) => s.view !== "chat" && s[s.view].off === true)
   const composing = view === "chat" && focus === "composer"
   const showSend = composing && !props.inlineSend
-  const panel = view !== "chat" && focus === "list" && !off ? PANEL_HINTS[view] : null
+  const panel = view !== "chat" && focus === "list" && !off
+    ? view === "orchestrator" ? orchHints(store.get()) : PANEL_HINTS[view] : null
   const tiny = props.width < (showSend ? 72 : 54)
   const compactBar = props.width < 80 || props.aligned
   return (
@@ -37,7 +40,7 @@ function StatusBar(props: { width: number; inlineSend: boolean; aligned: boolean
       {composing && props.width >= (props.aligned ? 85 : 96) ? <Kbd k="Shift+↵" label="New line" dim /> : null}
       {composing && props.width >= 60 ? <Kbd k="Ctrl+R" label="Quote" dim /> : null}
       {panel && props.width >= 80 ? <Kbd k="↑↓" label="Move" dim /> : null}
-      {panel && props.width >= (view === "files" ? 38 : 56) ? (props.width >= 128 ? panel : panel.slice(0, 1)).map(([key, label]) => <Kbd key={key} k={key} label={label} dim />) : null}
+      {panel && props.width >= (view === "files" ? 38 : 56) ? (props.width >= 110 ? panel : panel.slice(0, 2)).map(([key, label]) => <Kbd key={key} k={key} label={label} dim />) : null}
       {panel && props.width >= 70 ? <Kbd k="r" label="Refresh" dim /> : null}
       <box flexGrow={1} />
       {call !== "idle" ? (
@@ -356,7 +359,12 @@ export function App() {
     if (name === "end") return set(list.length - 1), true
     if (name === "pageup") return set(cur - 5), true
     if (name === "pagedown") return set(cur + 5), true
-    if (name === "r") return void ctl.loadOrchestrator(), true
+    if (name === "r") {
+      const row = list[cur]
+      if (row?.kind === "inbox")
+        return void ctl.orchAction({ action: "resolve_inbox", inbox_id: row.item.id }, "Marked resolved"), true
+      return void ctl.loadOrchestrator(), true
+    }
     if (name === "p" && shift) {
       const paused = s.orchestrator.data?.paused
       void ctl.orchAction({ action: paused ? "resume_all" : "pause_all" },
