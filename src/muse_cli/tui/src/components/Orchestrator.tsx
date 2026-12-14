@@ -2,6 +2,7 @@ import { TextAttributes, type ScrollBoxRenderable, type TextareaRenderable } fro
 import { useKeyboard } from "@opentui/react"
 import { useEffect, useMemo, useRef, useState, type ReactNode, type RefObject } from "react"
 import { accountActivity, isWorkingKind, pendingApprovals, workingDuration } from "../account-status"
+import { accountAutoApprove, approvalAutoApproveReason, inboxAutoApproveReason } from "../auto-approve"
 import type { Controller } from "../controller"
 import { useApp, useDims, useNow, useS, useTick } from "../context"
 import { accountUsagePercent, ago, oneLine, timestampMs, truncate, width } from "../format"
@@ -70,8 +71,10 @@ export function orchRows(s: State): Record<OrchRegion, OrchRow[]> {
   const approvals = [...s.approvals].sort((a, b) =>
     (a.expires_at_ms ?? Infinity) - (b.expires_at_ms ?? Infinity))
   const covered = new Set(approvals.map((a) => a.id))
+  const decided = new Set((s.decidedApprovals ?? []).map((k) => k.split(":").slice(1).join(":")))
   const inbox = (board?.inbox ?? [])
-    .filter((i) => !i.resolved_at && !(i.approval_id && covered.has(i.approval_id)))
+    .filter((i) => !i.resolved_at && !(i.approval_id && covered.has(i.approval_id)) &&
+      !(i.approval_id && decided.has(i.approval_id)))
     .sort((a, b) => (timestampMs(b.created_at) ?? 0) - (timestampMs(a.created_at) ?? 0))
   return {
     goals: goalRows,
@@ -451,7 +454,8 @@ function OrchComposer(props: { focused: boolean; disabled: boolean; hint: string
     const covered = new Set(approvals.map((a) => a.id))
     const inbox = (board?.inbox ?? []).filter((i) =>
       !i.resolved_at && !(i.approval_id && covered.has(i.approval_id)))
-    return mentionCandidates(accounts, board, approvals, inbox)
+    return mentionCandidates(accounts, board, approvals, inbox,
+      store.get().autoApproveGlobal)
   }, [accounts, board, approvals])
   const mentionList = useMemo(
     () => (token ? mentionMatches(candidates, token.query).slice(0, 8) : []),
@@ -1052,11 +1056,17 @@ function NeedsDetailView(props: {
   onBack: () => void
 }) {
   const { ctl } = useApp()
+  const accounts = useS((s) => s.accounts)
+  const global = useS((s) => s.autoApproveGlobal)
   const [reply, setReply] = useState("")
   const [sent, setSent] = useState(false)
   const a = props.approval
   const item = props.item
-  const blocked = a?.auto_approve_blocked_reason || item?.auto_approve_blocked_reason
+  const blocked = a
+    ? approvalAutoApproveReason(a, accounts.find((x) => x.id === a.account_id), global)
+    : item
+      ? inboxAutoApproveReason(item, accounts.find((x) => x.id === item.account_id), global)
+      : ""
   const send = () => {
     const body = reply.trim()
     if (!body || sent) return
@@ -1115,7 +1125,7 @@ function NeedsDetailView(props: {
             </text>
           )}
           {blocked ? (
-            <text fg={theme.yellow} wrapMode="word" marginTop={1}>
+            <text fg={theme.yellow} attributes={TextAttributes.BOLD} wrapMode="word" marginTop={1}>
               {`⚠ Không tự duyệt: ${blocked}`}
             </text>
           ) : null}
@@ -1497,7 +1507,7 @@ export function Orchestrator(props: { width: number }) {
         const quota = pct === undefined ? "" : pct === null ? "∞" : `${Math.round(pct)}%`
         const held = heldTask(a.id)
         const actLabel = a.activity_label?.trim()
-        const policy = a.auto_approve ?? "off"
+        const policy = accountAutoApprove(a, store.get().autoApproveGlobal).policy
         const detailText = held ? `▸ ${held.title}`
           : actLabel && actLabel.toLowerCase() !== activity ? actLabel
           : pendingApprovals(a) ? `${pendingApprovals(a)} approval waiting` : "ready"
@@ -1522,8 +1532,8 @@ export function Orchestrator(props: { width: number }) {
               <text fg={held ? theme.textSoft : theme.textMuted} flexGrow={1} flexShrink={1} wrapMode="none">
                 {truncate(detailText, Math.max(8, innerW - 22))}
               </text>
-              <text fg={policy === "off" ? theme.textFaint : policy === "safe" ? theme.green : theme.yellow}
-                attributes={policy !== "off" ? TextAttributes.BOLD : 0}
+              <text fg={policy === "off" ? theme.red : policy === "safe" ? theme.green : theme.yellow}
+                attributes={TextAttributes.BOLD}
                 flexShrink={0} selectable={false} wrapMode="none">
                 {`aa:${policy}`}
               </text>
@@ -1549,8 +1559,9 @@ export function Orchestrator(props: { width: number }) {
 
   const openNeeds = (row: OrchRow, i: number) => {
     select("needs", i)
-    if (row.kind === "approval")
-      store.set({ orchNeedsDetail: { kind: "approval", id: row.approval.id, account_id: row.approval.account_id } })
+    // Refresh first: backend re-judges auto-approve before the detail
+    // (with Approve/Deny) is shown for a card it could decide itself.
+    if (row.kind === "approval") void ctl.openNeedsApproval(row.approval)
     else if (row.kind === "inbox")
       store.set({ orchNeedsDetail: { kind: "inbox", id: row.item.id, account_id: row.item.account_id ?? undefined } })
   }
@@ -1593,6 +1604,11 @@ export function Orchestrator(props: { width: number }) {
               <text fg={theme.text} wrapMode="none">
                 {truncate(oneLine(a.action || a.title), Math.max(10, rightInnerW - 2))}
               </text>
+              <text fg={theme.yellow} wrapMode="none">
+                {truncate(`Không tự duyệt: ${approvalAutoApproveReason(
+                  a, accounts.find((x) => x.id === a.account_id), store.get().autoApproveGlobal)}`,
+                  Math.max(10, rightInnerW - 2))}
+              </text>
             </box>
           )
         }
@@ -1628,6 +1644,14 @@ export function Orchestrator(props: { width: number }) {
             <text fg={theme.textSoft} wrapMode="none">
               {truncate(oneLine(item.title || item.text), Math.max(10, rightInnerW - 2))}
             </text>
+            {inboxAutoApproveReason(item, accounts.find((x) => x.id === item.account_id),
+                store.get().autoApproveGlobal) ? (
+              <text fg={theme.yellow} wrapMode="none">
+                {truncate(`Không tự duyệt: ${inboxAutoApproveReason(
+                  item, accounts.find((x) => x.id === item.account_id), store.get().autoApproveGlobal)}`,
+                  Math.max(10, rightInnerW - 2))}
+              </text>
+            ) : null}
           </box>
         )
       })}
@@ -1725,7 +1749,7 @@ export function Orchestrator(props: { width: number }) {
               {`@${accountAlias(a, board)} ${a.label}`}
             </text>
             <text fg={theme.textMuted} wrapMode="none">
-              {`${accountActivity(a).replace(/_/g, " ")} · aa:${a.auto_approve ?? "off"}`}
+              {`${accountActivity(a).replace(/_/g, " ")} · ${accountAutoApprove(a, store.get().autoApproveGlobal).label}`}
             </text>
             <box flexGrow={1} />
             <text fg={theme.link} selectable={false} wrapMode="none">
@@ -1994,7 +2018,7 @@ export function Orchestrator(props: { width: number }) {
                 ? `working ${workingDuration(detailAccount.working_since, now)}` : "",
               detailAccount.unread ? `${detailAccount.unread} unread` : "",
               pendingApprovals(detailAccount) ? `${pendingApprovals(detailAccount)} approval waiting` : "",
-              `auto-approve ${detailAccount.auto_approve ?? "off"}`,
+              accountAutoApprove(detailAccount, store.get().autoApproveGlobal).label,
               detailAccount.identity_name ?? "",
             ].filter(Boolean).join(" · ")}
           </text>

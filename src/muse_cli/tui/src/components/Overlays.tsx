@@ -3,10 +3,11 @@ import { useKeyboard, useRenderer } from "@opentui/react"
 import { useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react"
 import { copyText } from "../clipboard"
 import { accountActivity, accountStatusLabel, accountsStatusSummary, isWorkingKind, pendingApprovals } from "../account-status"
+import { accountAutoApprove, approvalAutoApproveReason } from "../auto-approve"
 import { approvalExpired, sameApprovalOption, type Controller } from "../controller"
 import { useApp, useDims, useNow, useRenderBlock, useS, useSyntaxStyle, useTick } from "../context"
 import type { Account, Approval, ApprovalOption } from "../protocol"
-import { accountPill, accountUsagePercent, clock, cookieExpiry, fuzzyScore, meterBar, plural, quotePreview, truncate, usageBadge, usageLevel, whenAgo, width, windowOf } from "../format"
+import { accountPill, accountUsageError, accountUsagePercent, clock, cookieExpiry, fuzzyScore, meterBar, plural, quotePreview, truncate, usageBadge, usageLevel, whenAgo, width, windowOf } from "../format"
 import { accountAlias, accountErrorReason, accountNeedsLogin, accountSourceLabel } from "../mentions"
 import { SIDEBAR_MIN, VIEWS, sidebarVisible, type AccountNotice, type DetailBody, type State } from "../store"
 import { theme } from "../theme"
@@ -93,7 +94,30 @@ export function paletteCommands(ctl: Controller, s: State, width = 120): Cmd[] {
       run: () => void ctl.showUsage(a.id),
     })
   })
+  cmds.push({
+    id: "auto-approve-status", group: "Accounts", icon: "✓",
+    label: `Auto-approve status: ${s.accounts.map((a) =>
+      `${a.label} ${accountAutoApprove(a, s.autoApproveGlobal).badge}`).join(" · ") || "no accounts"}` +
+      `${s.autoApproveGlobal ? ` · global default aa:${s.autoApproveGlobal}` : ""}`,
+    hint: "/auto-approve",
+    run: () => ctl.showAutoApproveStatus(),
+  })
+  for (const policy of ["all", "safe", "off"] as const) {
+    cmds.push({
+      id: `auto-approve-global-${policy}`, group: "Accounts", icon: "✓",
+      label: `Auto-approve ${policy} --all-accounts (mọi account)`,
+      hint: policy === "off" ? "aa:off ⚠ mọi card hỏi" : "money/delete/send always ask",
+      run: () => void ctl.setAutoApproveAll(policy),
+    })
+  }
+  if (s.approvals.length) cmds.push({
+    id: "approvals-review", group: "Actions", icon: "⚠",
+    label: `Review approvals (${s.approvals.length}) — refreshes auto-approve first`,
+    hint: "F2",
+    run: () => void ctl.openApprovals(),
+  })
   s.accounts.forEach((a) => {
+    const policy = accountAutoApprove(a, s.autoApproveGlobal)
     cmds.push({
       id: `rename-account-${a.id}`, group: "Accounts", icon: "✎",
       label: `Rename account: ${a.label}`, hint: "r in /accounts",
@@ -101,11 +125,11 @@ export function paletteCommands(ctl: Controller, s: State, width = 120): Cmd[] {
     })
     cmds.push({
       id: `auto-approve-${a.id}`, group: "Accounts", icon: "✓",
-      label: `Auto-approve: ${a.label} — ${a.auto_approve ?? "off"} (cycle off→safe→all)`,
-      hint: "money/delete/send always ask",
+      label: `Auto-approve: ${a.label} — ${policy.policy} (cycle off→safe→all)`,
+      hint: policy.policy === "off" ? "aa:off ⚠ luôn hỏi F2" : "money/delete/send always ask",
       run: () => ctl.cycleAutoApprove(a.id),
     })
-    if ((a.auto_approve ?? "off") !== "off") cmds.push({
+    if (policy.policy !== "off") cmds.push({
       id: `auto-approve-off-${a.id}`, group: "Accounts", icon: "✕",
       label: `Turn auto-approve off: ${a.label}`,
       run: () => void ctl.setAutoApprove(a.id, "off"),
@@ -418,31 +442,41 @@ export function QuoteMode() {
 }
 
 export function ApprovalBar(props: { width: number; inset: number }) {
+  const { ctl } = useApp()
   const approvals = useS((s) => s.approvals)
+  const accounts = useS((s) => s.accounts)
+  const global = useS((s) => s.autoApproveGlobal)
+  const refreshing = useS((s) => s.approvalsRefreshing)
   if (!approvals.length) return null
   const a = approvals[0]!
+  const account = accounts.find((x) => x.id === a.account_id)
+  const reason = approvalAutoApproveReason(a, account, global)
   return (
     <box
-      flexDirection="row"
-      alignItems="center"
+      flexDirection="column"
       marginX={props.inset}
       marginBottom={1}
       paddingX={1}
-      gap={1}
       backgroundColor={theme.card}
       border={["left"]}
       borderStyle="heavy"
       borderColor={theme.yellow}
+      onMouseDown={() => void ctl.openApprovals()}
     >
-      <text fg={theme.yellow} attributes={TextAttributes.BOLD} selectable={false}>⚠</text>
-      <text fg={theme.text} attributes={TextAttributes.BOLD} selectable={false}>
-        {approvals.length === 1 ? "Approval needed" : `${plural(approvals.length, "approval")} waiting`}
+      <box flexDirection="row" alignItems="center" gap={1}>
+        <text fg={theme.yellow} attributes={TextAttributes.BOLD} selectable={false}>⚠</text>
+        <text fg={theme.text} attributes={TextAttributes.BOLD} selectable={false}>
+          {approvals.length === 1 ? "Approval needed" : `${plural(approvals.length, "approval")} waiting`}
+        </text>
+        <text fg={theme.textSoft} selectable={false} wrapMode="none" flexShrink={1}>
+          {truncate(a.account_label ? `${a.account_label}: ${a.action}` : a.action, Math.max(8, props.width - 42))}
+        </text>
+        <box flexGrow={1} />
+        <Kbd k="F2" label={refreshing ? "Checking…" : "Review"} dim />
+      </box>
+      <text fg={theme.yellow} selectable={false} wrapMode="none" flexShrink={1}>
+        {truncate(`Không tự duyệt: ${reason}`, Math.max(16, props.width - props.inset * 2 - 4))}
       </text>
-      <text fg={theme.textSoft} selectable={false} wrapMode="none" flexShrink={1}>
-        {truncate(a.account_label ? `${a.account_label}: ${a.action}` : a.action, Math.max(8, props.width - 42))}
-      </text>
-      <box flexGrow={1} />
-      <Kbd k="F2" label="Review" dim />
     </box>
   )
 }
@@ -450,6 +484,9 @@ export function ApprovalBar(props: { width: number; inset: number }) {
 export function Approvals() {
   const { ctl } = useApp()
   const approvals = useS((s) => s.approvals)
+  const accounts = useS((s) => s.accounts)
+  const global = useS((s) => s.autoApproveGlobal)
+  const refreshing = useS((s) => s.approvalsRefreshing)
   const renderer = useRenderer()
   const dims = useDims()
   const now = useNow(1000)
@@ -549,7 +586,10 @@ export function Approvals() {
               {truncate(a.account_label ? `${a.account_label}: ${a.action}` : a.action, modalWidth - 26)}
             </text>
             <box flexGrow={1} />
-            <text fg={theme.textMuted} wrapMode="none" selectable={false}>
+            <text fg={accountAutoApprove(accounts.find((x) => x.id === a.account_id), global).policy === "off"
+                ? theme.red : theme.textMuted}
+              attributes={TextAttributes.BOLD} wrapMode="none" selectable={false}>
+              {`${accountAutoApprove(accounts.find((x) => x.id === a.account_id), global).badge}  `}
               {a.session_id ? `${truncate(a.session_id, 10)}  ` : ""}{when}
             </text>
           </box>
@@ -563,11 +603,10 @@ export function Approvals() {
           {current.summary && current.summary !== current.title ? (
             <text fg={theme.textSoft} wrapMode="word" selectable={false}>{current.summary}</text>
           ) : null}
-          {current.auto_approve_blocked_reason ? (
-            <text fg={theme.yellow} wrapMode="word" selectable={false}>
-              {`⚠ Không tự duyệt: ${current.auto_approve_blocked_reason}`}
-            </text>
-          ) : null}
+          <text fg={theme.yellow} attributes={TextAttributes.BOLD} wrapMode="word" selectable={false}>
+            {`⚠ Không tự duyệt: ${approvalAutoApproveReason(
+              current, accounts.find((x) => x.id === current.account_id), global)}`}
+          </text>
           {current.details.length ? (
             <box flexDirection="column">
               {current.details.map((d, i) => (
@@ -594,7 +633,9 @@ export function Approvals() {
         )
       }) : null}
       <text marginTop={1} height={1} flexShrink={0} fg={theme.textMuted} wrapMode="none" selectable={false}>
-        {busy ? "Sending…" : truncate("↑/↓ Approval · PgUp/PgDn Details · r Refresh · Esc Close", innerWidth)}
+        {busy ? "Sending…" : refreshing
+          ? "Đang kiểm tra auto-approve với backend…"
+          : truncate("↑/↓ Approval · PgUp/PgDn Details · r Refresh (re-checks auto-approve) · Esc Close", innerWidth)}
       </text>
     </Modal>
   )
@@ -731,6 +772,7 @@ const PILL_COLOR = { ok: theme.green, warn: theme.yellow, crit: theme.red, muted
 export function AccountsOverview(props: { index?: number; notice?: AccountNotice | null }) {
   const { ctl } = useApp()
   const accounts = useS((s) => s.accounts)
+  const global = useS((s) => s.autoApproveGlobal)
   const activeAccountId = useS((s) => s.activeAccountId)
   const dims = useDims()
   const [idx, setIdx] = useState(props.index ?? 0)
@@ -752,7 +794,9 @@ export function AccountsOverview(props: { index?: number; notice?: AccountNotice
     { label: "Switch to this account", short: "Switch", hint: "s", run: (a) => { ctl.setOverlay(null); void ctl.switchAccount(a.id) } },
     { label: "Check now", short: "Check", hint: "c", run: (a) => { setActionsFor(null); void runCheck(a) } },
     { label: "Rescan Chrome profiles", short: "Rescan", hint: "l", run: () => { setActionsFor(null); void ctl.syncChromeAccounts() } },
-    { label: "Auto-approve: cycle off → safe → all", short: "Auto✓", hint: "t", run: (a) => { setActionsFor(null); ctl.cycleAutoApprove(a.id) } },
+    { label: "Auto-approve: cycle off → safe → all (this account)", short: "Auto✓", hint: "t", run: (a) => { setActionsFor(null); ctl.cycleAutoApprove(a.id) } },
+    { label: "Auto-approve all: mọi account (global)", short: "AA all", hint: "", run: () => { setActionsFor(null); void ctl.setAutoApproveAll("all") } },
+    { label: "Auto-approve status: mọi account", short: "AA ?", hint: "", run: () => ctl.showAutoApproveStatus() },
     { label: "Rename…", short: "Rename", hint: "r", run: (a) => ctl.promptRenameAccount(a.id) },
     { label: "Remove account…", short: "Remove", hint: "x", run: (a) => confirmRemove(a, false) },
     { label: "Remove + purge saved login…", short: "Purge", hint: "", run: (a) => confirmRemove(a, true) },
@@ -780,7 +824,7 @@ export function AccountsOverview(props: { index?: number; notice?: AccountNotice
     else if (key.name === "t") actions[3]!.run(current)
     else if (key.name === "r") actions[4]!.run(current)
     else if (key.name === "x") actions[5]!.run(current)
-    else if (key.name === "o") actions[7]!.run(current)
+    else if (key.name === "o") actions[9]!.run(current)
     else if (key.name === "a") ctl.setOverlay({ kind: "prompt", title: "Add account", placeholder: "Label, e.g. work", initial: "", action: "add_account" })
   })
 
@@ -800,7 +844,7 @@ export function AccountsOverview(props: { index?: number; notice?: AccountNotice
     const pct = accountUsagePercent(a)
     const level = usageLevel(a.usage ?? (pct !== undefined ? { percent_used: pct } : null))
     const meterColor = level === "crit" ? theme.red : level === "warn" ? theme.yellow : theme.metaBlue
-    const plan = a.usage?.plan ?? (a.usage_error ? "usage unavailable" : "usage loading…")
+    const plan = a.usage?.plan ?? (a.usage_error ? accountUsageError(a) : "usage loading…")
     const quota = pct === null ? "unlimited" : pct === undefined ? "" : `${Math.round(pct)}% used`
     const reset = a.usage?.resets_at ? `resets ${new Date(a.usage.resets_at * 1000).toLocaleDateString([], { month: "short", day: "numeric" })}` : ""
     const expiry = cookieExpiry(a, now)
@@ -815,9 +859,11 @@ export function AccountsOverview(props: { index?: number; notice?: AccountNotice
       pending ? `${pending} approval${pending > 1 ? "s" : ""}` : "no approvals",
       `used ${whenAgo(a.last_used_at, now)}`,
       `checked ${whenAgo(a.last_checked_at, now)}`,
-      `auto-approve ${a.auto_approve ?? "off"}`,
     ].join(" · ")
-    const title = `@${accountAlias(a)} ${a.label}${a.identity_name && a.identity_name !== a.label ? ` · ${a.identity_name}` : ""}${focused ? "  (current)" : ""} · auto-approve ${a.auto_approve ?? "off"}`
+    const policy = accountAutoApprove(a, global)
+    // Title truncates; the policy badge below never does (it used to
+    // ride at the end of the title and clip to "auto-a…").
+    const title = `@${accountAlias(a)} ${a.label}${a.identity_name && a.identity_name !== a.label ? ` · ${a.identity_name}` : ""}${focused ? "  (current)" : ""}`
     // Source browser profile + login email, spelled out (never
     // truncated): which profile in the browser this account is.
     const source = accountSourceLabel(a)
@@ -833,27 +879,33 @@ export function AccountsOverview(props: { index?: number; notice?: AccountNotice
         onMouseDown={() => setIdx(i)}>
         <box flexDirection="row" height={1}>
           <text fg={dotColor} flexShrink={0}>{"● "}</text>
-          <text fg={theme.text} attributes={TextAttributes.BOLD} wrapMode="none">
-            {truncate(title, Math.max(8, inner - width(pill.label) - 6))}
+          <text fg={theme.text} attributes={TextAttributes.BOLD} wrapMode="none" flexShrink={1}>
+            {truncate(title, Math.max(8, inner - width(pill.label) - width(policy.badge) - 10))}
           </text>
           <box flexGrow={1} />
+          <text fg={policy.policy === "off" ? theme.red : policy.policy === "all" ? theme.yellow : theme.green}
+            attributes={TextAttributes.BOLD} wrapMode="none" flexShrink={0}
+            onMouseDown={(e) => { e.stopPropagation(); ctl.showAutoApproveStatus() }}>
+            {policy.policy === "off" ? `${policy.badge} ⚠` : policy.badge}
+          </text>
           <text fg={theme.bg} bg={PILL_COLOR[pill.level]} flexShrink={0}>{` ${pill.label} `}</text>
         </box>
-        <box flexDirection="row" height={1}>
+        <text fg={policy.policy === "off" ? theme.red : theme.textMuted}
+          attributes={policy.policy === "off" ? TextAttributes.BOLD : 0} wrapMode="word" selectable={false}>
+          {policy.policy === "off"
+            ? `${policy.label} — bật: /auto-approve all --all-accounts`
+            : `auto-approve: ${policy.label}`}
+        </text>
+        <box flexDirection="row">
           <text fg={meterColor} flexShrink={0}>{meterBar(pct)}</text>
-          <text fg={theme.textSoft} wrapMode="none">{truncate(`  ${[quota, plan, reset].filter(Boolean).join(" · ")}`, Math.max(8, inner - 20))}</text>
-        </box>
-        <box flexDirection="row" height={1}>
-          <text fg={dotColor === theme.green ? theme.textMuted : dotColor}
-            attributes={kind === "approval" || isWorkingKind(kind) ? TextAttributes.BOLD : 0}
-            wrapMode="none" flexShrink={0}>{accountStatusLabel(a, now)}</text>
-          <text fg={theme.textMuted} wrapMode="none">
-            {truncate(activity.slice(accountStatusLabel(a, now).length), Math.max(0, inner - width(accountStatusLabel(a, now))))}
+          <text fg={a.usage_error ? theme.yellow : theme.textSoft} wrapMode="word" flexShrink={1}>
+            {`  ${[quota, plan, reset].filter(Boolean).join(" · ")}`}
           </text>
         </box>
+        <text fg={theme.textMuted} wrapMode="word" selectable={false}>{activity}</text>
         <box flexDirection="row" height={1}>
-          <text fg={PILL_COLOR[expiry.level]} attributes={expiry.level === "warn" || expiry.level === "crit" ? TextAttributes.BOLD : 0} wrapMode="none">
-            {truncate(expiry.text, Math.max(8, inner - 34))}
+          <text fg={PILL_COLOR[expiry.level]} attributes={expiry.level === "warn" || expiry.level === "crit" ? TextAttributes.BOLD : 0} wrapMode="word" flexShrink={1}>
+            {expiry.text}
           </text>
           <box flexGrow={1} />
           {busyId === a.id
@@ -902,6 +954,11 @@ export function AccountsOverview(props: { index?: number; notice?: AccountNotice
           {truncate(fleetSummary, inner)}
         </text>
       ) : null}
+      <text fg={accounts.some((a) => accountAutoApprove(a, global).policy === "off") ? theme.red : theme.green}
+        attributes={TextAttributes.BOLD} wrapMode="word" marginBottom={1} selectable={false}>
+        {`Auto-approve: ${accounts.map((a) => `${a.label} ${accountAutoApprove(a, global).badge}`).join(" · ")}` +
+          `${global ? ` · global default aa:${global}` : ""} · bật hết: /auto-approve all --all-accounts`}
+      </text>
       {notice ? (
         <box border={["left"]} borderColor={notice.level === "ok" ? theme.green : theme.red}
           backgroundColor={theme.raised} paddingX={1} marginBottom={1}>
@@ -991,7 +1048,8 @@ export const HELP: [string, [string, string][]][] = [
       ["⟳ Import", "accounts auto-import from Chrome profiles signed in at muse.ai; rescan after signing in"],
       ["Ctrl+K", "palette also has Remove account / Rename account per account"],
       ["/remove-account", "remove an account (asks first); /rename-account renames"],
-      ["/auto-approve", "off|safe|all per account (t in /accounts; aa: badge on every account row); money, delete, send, credentials and destructive actions always ask"],
+      ["/auto-approve", "no arg = every account's aa:off|safe|all (+ global default); /auto-approve all <account> per account, /auto-approve global all = mọi account; aa:off is red on every row; money, delete, send, credentials and destructive actions always ask"],
+      ["F2", "review approvals — refreshes first so auto-approve re-judges; each card says why it was not auto-approved"],
       ["/login", "pick a browser profile: import a signed-in one, or open it to sign in then Rescan"],
       ["/ + ↑↓ Tab", "slash menu completes commands and their arguments (policies, account names); Enter fills, Esc closes"],
       ["right-click", "that menu belongs to your terminal, not muse-cli"],
@@ -1001,7 +1059,6 @@ export const HELP: [string, [string, string][]][] = [
       ["Ctrl+N", "new side chat"],
       ["Ctrl+B", "show or hide the chat list"],
       ["F1", "this help"],
-      ["F2", "review pending approvals"],
       ["Ctrl+T", "start a voice call with Muse, or hang up (or click Call Muse)"],
       ["Ctrl+U", "retry the focused account's quota refresh now (or click a \"quota !\" status segment)"],
       ["Ctrl+C", "clear the message box, or quit when it's empty"],

@@ -1,5 +1,6 @@
 import { accountActivity, accountStatusCompact, accountStatusLabel, isWorkingKind, pendingApprovals, spinnerFrame } from "./account-status"
 import { accountUsagePercent, meterBar, truncate, width } from "./format"
+import { accountAutoApprove, type AutoApprovePolicy } from "./auto-approve"
 import { accountAlias } from "./mentions"
 import type { Account, OrchestratorBoard } from "./protocol"
 
@@ -108,6 +109,7 @@ export function statusSegments(
   board?: OrchestratorBoard | null,
   now = Date.now(),
   tick = 0,
+  global?: AutoApprovePolicy | null,
 ): StatusSegment[] {
   const hasAlias = !!(account.alias || board?.account_aliases?.[account.id])
   const accountText = hasAlias
@@ -148,10 +150,18 @@ export function statusSegments(
       level: "warn", priority: 50,
     })
   }
+  // aa:off is the state that makes F2 appear, so it reads crit (red),
+  // not muted; aa:all warn (broad), aa:safe ok. A global default that
+  // disagrees with the account is spelled out — that mismatch is how
+  // "I turned it on" still asks. Priority stays low: narrow lines
+  // drop it before quota/activity, the sidebar badge remains.
+  const policy = accountAutoApprove(account, global)
   segs.push({
     key: "auto-approve",
-    text: `aa:${account.auto_approve ?? "off"}`,
-    level: account.auto_approve && account.auto_approve !== "off" ? "warn" : "muted",
+    text: policy.global && policy.global !== policy.policy
+      ? `${policy.badge} (global:${policy.global})` : policy.badge,
+    short: policy.badge,
+    level: policy.policy === "off" ? "crit" : policy.policy === "all" ? "warn" : "ok",
     priority: 30,
   })
   return segs

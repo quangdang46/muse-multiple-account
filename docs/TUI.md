@@ -102,7 +102,10 @@ python -m muse_cli.bridge  (muse_cli/bridge.py)  ── owns the Gateway
   quota bar with percent used (green, yellow from 80%, red from 95%,
   `∞ unlimited`), realtime working/idle/approval state with its real
   elapsed time, time until the quota resets, plan, other accounts'
-  unread and approvals, and the auto-approve policy `aa:off|safe|all`.
+  unread and approvals, and the auto-approve policy `aa:off|safe|all`
+  (`aa:off` in red — it is why F2 appears; a backend global default that
+  disagrees is spelled out, e.g. `aa:off (global:all)`; clicking the
+  segment opens the every-account status).
   It shares the one footer line with the key hints, and the hints yield
   first: below ~130 footer cells their labels hide (phone icon only,
   bare `Ctrl+K`/`F1` keys) and below ~100 the call and Tab hints hide
@@ -114,18 +117,56 @@ python -m muse_cli.bridge  (muse_cli/bridge.py)  ── owns the Gateway
   a failed refresh keeps the last number, marked `stale`, and an unknown
   quota shows `quota ! Ctrl+U` — `Ctrl+U` (or clicking that segment)
   force-retries the refresh at once, clearing the backoff.
-- Pending approvals open the picker automatically. A bar above the message
-  box shows the first pending action and the number of requests when more
-  than one is waiting. The picker shows the session ID when supplied, the
-  server's card, and the options and scopes. Use `↑`/`↓` to move between
-  approvals, `PgUp`/`PgDn` to scroll details, and `←`/`→` to choose an
-  option. `Enter` sends the selection only while the same request is current
-  and all choices fit; resize or use the Muse app if they do not fit. `r`
-  refreshes, `Esc` closes, and `F2` reopens. Known deadlines clear requests
-  locally even if the approval service is unavailable or Muse disconnects.
+- Pending approvals open the picker automatically — after a refresh, so
+  the backend re-judges auto-approve before anything is presented for a
+  manual decision. A bar above the message box shows the first pending
+  action, the number of requests when more than one is waiting, and why
+  the first card was not auto-approved ("Không tự duyệt: … [aa:off]"),
+  from the backend's `auto_approve_reason`/`auto_approve_blocked_reason`
+  when sent, otherwise inferred from the account's policy and the card.
+  The picker shows each card's `aa:` badge, the same reason line, the
+  session ID when supplied, the server's card, and the options and
+  scopes. Use `↑`/`↓` to move between approvals, `PgUp`/`PgDn` to scroll
+  details, and `←`/`→` to choose an option. `Enter` sends the selection
+  only while the same request is current and all choices fit; resize or
+  use the Muse app if they do not fit. `r` refreshes (re-checking
+  auto-approve on every account with a card), `Esc` closes, and `F2`
+  reopens — also refresh-first, across all accounts with waiting cards,
+  not just the focused one; if the refresh clears everything it toasts
+  that instead of opening an empty picker, and a failed refresh still
+  opens with the last known cards. The Orchestrator needs-you list/detail
+  and its `a`/`d` keys follow the same rule (refresh that account first;
+  a card auto-approved in the meantime is never decided twice), entering
+  the Orchestrator tab refreshes waiting cards, and a decided card is
+  remembered for ten minutes so a stale pending list or needs-you inbox
+  item cannot resurrect it. Known deadlines clear requests locally even
+  if the approval service is unavailable or Muse disconnects.
+- Auto-approve policy is visible everywhere an account is: sidebar row,
+  status line, `/accounts` cards (plus an every-account summary line),
+  Orchestrator workers, palette, `@mention` rows and slash autocomplete
+  all carry `aa:off|safe|all`, with `aa:off` red/bold. `/auto-approve`
+  with no argument opens a status detail listing every account's
+  effective policy (off accounts marked), the backend global default
+  when one is sent, and both ways on: `/auto-approve all <account>` per
+  account, `/auto-approve all --all-accounts` (also `safe`/`off`, flag
+  first or last; `/auto-approve global all` is the same) for every
+  account (autocomplete suggests policies, `--all-accounts`, `global`,
+  and each account with its badge). Overview cards keep the `aa:` badge
+  in a never-truncated slot beside the pill plus a wrapped policy line
+  (off cards name the fleet command), and offline/usage errors are
+  humanized with the next step — a gateway 400 reads as a likely-expired
+  session with "mở profile để đăng nhập lại rồi Rescan", never a raw
+  payload; the source profile, cookie expiry and Mở profile/Rescan
+  button stay on the card.
+  `safe` auto-approves read-only cards; `all` everything except the
+  never-list (money, delete, send/post, credentials/permissions,
+  destructive shell), which always asks. An `auto_approved` event
+  removes the card everywhere and toasts once per burst (the count
+  grows in place; the bridge's twin log line does not toast again).
 - The account list is one line per account (signed-out/offline accounts
   add a small second line, below): a status icon, the label, then
-  usage, unread, the auto-approve badge `aa:off|safe|all`, `^N`, `✎` rename and `✕` remove (long labels also carry their `@alias`). The icon is an animated
+  usage, unread, the auto-approve badge `aa:off|safe|all` (`aa:off` red
+  and bold, clicking it shows every account's policy), `^N`, `✎` rename and `✕` remove (long labels also carry their `@alias`). The icon is an animated
   braille spinner with elapsed time while working (tool/browser tasks spin
   too), `⚠` waiting for approval, `●` idle, `✕` offline, `!` sign-in needed,
   `◌` connecting; the label truncates before the icon or the right-hand
@@ -214,8 +255,11 @@ Needs-You items are two-line summaries with stable codes
 opens the full wrapped, scrollable detail: inbox items get a
 reply box (or type `@n1 <text>` in chat to reply to that item),
 approvals keep Approve/Deny (`a`/`d` in the list, buttons in the
-detail) and show `auto_approve_blocked_reason` ("Không tự
-duyệt: …") when the bridge provides it; `n` nudges, `r` resolves.
+detail, both refresh-first as above) and always show why the card
+was not auto-approved ("Không tự duyệt: … [aa:…]") in the list and
+the detail — the bridge's `auto_approve_reason` /
+`auto_approve_blocked_reason` when provided, otherwise inferred
+from policy/card; `n` nudges, `r` resolves.
 The CHAT panel talks to the orchestrator account in its pinned
 session (never its main chat): `i` or `/` jumps into the composer,
 `Esc` returns to the panels, and `/goal [--fast] [@worker]
@@ -347,6 +391,11 @@ so its `Session` opens with `open` as is.
    {"kind": "deny", "label": "Deny", "scope": null}]}
 ```
 
+Optional auto-approve annotations ride on the row when the bridge sends
+them: `auto_approve_reason` (alias `auto_approve_blocked_reason`, with
+`auto_approve_blocked_code`), `auto_approve_policy`, `auto_approve_risk`.
+All are optional; without them the TUI infers the reason from the
+account's effective policy and the card's options.
 `title`, `action`, `summary` and `details` come from the server's `display`
 card. `options` is the server's `decision_options`: `kind` goes back as
 `decision`, `label` is what the picker shows, and `scope` goes back as
@@ -408,7 +457,8 @@ once and Deny.
 | `thinking`   | `{"session_id", "since_ms"}` | after `send`, until the first reply |
 | `idle`       | `{"session_id", "replied": bool}` | the agent went quiet after a send (10 s after the last reply, or 300 s with no reply) |
 | `unread`     | unread-count payload | every 15 s while online |
-| `approvals`  | `{"pending": [Approval]}` | a pending approval appeared, changed or cleared (pushed via `approvals.snapshot` trigger, polled every 3 s focused / 6 s background as fallback) |
+| `approvals`  | `{"pending": [Approval]}` | a pending approval appeared, changed or cleared (pushed via `approvals.snapshot` trigger, polled every 3 s focused / 6 s background as fallback). `pending` is already auto-approve-filtered; a background account's new card toasts with its not-auto-approved reason |
+| `auto_approved` | `{"id", "action"?, "title"?, "risk"?, "policy"?}` | the backend auto-decided a card; the app removes it everywhere, remembers it against stale lists, and toasts once per burst (the twin `log` line is suppressed) |
 | `dictation`  | `{"recording_id", "state": "installing"\|"recording"\|"partial"\|"done"\|"error"}` | the voice extra is being added, first microphone audio, live or final transcript, or failure |
 | `voice_call` | `{"attempt_id", "state": "connecting"\|"installing"\|"active"\|"ended"\|"error", "reason"?, "message"?, "kind"?}` | a call changed state; `ended` and `error` end it. `installing` means the voice extra is being added, and `connecting` follows. `kind` is `"auth"` when the login expired. |
 | `log`        | `{"level", "text"}` | notices worth a toast |
@@ -472,7 +522,7 @@ because every account's main chat is `session_id: null`.
 | `account_add` | `{"label"}` | registers a new account and starts its runtime; the app then runs `login` for it |
 | `account_remove` | `{"account_id", "purge"?}` | `{"accounts", "active_account_id"}`; stops that account's runtime and unregisters it (`purge` also deletes its files). Removing the focused account moves focus to the first remaining one. Refuses only removing the last remaining account (the default account can be removed while others remain). Demo accounts are removed in memory |
 | `account_rename` | `{"account_id", "label"}` | `{"accounts", "active_account_id"}`; renames in the registry and live runtime (demo: in memory) |
-| `account_auto_approve` | `{"account_id", "policy": "off"\|"safe"\|"all"}` | sets that account's opt-in approval automation (registry `auto_approve`, default off) and applies it to waiting cards. safe = read-only-looking cards; all = everything except the never-list (money, delete, send/post, credentials/permissions, destructive shell), which always asks. Auto-decisions use `allow_once` only (never a persistent scope), emit `auto_approved` + a log toast, and are kept in the backend's approval history |
+| `account_auto_approve` | `{"account_id", "policy": "off"\|"safe"\|"all"}` | sets that account's opt-in approval automation (registry `auto_approve`, default off) and applies it to waiting cards. safe = read-only-looking cards; all = everything except the never-list (money, delete, send/post, credentials/permissions, destructive shell), which always asks. Auto-decisions use `allow_once` only (never a persistent scope), emit `auto_approved` + a log toast, and are kept in the backend's approval history. `{global: true, policy}` (or `scope: "global"`, or no `account_id`) sets the global default unset and newly imported accounts inherit, applying live to accounts without their own policy — an explicit per-account off is never overridden by the default alone; `{account_id, policy: "default"}` clears one account back to inheriting. Account rows carry the effective `auto_approve`, the account's own `auto_approve_set` (null = unset), `auto_approve_source` (`account` \| `global_default`) and `auto_approve_default`; accounts/connect/board payloads may also carry the default at top level (the TUI reads `auto_approve_default` / `auto_approve_global` / `global_auto_approve` defensively). `/auto-approve <policy> --all-accounts` (or `global <policy>`) in the TUI sends `{global: true, all_accounts: true, scope: "global", policy}`, sets the default and brings every current account to that policy, so it really means no account still asks; on an older bridge without the global form it falls back to the per-account `account_auto_approve` loop |
 | `account_usage` | `{"account_id"?}` | `{"account_id", "label", "usage": Usage\|null, "error": str\|null}`; plan usage/quota for that account (see PROTOCOL.md), cached 5 minutes per account. Never raises: failures come back in `error`. Account rows also carry `usage_percent` when a fresh cached value exists (null = unlimited or not checked yet); rows never fetch |
 | `login_profiles` | `{"account_id"?}` | `{"profiles": [{"browser", "browser_label"?, "profile", "profile_name"?, "login_state"?, "error"?, "logged_in"?, "account_id"?, "account_label"?, "account_alias"?, "identity_name"?, "identity_email"?, "expires"?}]}`; browser profiles for the `/login` picker (no cookie values, nothing decrypted). `profile` is the profile directory ("Profile 3") and `profile_name` the name shown in the browser ("Trading Age"); `login_state` is `signed_in`/`signed_out`/`unknown` (`logged_in`, aliases `has_login`/`signed_in`, mirrors it) and `error` says why an unreadable profile cannot be used. The `account_*` fields name the matching account and `identity_name`/`identity_email` whose login it is, when known; the TUI tolerates rows without any of them |
 | `login` | `{"account_id"?, "browser"?, "profile"?}` | `{"ok": bool, "log": str, "accounts", "active_account_id"}`; runs `auth export` for that account with its output captured, reconnects on success. `browser`/`profile` pick the exact browser profile holding this account's login (from `login_profiles`); omitted keeps the auto newest-login choice, which for a second account usually lands on the first account and is refused as a duplicate. `browser: "dedicated"` opens a browser window on the account's own profile (`accounts/<id>/browser-profile`, kept and reused) and waits up to 10 minutes for sign-in at muse.ai there, then exports — the picker's first row |
@@ -483,7 +533,7 @@ because every account's main chat is `session_id: null`.
 | `open` | `{"session_id": str\|null, "title": str, "limit": 40}` | `{"chat": Chat, "messages": [Message], "cached"?}`; sets the active chat and saves `chat.json`. With `"cached": true`, a chat with cached history (kept current by background polls) returns immediately with `"cached": true` and refreshes via poll events; `"refresh": true` forces a history fetch. `not_found` for a deleted chat |
 | `history` | `{"limit": 40, "before_seq": int?}` | `{"messages": [Message]}` for the active chat |
 | `send` | `{"text": str, "in_reply_to"?: str, "attachments"?: [{"filename", "mime_type", "data_base64"}]}` | `{"sent": true, "baseline": seq}`; optional `in_reply_to` is the quoted message's ID; attachments are pasted images (PNG/JPEG/GIF/WebP, ≤4, ≤10 MB each, text may be empty with them). Emits `thinking`, `draft`, `message`, `idle` events |
-| `approvals` | `{}` | `{"pending": [Approval]}`; force a sentinel read |
+| `approvals` | `{"account_id"?}` | `{"pending": [Approval]}`; force a sentinel read for that account (default focused) and re-run auto-approve, returning only cards still needing the user. F2, the approval bar, needs-you detail/`a`/`d`, entering the Orchestrator tab, and changing a policy all call this before presenting/deciding a card |
 | `voice_call_start` | `{"attempt_id": str}` | `null`. The bridge reports call state through `voice_call` events. |
 | `voice_call_stop` | `{"attempt_id": str}` | `{"stopping": bool}`. True means teardown is underway and a `voice_call` event follows. False means the call has already ended. |
 | `approval_decide` | `{"id": str, "decision": str, "revision"?: int, "scope"?: str}` | `{"ok": true}`; `decision` is the chosen option's `kind`; `scope` goes back as `always_scope` |
@@ -508,7 +558,7 @@ because every account's main chat is `session_id: null`.
 | `image_preview` | `{"path"}` | `{"data": base64, "mime", "bytes"}`; PNG/JPEG/GIF/WebP only, capped at 8 MiB, cached per account runtime. The TUI renders it inline (see Images) |
 | `dictation_start` | `{"recording_id": str}` | `{"starting": true}`; starts asynchronous setup and reports the outcome in `dictation` events |
 | `dictation_stop` | `{"recording_id": str, "cancel"?: bool}` | `{"stopping": true}` after stopping the recorder, while the worker drains PCM and waits for the final transcript. `cancel: true` abandons that recording and returns `{"stopping": false}` |
-| `orchestrate_board` | `{}` | `{"board", "accounts"}`; board = `{paused, orchestrator_account, orchestrator_session_id, goals, tasks, inbox, account_aliases?}`; optional alias/spec fields: account/goal/task `alias`, goal `status: "drafting"` + `spec`/`questions`, inbox `code` (`"n1"`), `title`, `detail`, `auto_approve_blocked_reason` (also on approvals) |
+| `orchestrate_board` | `{}` | `{"board", "accounts"}`; board = `{paused, orchestrator_account, orchestrator_session_id, goals, tasks, inbox, account_aliases?}`; optional alias/spec fields: account/goal/task `alias`, goal `status: "drafting"` + `spec`/`questions`, inbox `code` (`"n1"`), `title`, `detail`, `auto_approve_reason` / `auto_approve_blocked_reason` (also on approvals), and a global auto-approve default (`auto_approve_default`, see `account_auto_approve`) |
 | `orchestrate_chat` | `{}` | `{"board", "accounts", "chat": {"account_id", "session_id", "messages": [{"seq", "role", "text", "at_ms", "final"}], "activity": [{"ts_ms", "text"}], "proposal": {"hash", "goal", "tasks"} \| null}}`; decision prompts/JSON and the board-context wrapper are filtered out; viewing never creates the session |
 | `orchestrate_chat_send` | `{"text"}` | `{"ok", "baseline", "session_id", "account_id", "board"}`; creates+pins the orchestrator session on first send, wraps the text with a pursuing/open-only snapshot plus account ids/labels |
 | `orchestrate_detail` | `{"kind": "goal"\|"task"\|"worker", "id"}` | `{"board", "accounts", "detail": {"kind", "goal"?, "task"?, "account"?, "tasks", "audit": [{"ts_ms", "text"}], "latest_reply": {"text", "at_ms", "seq"} \| null, "sessions": [{"session_id", "title"}]}}` |

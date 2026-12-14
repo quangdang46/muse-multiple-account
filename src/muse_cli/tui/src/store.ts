@@ -1,5 +1,6 @@
 import { useSyncExternalStore } from "react"
 import type { Attachment } from "./attach"
+import type { AutoApprovePolicy } from "./auto-approve"
 import type {
   Account,
   Approval,
@@ -120,6 +121,14 @@ export type State = {
   demo: boolean
   accounts: Account[]
   activeAccountId: string
+  /** Global auto-approve default, when the bridge sends one. */
+  autoApproveGlobal: AutoApprovePolicy | null
+  /** Approval keys ("account:id") already decided (auto or manual) this
+   *  run, so a stale pending list / needs-you inbox item cannot
+   *  resurrect the card. Pruned by the controller. */
+  decidedApprovals: string[]
+  /** An approvals refresh (backend re-checks auto-approve) is in flight. */
+  approvalsRefreshing: boolean
   /** Unsent message-box text per account id, so drafts never cross accounts. */
   composerDrafts: Record<string, string>
   /** Images staged in the message box per account id, sent with the next message. */
@@ -222,6 +231,9 @@ export function initialState(): State {
     demo: false,
     accounts: [],
     activeAccountId: "",
+    autoApproveGlobal: null,
+    decidedApprovals: [],
+    approvalsRefreshing: false,
     composerDrafts: {},
     composerAttachments: {},
     connection: "connecting",

@@ -15,8 +15,17 @@ import threading
 import time
 
 STATUSES = ("signed_in", "signed_out", "unknown")
-# Opt-in approval automation per account; default off, never implicit.
+# Opt-in approval automation. Each account either sets its own policy
+# (off|safe|all) or leaves it unset (None in the registry) and inherits
+# the registry-wide auto_approve_default, which itself defaults to off
+# and is never implicit: a fresh install and a freshly imported account
+# both stay off until the user sets a policy somewhere. Distinguishing
+# "unset" from an explicit "off" is what lets a global default reach
+# accounts imported later without overriding accounts the user turned
+# off on purpose.
 AUTO_APPROVE_POLICIES = ("off", "safe", "all")
+# Spellings that clear a per-account policy back to the global default.
+AUTO_APPROVE_INHERIT = (None, "default", "inherit", "global")
 # Every account runtime persists health from its own thread; registry
 # read-modify-write must not interleave or accounts.json corrupts.
 _REGISTRY_LOCK = threading.RLock()
@@ -44,7 +53,7 @@ def _default_account():
     at = _now()
     return {"id": "default", "label": "default", "path": ".", "status": "unknown",
             "created_at": at, "last_used_at": None, "last_checked_at": None,
-            "vm_id": None, "identity_name": None, "auto_approve": "off",
+            "vm_id": None, "identity_name": None, "auto_approve": None,
             "login_browser": None, "login_profile": None,
             "login_profile_name": None, "login_email": None}
 
@@ -57,7 +66,11 @@ def _normalize(entry):
     account["label"] = str(entry.get("label") or account["id"])
     if account["status"] not in STATUSES:
         account["status"] = "unknown"
-    if account.get("auto_approve") not in AUTO_APPROVE_POLICIES:
+    # Missing/None means "never set": inherit the global default. A
+    # present-but-invalid value is treated as an explicit off rather
+    # than silently inheriting a possibly permissive global default.
+    if account.get("auto_approve") is not None \
+            and account.get("auto_approve") not in AUTO_APPROVE_POLICIES:
         account["auto_approve"] = "off"
     for key in ("login_browser", "login_profile", "login_profile_name",
                 "login_email"):
@@ -94,7 +107,36 @@ def load_registry(config_dir):
     active = parsed.get("active_account") if isinstance(parsed, dict) else None
     if active not in {a["id"] for a in accounts}:
         active = accounts[0]["id"]
-    return {"version": 1, "active_account": active, "accounts": accounts}
+    # Registries written before the global default existed have no such
+    # key: off, exactly the behavior those installs already had. Their
+    # per-account values (including an "off" an older build wrote for
+    # every account) stay explicit, so nothing starts auto-approving
+    # after an upgrade; clearing an account to `default` opts it in.
+    default = parsed.get("auto_approve_default") \
+        if isinstance(parsed, dict) else None
+    if default not in AUTO_APPROVE_POLICIES:
+        default = "off"
+    return {"version": 1, "active_account": active, "accounts": accounts,
+            "auto_approve_default": default}
+
+
+def auto_approve_default(config_dir):
+    """The registry-wide policy unset accounts inherit (off if unset)."""
+    return load_registry(config_dir)["auto_approve_default"]
+
+
+def effective_auto_approve(account, default="off"):
+    """(policy, source) for one account: its own, else the global default.
+
+    source is "account" when the account set a policy itself (an
+    explicit off included) and "global_default" when it inherits.
+    """
+    own = (account or {}).get("auto_approve")
+    if own in AUTO_APPROVE_POLICIES:
+        return own, "account"
+    if default not in AUTO_APPROVE_POLICIES:
+        default = "off"
+    return default, "global_default"
 
 
 def save_registry(config_dir, registry):
@@ -170,8 +212,11 @@ def cookie_expires_at(cookies_file):
     return max(future) if future else None
 
 
-def public_account(config_dir, account, active_id):
+def public_account(config_dir, account, active_id, default=None):
     paths = account_paths(config_dir, account)
+    if default is None:
+        default = auto_approve_default(config_dir)
+    policy, source = effective_auto_approve(account, default)
     return {
         "id": account["id"],
         "label": account["label"],
@@ -185,7 +230,14 @@ def public_account(config_dir, account, active_id):
         "created_at": account.get("created_at"),
         "last_used_at": account.get("last_used_at"),
         "last_checked_at": account.get("last_checked_at"),
-        "auto_approve": account.get("auto_approve") or "off",
+        # auto_approve is the effective policy (what the decider uses);
+        # _set is the account's own value (None = never set, inheriting)
+        # and _source/_default say where the effective value came from,
+        # so "off because I set it" never looks like "off by default".
+        "auto_approve": policy,
+        "auto_approve_set": account.get("auto_approve"),
+        "auto_approve_source": source,
+        "auto_approve_default": default,
         "login_browser": account.get("login_browser"),
         "login_profile": account.get("login_profile"),
         "login_profile_name": account.get("login_profile_name"),
@@ -298,9 +350,13 @@ def _rename_account(config_dir, account_id, label):
 
 
 def set_auto_approve(config_dir, account_id, policy):
-    if policy not in AUTO_APPROVE_POLICIES:
+    """Set one account's policy; "default" clears it to inherit global."""
+    if policy in AUTO_APPROVE_INHERIT:
+        policy = None
+    elif policy not in AUTO_APPROVE_POLICIES:
         raise AccountError(
-            f"auto-approve policy must be one of {', '.join(AUTO_APPROVE_POLICIES)}")
+            "auto-approve policy must be one of "
+            f"{', '.join(AUTO_APPROVE_POLICIES)}, default")
     with _REGISTRY_LOCK:
         registry = load_registry(config_dir)
         for account in registry["accounts"]:
@@ -310,6 +366,42 @@ def set_auto_approve(config_dir, account_id, policy):
                 return account
         known = ", ".join(a["id"] for a in registry["accounts"])
         raise AccountError(f"unknown account '{account_id}' (known: {known})")
+
+
+def set_auto_approve_all(config_dir, policy):
+    """Set every account's own policy and the global default at once.
+
+    The explicit "turn it on everywhere" command: existing accounts
+    (including ones previously set off) and future imports all get
+    `policy`. Only ever called on the user's explicit request.
+    Returns the account ids updated.
+    """
+    if policy not in AUTO_APPROVE_POLICIES:
+        raise AccountError(
+            f"auto-approve policy must be one of {', '.join(AUTO_APPROVE_POLICIES)}")
+    with _REGISTRY_LOCK:
+        registry = load_registry(config_dir)
+        for account in registry["accounts"]:
+            account["auto_approve"] = policy
+        registry["auto_approve_default"] = policy
+        save_registry(config_dir, registry)
+        return [a["id"] for a in registry["accounts"]]
+
+
+def set_auto_approve_default(config_dir, policy):
+    """Set the global default unset (incl. newly imported) accounts use.
+
+    Accounts with their own policy — an explicit off included — are
+    untouched. Returns the new default.
+    """
+    if policy not in AUTO_APPROVE_POLICIES:
+        raise AccountError(
+            f"auto-approve policy must be one of {', '.join(AUTO_APPROVE_POLICIES)}")
+    with _REGISTRY_LOCK:
+        registry = load_registry(config_dir)
+        registry["auto_approve_default"] = policy
+        save_registry(config_dir, registry)
+        return policy
 
 
 def set_active(config_dir, account_id):
@@ -420,10 +512,34 @@ def touch(config_dir, account_id, status=None, vm_id=None, identity_name=None):
     return account
 
 
+def dedupe_jar(jar):
+    """One cookie per name: the freshest, most specific row wins.
+
+    Chrome can hold several hatch_sess rows (muse.ai vs .muse.ai,
+    different paths) and a re-login updates only one of them; joining
+    them all into a Cookie header lets a stale row shadow the fresh
+    login depending on row order. Prefer the latest expiry, then the
+    exact host, then the root path.
+    """
+    best = {}
+    for c in jar or []:
+        if not isinstance(c, dict) or not c.get("name") \
+                or not c.get("value"):
+            continue
+        rank = (float(c.get("expires") or 0),
+                1 if str(c.get("domain") or "").lstrip(".") == "muse.ai"
+                and not str(c.get("domain") or "").startswith(".") else 0,
+                1 if (c.get("path") or "/") == "/" else 0)
+        current = best.get(c["name"])
+        if current is None or rank > current[0]:
+            best[c["name"]] = (rank, c)
+    return [c for _rank, c in best.values()]
+
+
 def write_cookie_jar(path, jar):
     """Write a Netscape cookie jar at mode 600, keeping a .bak of the old one."""
     lines = ["# Netscape HTTP Cookie File"]
-    for c in jar:
+    for c in dedupe_jar(jar):
         dom = c["domain"]
         lines.append("\t".join([
             dom, "TRUE" if dom.startswith(".") else "FALSE", c.get("path", "/"),

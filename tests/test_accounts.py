@@ -854,11 +854,20 @@ class HealthAndOverviewTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             accounts.add_account(tmp, "work")
             rows, _ = accounts.list_accounts(tmp)
-            self.assertEqual([r["auto_approve"] for r in rows], ["off", "off"])
+            # Unset (None) is not an explicit off: both inherit the
+            # global default, which is off until the user sets it.
+            self.assertEqual([r["auto_approve"] for r in rows], [None, None])
+            self.assertEqual(accounts.auto_approve_default(tmp), "off")
+            public = [accounts.public_account(tmp, r, "default")
+                      for r in rows]
+            self.assertEqual([r["auto_approve"] for r in public],
+                             ["off", "off"])
+            self.assertEqual([r["auto_approve_source"] for r in public],
+                             ["global_default", "global_default"])
             accounts.set_auto_approve(tmp, "work", "safe")
             rows, _ = accounts.list_accounts(tmp)
             by_id = {r["id"]: r["auto_approve"] for r in rows}
-            self.assertEqual(by_id, {"default": "off", "work": "safe"})
+            self.assertEqual(by_id, {"default": None, "work": "safe"})
             with self.assertRaises(accounts.AccountError):
                 accounts.set_auto_approve(tmp, "work", "everything")
             with self.assertRaises(accounts.AccountError):
@@ -884,6 +893,306 @@ class HealthAndOverviewTest(unittest.TestCase):
                                      {"account_id": "work", "policy": "yes"})
                 finally:
                     sup.close()
+
+    def test_auto_approve_global_default_inherit_and_explicit_off(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            accounts.add_account(tmp, "work")
+            accounts.set_auto_approve(tmp, "work", "off")  # explicit off
+            accounts.set_auto_approve_default(tmp, "all")
+            # A newly imported/added account inherits the global
+            # default; the explicit off is never overridden.
+            accounts.add_account(tmp, "research")
+            rows, _ = accounts.list_accounts(tmp)
+            public = {r["id"]: accounts.public_account(tmp, r, "default")
+                      for r in rows}
+            self.assertEqual(public["research"]["auto_approve"], "all")
+            self.assertIsNone(public["research"]["auto_approve_set"])
+            self.assertEqual(public["research"]["auto_approve_source"],
+                             "global_default")
+            self.assertEqual(public["research"]["auto_approve_default"],
+                             "all")
+            self.assertEqual(public["work"]["auto_approve"], "off")
+            self.assertEqual(public["work"]["auto_approve_set"], "off")
+            self.assertEqual(public["work"]["auto_approve_source"],
+                             "account")
+            self.assertEqual(public["default"]["auto_approve"], "all")
+            # Clearing an account back to `default` re-inherits.
+            accounts.set_auto_approve(tmp, "work", "default")
+            acct, registry = accounts.get_account(tmp, "work")
+            self.assertIsNone(acct["auto_approve"])
+            self.assertEqual(
+                accounts.effective_auto_approve(
+                    acct, registry["auto_approve_default"]),
+                ("all", "global_default"))
+            # Restart: a fresh read of the registry (and load_config)
+            # still carries global default + per-account policies.
+            accounts.set_auto_approve(tmp, "research", "safe")
+            with patch.object(cli, "CONFIG_DIR", tmp):
+                cfg = cli.load_config("research")
+                self.assertEqual(cfg["auto_approve"], "safe")
+                self.assertEqual(cfg["auto_approve_source"], "account")
+                self.assertEqual(cfg["auto_approve_default"], "all")
+                cfg = cli.load_config("work")
+                self.assertEqual(cfg["auto_approve"], "all")
+                self.assertEqual(cfg["auto_approve_source"],
+                                 "global_default")
+                self.assertIsNone(cfg["auto_approve_set"])
+            with self.assertRaises(accounts.AccountError):
+                accounts.set_auto_approve_default(tmp, "everything")
+
+    def test_auto_approve_old_registry_stays_off(self):
+        # A registry written before the global default existed: no
+        # top-level key, per-account "off" written by the old build.
+        # Nothing may start auto-approving after the upgrade.
+        with tempfile.TemporaryDirectory() as tmp:
+            with open(os.path.join(tmp, "accounts.json"), "w") as fh:
+                json.dump({"version": 1, "active_account": "default",
+                           "accounts": [
+                               {"id": "default", "label": "default",
+                                "path": ".", "auto_approve": "off"},
+                               {"id": "work", "label": "work",
+                                "path": "accounts/work",
+                                "auto_approve": "all"},
+                               {"id": "new", "label": "new",
+                                "path": "accounts/new"}]}, fh)
+            registry = accounts.load_registry(tmp)
+            self.assertEqual(registry["auto_approve_default"], "off")
+            public = {r["id"]: accounts.public_account(
+                tmp, r, "default", default="off")
+                for r in registry["accounts"]}
+            self.assertEqual(public["default"]["auto_approve"], "off")
+            self.assertEqual(public["default"]["auto_approve_source"],
+                             "account")
+            self.assertEqual(public["work"]["auto_approve"], "all")
+            # Missing field = unset, inheriting the (off) default.
+            self.assertEqual(public["new"]["auto_approve"], "off")
+            self.assertEqual(public["new"]["auto_approve_source"],
+                             "global_default")
+
+    def test_auto_approve_global_default_via_supervisor_and_cli(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            accounts.add_account(tmp, "work")
+            accounts.set_auto_approve(tmp, "work", "off")
+            backends = []
+            for aid in ("default", "work"):
+                b = make_backend(aid, FakeGW(f"vm-{aid}"))
+                b.cfg["config_dir"] = tmp
+                backends.append(b)
+            with patch.object(cli, "CONFIG_DIR", tmp):
+                sup = bridge.Supervisor(lambda n, d: None,
+                                        backends=backends,
+                                        active_id="default")
+                try:
+                    res = sup.dispatch("account_auto_approve",
+                                       {"global": True, "policy": "all"})
+                    self.assertEqual(res["auto_approve_default"], "all")
+                    self.assertEqual(res["applied_account_ids"],
+                                     ["default"])
+                    rows = {r["id"]: r for r in res["accounts"]}
+                    self.assertEqual(rows["default"]["auto_approve"], "all")
+                    self.assertEqual(
+                        rows["default"]["auto_approve_source"],
+                        "global_default")
+                    self.assertEqual(rows["work"]["auto_approve"], "off")
+                    self.assertEqual(backends[0].auto_approve, "all")
+                    self.assertEqual(backends[1].auto_approve, "off")
+                    self.assertEqual(accounts.auto_approve_default(tmp),
+                                     "all")
+                    # Per-account clear back to inheriting.
+                    res = sup.dispatch(
+                        "account_auto_approve",
+                        {"account_id": "work", "policy": "default"})
+                    rows = {r["id"]: r for r in res["accounts"]}
+                    self.assertEqual(rows["work"]["auto_approve"], "all")
+                    self.assertIsNone(rows["work"]["auto_approve_set"])
+                    # accounts method reports the global default too.
+                    res = sup.dispatch("accounts", {})
+                    self.assertEqual(res["auto_approve_default"], "all")
+                finally:
+                    sup.close()
+                # CLI: --global and per-account default, list shows it.
+                out = io.StringIO()
+                with contextlib.redirect_stdout(out):
+                    cli.cmd_accounts_auto_approve(argparse.Namespace(
+                        id="safe", policy=None, global_default=True))
+                doc = json.loads(out.getvalue())
+                self.assertEqual(doc["auto_approve_default"], "safe")
+                out = io.StringIO()
+                with contextlib.redirect_stdout(out):
+                    cli.cmd_accounts_list(argparse.Namespace())
+                rows = {r["id"]: r for r in json.loads(out.getvalue())}
+                self.assertEqual(rows["work"]["auto_approve"], "safe")
+                self.assertEqual(rows["work"]["auto_approve_default"],
+                                 "safe")
+                self.assertEqual(rows["work"]["auto_approve_source"],
+                                 "global_default")
+
+    def test_needs_you_approval_reply_decides_real_card(self):
+        from muse_cli.orchestrator import Board
+        with tempfile.TemporaryDirectory() as tmp:
+            accounts.add_account(tmp, "work")
+            work_gw = FakeGW("vm-work")
+            calls = []
+            approvals = {"pending": [
+                {"approval_id": "money", "reason": "Purchase a plan",
+                 "message_revision": 7,
+                 "decision_options": ["allow_once", "deny"]},
+                {"approval_id": "always", "reason": "Read calendar",
+                 "message_revision": 1,
+                 "decision_options": ["allow_always", "deny"]}]}
+            orig = work_gw.call_json
+            def call_json(method, path_params=None, body=None, query=None,
+                          timeout=30):
+                calls.append((method, body))
+                if method == "egress.approvals":
+                    return approvals
+                return orig(method, path_params, body, query, timeout)
+            work_gw.call_json = call_json
+            backends = [make_backend("default", FakeGW("vm-default")),
+                        make_backend("work", work_gw)]
+            for b in backends:
+                b.cfg["config_dir"] = tmp
+            board = Board(tmp)
+            money = board.add_inbox(
+                "approval", "Approval needs your decision: Purchase",
+                account_id="work", approval_id="money")
+            always = board.add_inbox(
+                "approval", "Approval needs your decision: Calendar",
+                account_id="work", approval_id="always")
+            with patch.object(cli, "CONFIG_DIR", tmp):
+                sup = bridge.Supervisor(lambda n, d: None,
+                                        backends=backends,
+                                        active_id="default")
+                try:
+                    # Even with auto-approve=all the money card stays
+                    # manual; the needs-you approve decides it with
+                    # the real option kind + revision.
+                    sup.dispatch("account_auto_approve",
+                                 {"account_id": "work", "policy": "all"})
+                    res = sup.dispatch("orchestrate_action", {
+                        "action": "reply_inbox", "code": money["code"],
+                        "decision": "approve"})
+                    self.assertEqual(res["decision_kind"], "allow_once")
+                    decide = [body for method, body in calls
+                              if method == "egress.approval.decide"]
+                    self.assertEqual(decide, [{
+                        "approval_id": "money", "decision": "allow_once",
+                        "notification_channel": "ui",
+                        "expected_message_revision": 7}])
+                    self.assertEqual(
+                        [i["code"] for i in Board(tmp).list_needs_you()],
+                        [always["code"]])
+                    # Allow-always-only: no silent permanent grant, and
+                    # the item stays unresolved for the F2 picker.
+                    with self.assertRaises(bridge.BadRequest):
+                        sup.dispatch("orchestrate_action", {
+                            "action": "reply_inbox",
+                            "code": always["code"], "decision": "approve"})
+                    self.assertEqual(
+                        [i["code"] for i in Board(tmp).list_needs_you()],
+                        [always["code"]])
+                finally:
+                    sup.close()
+
+    def test_auto_approve_all_accounts_one_command(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            accounts.add_account(tmp, "work")
+            accounts.set_auto_approve(tmp, "work", "off")  # explicit off
+            backends = []
+            for aid in ("default", "work"):
+                b = make_backend(aid, FakeGW(f"vm-{aid}"))
+                b.cfg["config_dir"] = tmp
+                backends.append(b)
+            with patch.object(cli, "CONFIG_DIR", tmp):
+                sup = bridge.Supervisor(lambda n, d: None,
+                                        backends=backends,
+                                        active_id="default")
+                try:
+                    res = sup.dispatch("account_auto_approve",
+                                       {"all_accounts": True,
+                                        "policy": "all"})
+                    self.assertEqual(sorted(res["applied_account_ids"]),
+                                     ["default", "work"])
+                    self.assertEqual(res["auto_approve_default"], "all")
+                    self.assertEqual([b.auto_approve for b in backends],
+                                     ["all", "all"])
+                    rows, _ = accounts.list_accounts(tmp)
+                    self.assertEqual([r["auto_approve"] for r in rows],
+                                     ["all", "all"])
+                    # A later import inherits the same policy.
+                    accounts.add_account(tmp, "research")
+                    acct, registry = accounts.get_account(tmp, "research")
+                    self.assertEqual(
+                        accounts.effective_auto_approve(
+                            acct, registry["auto_approve_default"])[0],
+                        "all")
+                finally:
+                    sup.close()
+                # CLI form: accounts auto-approve --all safe
+                out = io.StringIO()
+                with contextlib.redirect_stdout(out):
+                    cli.cmd_accounts_auto_approve(argparse.Namespace(
+                        id="safe", policy=None, global_default=False,
+                        all_accounts=True))
+                doc = json.loads(out.getvalue())
+                self.assertEqual(doc["auto_approve_default"], "safe")
+                self.assertEqual(
+                    [r["auto_approve"] for r in doc["accounts"]],
+                    ["safe", "safe", "safe"])
+
+    def test_gateway_400_refreshes_cookie_from_source_profile(self):
+        # Saved jar is stale; the user just signed in again in the
+        # source Chrome profile. A 400 connect re-reads that profile
+        # once, writes the fresh jar, clears caches and retries.
+        with tempfile.TemporaryDirectory() as tmp:
+            accounts.add_account(tmp, "RE game")
+            accounts.update_account(tmp, "re-game", login_browser="chrome",
+                                    login_profile="Profile 20")
+            cookies = os.path.join(tmp, "accounts", "re-game",
+                                   "cookies.txt")
+            with open(cookies, "w") as fh:
+                fh.write("hatch_sess=stale")
+            attempts = []
+            def connect(cfg):
+                attempts.append(cfg["cookies_file"])
+                if len(attempts) == 1:
+                    raise GatewayError(400, {"error": "refused"})
+                return FakeGW("vm-new")
+            b = bridge.Backend(lambda n, d: None, connect=connect,
+                               cfg={"node_id": "n", "cookies_file": cookies,
+                                    "config_dir": tmp,
+                                    "account_id": "re-game",
+                                    "account_label": "RE game"},
+                               account_id="re-game",
+                               account_label="RE game")
+            jar = [{"name": "hatch_sess", "value": "fresh",
+                    "domain": ".muse.ai", "path": "/", "secure": True,
+                    "expires": 4102444800}]
+            with patch.object(bridge.browsers, "read_profile_login",
+                              return_value=(jar, "chrome")) as read:
+                gw = b.gw()
+            self.assertEqual(gw.vm_id, "vm-new")
+            self.assertEqual(len(attempts), 2)
+            read.assert_called_once_with("chrome", "Profile 20")
+            with open(cookies) as fh:
+                self.assertIn("fresh", fh.read())
+            b.drop_gw()
+
+    def test_dedupe_jar_prefers_freshest_hatch_sess(self):
+        jar = [
+            {"name": "hatch_sess", "value": "stale", "domain": ".muse.ai",
+             "path": "/", "expires": 100},
+            {"name": "hatch_sess", "value": "fresh", "domain": "muse.ai",
+             "path": "/", "expires": 4102444800},
+            {"name": "datr", "value": "x", "domain": ".muse.ai",
+             "path": "/", "expires": 4102444800},
+        ]
+        deduped = accounts.dedupe_jar(jar)
+        self.assertEqual(
+            {c["name"]: c["value"] for c in deduped},
+            {"hatch_sess": "fresh", "datr": "x"})
+        self.assertIn("hatch_sess=fresh", cli._jar_header(jar))
+        self.assertNotIn("stale", cli._jar_header(jar))
 
     def test_demo_remove_and_rename_in_memory(self):
         with patch.dict(os.environ, {"MUSE_CLI_DEMO_SPEED": "20"}):
@@ -1030,6 +1339,13 @@ class HealthAndOverviewTest(unittest.TestCase):
 
 class SyncChromeTest(unittest.TestCase):
     """Auto-import: Chrome profiles already signed in become accounts."""
+
+    def setUp(self):
+        # Gateway probe is mocked ok by default; failure-path tests
+        # override it inside their own patch context.
+        probe = patch.object(cli, "_probe_gateway", return_value=None)
+        probe.start()
+        self.addCleanup(probe.stop)
 
     def login(self, profile, value, expires=4102444800, browser="chrome",
               profile_name=None):
@@ -1195,6 +1511,69 @@ class SyncChromeTest(unittest.TestCase):
             self.assertFalse(os.path.exists(os.path.join(tmp, "accounts.json")))
             self.assertFalse(os.path.exists(os.path.join(tmp, "accounts")))
 
+    def test_relogin_in_source_profile_updates_account_vm_changed(self):
+        # User signed in again in Profile 20; the login's VM changed
+        # (handoff). The account slot that came from that profile gets
+        # the fresh jar instead of a duplicate account being created
+        # while the old row stays offline.
+        with tempfile.TemporaryDirectory() as tmp:
+            accounts.add_account(tmp, "RE game")
+            accounts.mark_checked(tmp, "re-game", status="unknown",
+                                  vm_id="vm-old")
+            accounts.update_account(tmp, "re-game", login_browser="chrome",
+                                    login_profile="Profile 20",
+                                    login_profile_name="RE game")
+            found = {"logins": [self.login("Profile 20", "fresh-cookie",
+                                           profile_name="RE game")],
+                     "skipped": []}
+            summary = self.sync(tmp, found,
+                                {"fresh-cookie": {"vm_id": "vm-new",
+                                                  "name": "RE game"}})
+            self.assertEqual(summary["imported"], [])
+            self.assertEqual([r["id"] for r in summary["updated"]],
+                             ["re-game"])
+            self.assertTrue(summary["updated"][0]["vm_changed"])
+            self.assertTrue(summary["updated"][0]["gateway_ok"])
+            acct, _ = accounts.get_account(tmp, "re-game")
+            self.assertEqual(acct["vm_id"], "vm-new")
+            self.assertEqual(acct["status"], "signed_in")
+            cookies = os.path.join(tmp, "accounts", "re-game",
+                                   "cookies.txt")
+            with open(cookies) as fh:
+                self.assertIn("fresh-cookie", fh.read())
+
+    def test_gateway_probe_failure_is_not_imported(self):
+        # Session verifies, gateway refuses (400): nothing is written,
+        # the account is not marked signed_in, and the summary says
+        # which step failed instead of reporting a false import.
+        with tempfile.TemporaryDirectory() as tmp:
+            accounts.add_account(tmp, "RE game")
+            accounts.mark_checked(tmp, "re-game", status="unknown",
+                                  vm_id="vm-old")
+            accounts.update_account(tmp, "re-game", login_browser="chrome",
+                                    login_profile="Profile 20")
+            cookies = os.path.join(tmp, "accounts", "re-game",
+                                   "cookies.txt")
+            with open(cookies, "w") as fh:
+                fh.write("hatch_sess=old-cookie")
+            found = {"logins": [self.login("Profile 20", "fresh-cookie")],
+                     "skipped": []}
+            with patch.object(
+                    cli, "_probe_gateway",
+                    side_effect=RuntimeError(
+                        "gateway probe refused (HTTP 400)")):
+                summary = self.sync(tmp, found,
+                                    {"fresh-cookie": {"vm_id": "vm-new"}})
+            self.assertEqual(summary["updated"], [])
+            self.assertEqual(summary["imported"], [])
+            self.assertIn("gateway probe refused (HTTP 400)",
+                          summary["skipped"][0]["reason"])
+            with open(cookies) as fh:
+                self.assertIn("old-cookie", fh.read())
+            acct, _ = accounts.get_account(tmp, "re-game")
+            self.assertEqual(acct["vm_id"], "vm-old")
+            self.assertNotEqual(acct["status"], "signed_in")
+
     def test_bridge_sync_spawns_runtime_and_emits_accounts_updated(self):
         with tempfile.TemporaryDirectory() as tmp:
             events = []
@@ -1269,6 +1648,11 @@ class SyncChromeTest(unittest.TestCase):
 
 class LoginPickerSupervisorTest(unittest.TestCase):
     """login_profiles_list / import / open through the supervisor."""
+
+    def setUp(self):
+        probe = patch.object(cli, "_probe_gateway", return_value=None)
+        probe.start()
+        self.addCleanup(probe.stop)
 
     def profile(self, browser="chrome", profile="Profile 1", name="Work",
                 state="signed_in", readable=True, error=None):
@@ -1499,6 +1883,39 @@ class LoginPickerSupervisorTest(unittest.TestCase):
                         sup.dispatch("login_profile_open",
                                      {"browser": "edge",
                                       "profile": "Default"})
+                finally:
+                    sup.close()
+
+    def test_import_gateway_probe_failure_creates_nothing(self):
+        # Session verifies but the gateway refuses (400): the import
+        # reports the failing step and creates no account.
+        with tempfile.TemporaryDirectory() as tmp:
+            events = []
+            row = self.profile("chrome", "Profile 20", "RE game")
+            with patch.object(cli, "CONFIG_DIR", tmp), \
+                    patch.object(cli, "COOKIES_FILE",
+                                 os.path.join(tmp, "cookies.txt")), \
+                    patch.object(bridge.browsers, "find_browser_profile",
+                                 return_value=dict(row)), \
+                    patch.object(bridge.browsers, "read_profile_login",
+                                 return_value=(self.jar("fresh"),
+                                               "chrome")), \
+                    patch.object(cli, "fetch_session_info",
+                                 return_value={"vm_id": "vm-new",
+                                               "name": "RE game"}), \
+                    patch.object(cli, "_probe_gateway",
+                                 side_effect=RuntimeError(
+                                     "gateway probe refused (HTTP 400)")):
+                sup = self.supervisor(tmp, events)
+                try:
+                    with self.assertRaisesRegex(
+                            bridge.BadRequest,
+                            "was not imported: gateway probe refused"):
+                        sup.dispatch("login_profile_import",
+                                     {"browser": "chrome",
+                                      "profile": "Profile 20"})
+                    rows, _ = accounts.list_accounts(tmp)
+                    self.assertEqual([r["id"] for r in rows], ["default"])
                 finally:
                     sup.close()
 

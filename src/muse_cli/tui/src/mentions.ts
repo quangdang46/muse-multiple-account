@@ -1,5 +1,9 @@
 import { accountActivity } from "./account-status"
-import { fuzzyScore, oneLine } from "./format"
+import {
+  accountAutoApprove, approvalAutoApproveReason, inboxAutoApproveReason,
+  type AutoApprovePolicy,
+} from "./auto-approve"
+import { fuzzyScore, oneLine, humanizeError } from "./format"
 import type {
   Account, Approval, LoginProfile, OrchAssumption, OrchGoal, OrchInboxItem,
   OrchQuestion, OrchSpec, OrchTask, OrchestratorBoard,
@@ -99,6 +103,7 @@ export function needsCodes(
 export function mentionCandidates(
   accounts: Account[], board: OrchestratorBoard | null | undefined,
   approvals: Approval[], inbox: OrchInboxItem[],
+  global?: AutoApprovePolicy | null,
 ): Mention[] {
   const out: Mention[] = []
   const taken = new Set<string>()
@@ -109,7 +114,7 @@ export function mentionCandidates(
       kind: "account", alias, account_id: a.id, label: a.label,
       detail: accountActivity(a).replace(/_/g, " ") +
         (board?.orchestrator_account === a.id ? " · orchestrator" : "") +
-        ` · auto-approve ${a.auto_approve ?? "off"}`,
+        ` · ${accountAutoApprove(a, global).label}`,
     })
   }
   for (const a of approvals) {
@@ -118,7 +123,8 @@ export function mentionCandidates(
     out.push({
       kind: "needs", alias: code, approval_id: a.id, account_id: a.account_id,
       label: oneLine(a.action || a.title),
-      detail: `approval · ${a.account_label ?? a.account_id ?? ""}`.trim(),
+      detail: `approval · ${a.account_label ?? a.account_id ?? ""} · Không tự duyệt: ${
+        approvalAutoApproveReason(a, accounts.find((x) => x.id === a.account_id), global)}`.trim(),
     })
   }
   for (const item of inbox) {
@@ -129,7 +135,10 @@ export function mentionCandidates(
       goal_id: item.goal_id ?? undefined, task_id: item.task_id ?? undefined,
       account_id: item.account_id ?? undefined,
       label: oneLine(item.title || item.text),
-      detail: item.kind.replace(/_/g, " "),
+      detail: item.kind.replace(/_/g, " ") +
+        (inboxAutoApproveReason(item, accounts.find((x) => x.id === item.account_id), global)
+          ? ` · Không tự duyệt: ${inboxAutoApproveReason(item, accounts.find((x) => x.id === item.account_id), global)}`
+          : ""),
     })
   }
   ;(board?.goals ?? []).forEach((g, i) => {
@@ -424,9 +433,12 @@ export function accountNeedsLogin(a: Account): boolean {
   return kind === "auth" || kind === "offline"
 }
 
-/** Why the account is stuck, in the bridge's words; "" when unknown. */
+/** Why the account is stuck, humanized (never a raw gateway payload);
+ *  "" only when the bridge gave no error at all. */
 export function accountErrorReason(a: Account): string {
-  return (a.login_error || a.error || a.connection_detail || "").trim()
+  const raw = a.login_error || a.error || a.connection_error || a.connection_detail || ""
+  if (!raw.trim() && !a.error_code && !a.error_status) return ""
+  return humanizeError(raw, "connection", a.error_code, a.error_status)
 }
 
 /** The account's source profile as a picker row, for reopening it via

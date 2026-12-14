@@ -328,6 +328,57 @@ class WatchdogTest(unittest.TestCase):
             "account_id": "worker", "id": "ap-2",
             "decision": "allow_once", "revision": 3}])
 
+    def test_auto_decided_approval_raises_no_event(self):
+        # Pending count is stale; dispatching `approvals` auto-decided
+        # the card, so nothing is waiting and no needs-you is raised.
+        board, clock, sup, dog, goal, task = idle_setup()
+        sup.rows["worker"]["pending_approvals"] = 1
+        sup.approvals["worker"] = []   # auto-approve already decided it
+        report = dog.tick()
+        self.assertEqual(
+            [e for e in report["events"]
+             if e["type"] == "approval_waiting"], [])
+        self.assertEqual(board.list_inbox(), [])
+
+    def test_approval_waiting_carries_blocked_reason(self):
+        board, clock, sup, dog, goal, task = idle_setup()
+        sup.rows["worker"]["pending_approvals"] = 1
+        sup.approvals["worker"] = [{
+            "id": "ap-3", "title": "Purchase a subscription",
+            "action": "Purchase a subscription", "summary": "",
+            "details": [], "session_id": "sess-1", "revision": 1,
+            "auto_approve_policy": "all",
+            "auto_approve_blocked_code": "never_money",
+            "auto_approve_blocked_reason": "money always asks",
+            "options": [{"kind": "allow_once"}, {"kind": "deny"}]}]
+        sup.brain_replies = [dec([{"type": "noop"}])]
+        report = dog.tick()
+        event = report["events"][0]
+        self.assertEqual(event["type"], "approval_waiting")
+        self.assertEqual(
+            event["approvals"][0]["auto_approve_blocked_code"],
+            "never_money")
+        self.assertEqual(
+            event["approvals"][0]["auto_approve_blocked_reason"],
+            "money always asks")
+
+    def test_decide_approval_option_variants(self):
+        board, clock, sup, dog, goal, task = idle_setup()
+        sup.rows["worker"]["pending_approvals"] = 1
+        sup.approvals["worker"] = [{
+            "id": "ap-4", "title": "Run the tests", "action": "run",
+            "summary": "", "details": [], "session_id": "sess-1",
+            "revision": 5,
+            "options": [{"kind": "allow_always_scoped", "scope": "site"},
+                        {"kind": "Allow-Once"}, {"kind": "reject"}]}]
+        sup.brain_replies = [dec([
+            {"type": "decide_approval", "account_id": "worker",
+             "approval_id": "ap-4", "decision": "approve"}])]
+        dog.tick()
+        self.assertEqual(sup.decided, [{
+            "account_id": "worker", "id": "ap-4",
+            "decision": "Allow-Once", "revision": 5}])
+
     def test_nudge_budget_exhausted_pauses_goal(self):
         board, clock, sup, dog, goal, task = idle_setup(
             budget={"max_nudges": 1})

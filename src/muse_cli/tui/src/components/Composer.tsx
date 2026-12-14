@@ -42,6 +42,8 @@ export const Composer = forwardRef<ComposerHandle, { focused: boolean; width: nu
   const accounts = useS((s) => s.accounts)
   const board = useS((s) => s.orchestrator.data)
   const approvals = useS((s) => s.approvals)
+  const autoApproveGlobal = useS((s) => s.autoApproveGlobal)
+  const decidedApprovals = useS((s) => s.decidedApprovals)
   const messages = useS((s) => s.messages)
   const awaiting = useS((s) => s.awaiting)
   const dictation = useS((s) => s.dictation)
@@ -65,7 +67,9 @@ export const Composer = forwardRef<ComposerHandle, { focused: boolean; width: nu
 
   // Commands first, then the chosen command's arguments (policies, account
   // names, attach choices) so nobody has to type them from memory.
-  const matches = useMemo(() => slashSuggestions(text, accounts, accountId), [text, accounts, accountId])
+  const matches = useMemo(
+    () => slashSuggestions(text, accounts, accountId, autoApproveGlobal),
+    [text, accounts, accountId, autoApproveGlobal])
   const selected = Math.min(pick, Math.max(0, matches.length - 1))
   const menuOpen = props.focused && dismissed !== text && matches.length > 0 &&
     !(matches.length === 1 && matches[0]!.label === text)
@@ -75,10 +79,12 @@ export const Composer = forwardRef<ComposerHandle, { focused: boolean; width: nu
   const token = mentionToken(text, cursor)
   const candidates = useMemo(() => {
     const covered = new Set(approvals.map((a) => a.id))
+    const decided = new Set(decidedApprovals.map((k) => k.split(":").slice(1).join(":")))
     const inbox = (board?.inbox ?? []).filter((i) =>
-      !i.resolved_at && !(i.approval_id && covered.has(i.approval_id)))
-    return mentionCandidates(accounts, board, approvals, inbox)
-  }, [accounts, board, approvals])
+      !i.resolved_at && !(i.approval_id && covered.has(i.approval_id)) &&
+      !(i.approval_id && decided.has(i.approval_id)))
+    return mentionCandidates(accounts, board, approvals, inbox, autoApproveGlobal)
+  }, [accounts, board, approvals, autoApproveGlobal, decidedApprovals])
   const mentionList = useMemo(
     () => (token ? mentionMatches(candidates, token.query).slice(0, 8) : []),
     [candidates, token?.query]) // eslint-disable-line react-hooks/exhaustive-deps

@@ -363,12 +363,18 @@ def _option(x):
         return {"kind": x, "label": x.replace("_", " "), "scope": None}
     if not isinstance(x, dict):
         return None
-    kind = _text(x.get("kind"))
+    # kind is the documented field; older/other payload generations
+    # have carried the decision value as id/decision/value/type. The
+    # original string is kept verbatim: it goes back as `decision`.
+    kind = (_text(x.get("kind")) or _text(x.get("id"))
+            or _text(x.get("decision")) or _text(x.get("value"))
+            or _text(x.get("type")))
     if not kind:
         return None
-    label = _text(x.get("label_text"))
+    label = _text(x.get("label_text")) or _text(x.get("label"))
     lab = x.get("label") if isinstance(x.get("label"), dict) else {}
-    scope = _text(x.get("scope")) or _text(lab.get("scope"))
+    scope = (_text(x.get("scope")) or _text(x.get("always_scope"))
+             or _text(lab.get("scope")))
     return {"kind": kind, "label": label or _text(lab.get("kind")) or kind.replace("_", " "), "scope": scope}
 
 
@@ -482,81 +488,138 @@ def normalize_approvals(d, now_ms):
 
 
 # --- auto-approve policy -------------------------------------------------
-# Opt-in per account (registry field auto_approve: off|safe|all, default
-# off). Unlike muse-ai-connector, which clicks "Always allow" on every
-# non-money card, this never grants a persistent scope (allow_once only)
-# and a hard never-list always asks the user, at every policy level.
+# Opt-in (registry: per-account auto_approve off|safe|all, unset accounts
+# inherit auto_approve_default, itself off until set). Unlike
+# muse-ai-connector, which clicks "Always allow" on every non-money
+# card, this never grants a persistent scope (allow-once only, even
+# under `all`) and a hard never-list always asks the user.
 #
-# The never-list is deliberately narrow. The first version matched bare
-# words like "permission", "grant", "order", "transfer" and pay* (which
-# also hits "payload") anywhere in title/action/summary/details, so
-# ordinary shell, file-edit and browser cards — whose summaries say
-# "permission", whose details name a command or a path with /order/ in
-# it, whose diff removes a line — all landed on the never-list and the
-# user still had to press F2 with auto-approve=all. Each category below
-# now needs the risky verb *and* its object; incidental mentions in
-# details only count for destructive shell, where the detail row is the
-# command itself.
+# The never-list is deliberately narrow: money movement, real deletion,
+# sending/posting to other people, credentials, permission changes and
+# truly destructive shell. Each category needs the risky verb *and* its
+# object. Bare domain nouns must not veto ordinary work — "run tests
+# for the payment module", "edit billing.py", "fix the checkout flow",
+# "edit the password reset flow", "grep -rn secret src", "npm publish
+# --dry-run", "xoá dòng import thừa" (delete a redundant import line)
+# and a long build shell with `rm -rf dist` are exactly the cards
+# `all` exists to approve, and matching them is why auto-approve=all
+# still left the user pressing F2. Conversely the command detail row
+# is the command itself, so it is scanned for credential reads and
+# destructive shell even when the headline is a generic "run a shell
+# command" (`cat ~/.ssh/id_rsa` must not slip through as read-only).
 _NEVER_PATTERNS = (
     ("money", re.compile(
-        r"\bpurchase\b|\bbuy\b|\bpay\b|\bpayment\b|\bcheckout\b|"
-        r"\bsubscri(?:be|ption)\b|\bbilling\b|\binvoice\b|\brefund\b|"
-        r"credit card|debit card|wire transfer|"
-        r"transfer (?:money|funds|\$|€|£)|"
-        r"charge (?:your|the|a) (?:card|account)|\bcharge \$|"
-        r"(?:place|confirm|complete|submit) (?:the |an? )?order\b|"
-        r"thanh toán|mua hàng|chuyển tiền", re.I)),
+        r"\b(?:purchase|buy)\s+(?:a|an|the|this|that|your|my|\$|€|£|\d)|"
+        r"\bpay\s+(?:\$|€|£|\d|for\b|the\b|your\b|now\b|invoice\b|bill\b)|"
+        r"\bpay\s*[?.!]|"
+        r"\bpayment\s+of\s+[\$€£\d]|"
+        r"(?:make|send|submit|process)\s+(?:a\s+)?payment\b|"
+        r"(?:complete|confirm|finish)\s+(?:the\s+)?checkout\b|"
+        r"\bcheckout\s+(?:now|total)\b|"
+        r"\bsubscribe\s+to\b|"
+        r"(?:place|confirm|complete|submit)\s+(?:the\s+|an?\s+)?order\b|"
+        r"charge\s+(?:your|the|a)\s+(?:card|account)\b|\bcharge\s+[\$€£]|"
+        r"wire transfer|transfer\s+(?:money|funds|[\$€£])|"
+        r"(?:add|update|change|remove|replace|enter|use|save)\b[^.\n]{0,40}"
+        r"(?:payment method|billing (?:method|address|info\w*)|"
+        r"credit card|debit card)\b|"
+        r"\brefund\s+(?:the|a|an|your|\$|€|£|\d)|"
+        r"thanh toán\s+(?:hoá|hóa|tiền|cho|bằng|\d)|mua hàng|chuyển tiền|"
+        r"đặt hàng", re.I)),
     ("deletion", re.compile(
-        r"(?m)^\s*(?:delete|erase|wipe|purge|destroy)\b|"
+        r"^\s*(?:delete|erase|wipe|purge|destroy)\b"
+        r"(?!\s+(?:the\s+|a\s+)?(?:unused|duplicate|dead|redundant|stale|"
+        r"line|import|comment|code)\b)|"
         r"\b(?:delete|remove|erase|trash|purge|wipe|destroy)\s+"
-        r"(?:the |a |an |all |this |that )?"
+        r"(?:the\s+|a\s+|an\s+|all\s+|this\s+|that\s+)?"
         r"(?:file|folder|director\w*|account|message|e-?mail|document|"
         r"photo|image|video|branch|repository|repo|database|table|record|"
         r"event|task|chat|conversation|contact|user|member|post|comment|"
-        r"issue|page|note|backup|everything|thư mục|tệp|tài khoản)\b|"
-        r"\bdrop (?:table|database)\b|\btruncate table\b|"
-        r"\bgit branch -D\b|\brm\s+(?![-\w]*[rf]\b)\S|xoá|xóa", re.I)),
+        r"issue|page|note|backup|everything|data)\b|"
+        r"\bdrop\s+(?:table|database)\b|\btruncate\s+table\b|"
+        r"\bgit\s+branch\s+-D\b|"
+        r"(?:xoá|xóa)\s+(?:thư mục|tệp|file|tài khoản|dữ liệu|e-?mail|"
+        r"tin nhắn|bản ghi|bài viết|hình ảnh)", re.I | re.M)),
     ("outbound_send", re.compile(
-        r"send (?:an? )?(?:e-?mail|message|text|sms|dm|notification)\b|"
-        r"\be-?mail\b[^.\n]{0,60}\bto\b|"
-        r"post (?:to|on)\b|post\b[^.\n]{0,40}\b(?:comment|message|update)\b|"
-        r"(?:^|\n)\s*(?:e-?mail|message|text)\b|"
-        r"\bpublish\b|\binvite\b|"
-        r"gửi (?:e-?mail|tin nhắn|thư)", re.I)),
+        r"\bsend\s+(?:an?\s+|the\s+)?(?:\w+\s+){0,2}?"
+        r"(?:e-?mail|message|text|sms|dm|notification|letter)\b|"
+        r"\bsend\s+(?:an?\s+)?invite\b|"
+        r"^\s*(?:e-?mail|message|text|dm)\s+(?![\w-]*\s*:)\w+|"
+        r"\bpost\s+(?:to|on)\b|"
+        r"\bpost\b[^.\n]{0,40}\b(?:comment|message|update|tweet)\b|"
+        r"\bpublish\s+(?:to|the|this|a|an|your)\b|"
+        r"\binvite\s+(?:a\s+|an\s+|the\s+)?"
+        r"(?:user|member|collaborator|people|someone|guest)\b|"
+        r"\binvite\s+\S+\s+to\b|"
+        r"\b(?:reply|respond)\s+to\s+(?:the\s+|a\s+|an\s+)?"
+        r"(?:e-?mail|message|comment|customer|thread)\b|"
+        r"gửi\s+(?:e-?mail|tin nhắn|thư)|đăng\s+(?:bài|tin)\b", re.I | re.M)),
     ("credentials", re.compile(
-        r"(?:reveal|show|read|copy|export|use|enter|type|change|reset|"
-        r"share|send)\b[^.\n]{0,40}"
-        r"(?:password|credential|api[_ -]?key|secret|access token|"
+        r"(?:access|reveal|show|display|read|copy|export|use|enter|type|"
+        r"input|fill|paste|change|reset|share|send|retrieve|view)\b"
+        r"[^.\n]{0,40}"
+        r"(?:password|credentials?|api[_ -]?key|secret|access token|"
         r"private key|mật khẩu)|"
-        r"id_rsa|\.ssh/|credentials file", re.I)),
+        r"id_rsa|id_ed25519|\.ssh/|credentials file|password value",
+        re.I)),
     ("permission_change", re.compile(
         r"(?:grant|revoke)\b[^.\n]{0,40}(?:access|permission|role)|"
-        r"share\b[^.\n]{0,60}\bwith\b|make (?:it |this )?public|"
-        r"change (?:the )?permissions?\b|add (?:a )?(?:collaborator|member)\b",
+        r"\bshare\s+(?:the\s+|a\s+|this\s+)?"
+        r"(?:document|file|folder|page|sheet|drive|calendar|repo|"
+        r"repository|project|workspace)\b[^.\n]{0,40}\bwith\b|"
+        r"\bshare\b[^.\n]{0,60}\bwith\s+(?:the team|everyone|public|all)\b|"
+        r"make\s+(?:it\s+|this\s+)?public|"
+        r"change\s+(?:the\s+)?permissions?\b|"
+        r"add\s+(?:a\s+)?(?:collaborator|member)\b",
         re.I)),
     ("destructive", re.compile(
-        r"rm\s+-\w*[rf]\w*\b|\bsudo\b|curl[^|]*\|\s*(?:sh|bash)|"
-        r"wget[^|]*\|\s*(?:sh|bash)|chmod\s+777|\bmkfs\b|\bdd\s+if=|"
-        r"\bshutdown\b|\breboot\b|\bkillall\b|format (?:the )?disk|"
-        r"git reset --hard|git clean -\w*f", re.I)),
+        # rm -rf of a specific build dir is routine; of /, ~, $HOME, *,
+        # . or .. it is the real thing. Plain `rm file` in a shell card
+        # is likewise routine cleanup, not a deletion card.
+        r"\brm\s+-\w*[rf]\w*\s+(?:--\s+)?"
+        r"(?:/(?:\s|$|etc\b|usr\b|var\b|home\b|root\b|boot\b|sys\b|proc\b)|"
+        r"~(?:/|\s|$)|"
+        r"\$(?:HOME|\{HOME\})|\*(?:\s|$)|"
+        r"\.\.?(?:\s|$))|"
+        r"\bsudo\b|"
+        r"(?:curl|wget)\b[^|]*\|\s*(?:sh|bash|zsh|python\w*|perl|ruby|node)\b|"
+        r"chmod\s+(?:777|a\+w|o\+w)\b|\bmkfs\b|\bdd\s+if=|"
+        r"\bshutdown\b|\breboot\b|\bkillall\b|format\s+(?:the\s+)?disk|"
+        r"git\s+reset\s+--hard|git\s+clean\s+-\w*f|"
+        r"git\s+push\b[^.\n]*\s--force(?!-with-lease)\b|"
+        r">\s*/dev/sd\w*|:\(\)\s*\{", re.I)),
 )
-# Credential nouns in the headline itself ("Reveal the API key" is caught
-# above; a card titled just "API key" is still a credential card), but
-# not in details, where a file path or env name mentions them in passing.
-_CREDENTIAL_HEADLINE_RE = re.compile(
+# A short headline that is just a credential noun ("API key", "Allow
+# Muse to use credentials?" is already caught by verb+object above) is
+# still a credential card; a longer dev headline mentioning one ("edit
+# secret rotation docs", "grep -rn secret src") is ordinary work.
+_CREDENTIAL_NOUN_RE = re.compile(
     r"\bpassword\b|\bcredentials?\b|api[_ -]?key|\bsecret\b|"
     r"access token|private key|mật khẩu", re.I)
+_DEV_CONTEXT_RE = re.compile(
+    r"\b(?:edit|fix|run|test|search|grep|update|refactor|debug|write|"
+    r"create|docs?|module|flow|logic|parser|rotation|validation|page|"
+    r"form|field|template|code)\b", re.I)
+# Reading a credential file from a shell command, wherever the command
+# text lives (headline or the Command detail row). Sourcing .env to run
+# tests is routine; printing it is not.
+_CREDENTIAL_COMMAND_RE = re.compile(
+    r"\b(?:cat|head|tail|less|more|cp|scp|base64|xxd|od|strings)\b"
+    r"[^;&|\n]*(?:id_rsa|id_ed25519|\.ssh/|\.env\b|credentials)|"
+    r"\bprintenv\b", re.I)
 _SAFE_RE = re.compile(
     r"\bread\b|\blist\b|\bsearch\b|\bfetch\b|\bview\b|\bget\b|\bcheck\b|"
-    r"look ?up|\bbrowse\b|open (?:the )?(?:page|url|link|website|file)|"
-    r"screenshot|\binspect\b|summar|\bdownload\b|^GET\s|đọc|tìm kiếm|xem",
+    r"look ?up|\bbrowse\b|\bnavigate\b|\bscroll\b|\bhover\b|"
+    r"open\s+(?:the\s+)?(?:page|url|link|website|file|browser|tab)|"
+    r"screenshot|\binspect\b|summar|\bdownload\b|\btranslate\b|"
+    r"^GET\s|đọc|tìm kiếm|xem",
     re.I | re.M)
 _WRITE_RE = re.compile(
     r"\bcreate\b|\bupdate\b|\bedit\b|\bwrite\b|\bsave\b|\bupload\b|"
     r"\brun\b|\bexecute\b|\binstall\b|\bmove\b|\brename\b|\bset\b|"
     r"\bchange\b|\bmodify\b|\badd\b|\bclick\b|\bsubmit\b|\bbook\b|"
-    r"\bschedule\b|\bcancel\b|\bapprove\b|\bfill\b|\btype\b|"
-    r"sign in|log in",
+    r"\bschedule\b|\bcancel\b|\bapprove\b|\bfill\b|\btype\b|\bspawn\b|"
+    r"\bpost\b|\bsend\b|\bdelete\b|\bremove\b|sign in|log in",
     re.I)
 # Shell commands that only look: safe-policy may run these, nothing else.
 _READ_ONLY_COMMANDS = {
@@ -575,18 +638,20 @@ def _approval_text(row):
     return headline, details
 
 
-def _read_only_shell(row):
-    """True when the card's command is plainly read-only (ls, git status…)."""
-    headline, details = _approval_text(row)
-    command = None
+def _approval_command(row):
+    """The shell command a card carries (detail row or headline), or None."""
     for d in row.get("details") or []:
         if str(d.get("label") or "").strip().lower() in (
                 "command", "shell", "shell command", "cmd"):
-            command = str(d.get("value") or "")
-            break
-    if command is None:
-        match = re.search(r"(?:command|shell)\s*:\s*(.+)", headline, re.I)
-        command = match.group(1) if match else None
+            return str(d.get("value") or "")
+    headline, _details = _approval_text(row)
+    match = re.search(r"(?:command|shell)\s*:\s*(.+)", headline, re.I)
+    return match.group(1) if match else None
+
+
+def _read_only_shell(row):
+    """True when the card's command is plainly read-only (ls, git status…)."""
+    command = _approval_command(row)
     if not command:
         return False
     command = command.strip().strip("`")
@@ -617,17 +682,41 @@ def _read_only_shell(row):
 
 def approval_never_reason(row):
     """(code, reason) when the card is on the never-list, else None."""
-    headline, details = _approval_text(row)
+    headline, _details = _approval_text(row)
+    command = _approval_command(row) or ""
     for code, pattern in _NEVER_PATTERNS:
         # Destructive shell hides in the command detail row; the other
         # categories need the headline, so a path, a diff line or a
         # "Policy: permission" detail cannot veto an ordinary card.
-        text = headline + "\n" + details if code == "destructive" else headline
+        text = headline + "\n" + command if code == "destructive" else headline
         if pattern.search(text):
             return (f"never_{code}",
                     f"Auto-approve never approves {code.replace('_', ' ')} "
                     "actions — review this card manually.")
-    if _CREDENTIAL_HEADLINE_RE.search(headline):
+    if _CREDENTIAL_COMMAND_RE.search(command) or (
+            _CREDENTIAL_COMMAND_RE.search(headline)):
+        return ("never_credentials",
+                "Auto-approve never approves credentials actions — "
+                "review this card manually.")
+    # Connector cards name the request in detail rows: a DELETE method
+    # or a mail-send endpoint is the action even when the headline is
+    # a bland "Use the connector".
+    for d in row.get("details") or []:
+        label = str(d.get("label") or "").strip().lower()
+        value = str(d.get("value") or "")
+        if label == "method" and value.strip().upper() == "DELETE":
+            return ("never_deletion",
+                    "Auto-approve never approves deletion actions — "
+                    "review this card manually.")
+        if label in ("host", "path", "url", "endpoint") and re.search(
+                r"sendgrid|mailgun|/mail/send|/messages/send|"
+                r"/send[-_/]?mail|/send[-_/]?message", value, re.I):
+            return ("never_outbound_send",
+                    "Auto-approve never approves outbound send actions — "
+                    "review this card manually.")
+    if _CREDENTIAL_NOUN_RE.search(headline) \
+            and len(headline.strip()) < 60 \
+            and not _DEV_CONTEXT_RE.search(headline):
         return ("never_credentials",
                 "Auto-approve never approves credentials actions — "
                 "review this card manually.")
@@ -646,15 +735,58 @@ def approval_risk(row):
     return "standard"
 
 
-def _allow_once_option(row):
-    # Older payloads offer plain "allow" for the one-time decision (the
-    # MCP layer accepts it too); allow_always* is a persistent scope and
-    # automation must never grant one.
+def _option_kind(option):
+    """Normalized decision kind: 'Allow-Once'/'allow once' -> allow_once."""
+    kind = (option or {}).get("kind")
+    if not isinstance(kind, str):
+        return ""
+    return re.sub(r"[^a-z0-9]+", "_", kind.lower()).strip("_")
+
+
+# One-time allow spellings seen across payload generations. Anything
+# with "always" (allow_always, allow_always_scoped) or a session/day
+# scope is a persistent grant automation must never make; a kind that
+# says "once" (allow_once, allow_once_scoped) is one-time by name.
+_ONE_TIME_KINDS = {
+    "allow", "allow_once", "approve", "approve_once", "allow_one_time",
+    "one_time_allow", "allow_temporary", "temporary_allow",
+    "allow_for_now", "allow_this_time", "allow_single_use",
+}
+_PERSISTENT_KINDS = {
+    "allow_session", "allow_for_session", "allow_today", "allow_for_day",
+    "allow_permanently", "allow_forever",
+}
+_DENY_KINDS = {"deny", "reject", "decline", "disallow", "refuse"}
+
+
+def _is_one_time_allow(option):
+    kind = _option_kind(option)
+    if not kind or "always" in kind or kind in _PERSISTENT_KINDS:
+        return False
+    return kind in _ONE_TIME_KINDS or "once" in kind
+
+
+def _is_persistent_allow(option):
+    kind = _option_kind(option)
+    return bool(kind) and ("always" in kind or kind in _PERSISTENT_KINDS)
+
+
+def allow_once_option(row):
+    """The card's one-time allow option, whatever its spelling, or None."""
     return next((o for o in row.get("options") or []
-                 if o.get("kind") in ("allow_once", "allow")), None)
+                 if _is_one_time_allow(o)), None)
 
 
-def auto_approve_blocked(row, policy):
+def deny_option(row):
+    return next((o for o in row.get("options") or []
+                 if _option_kind(o) in _DENY_KINDS), None)
+
+
+# Back-compat private name.
+_allow_once_option = allow_once_option
+
+
+def auto_approve_blocked(row, policy, source=None, default=None):
     """(code, reason) why this card was not auto-approved, or None.
 
     None means the card is eligible under `policy` (and
@@ -666,6 +798,11 @@ def auto_approve_blocked(row, policy):
     if never:
         return never
     if policy not in ("safe", "all"):
+        if source == "global_default":
+            return ("policy_off",
+                    "Auto-approve is off for this account (it inherits "
+                    f"the global default: {default or 'off'}) — review "
+                    "manually, or enable it with /auto-approve safe|all.")
         return ("policy_off",
                 "Auto-approve is off for this account — review manually, "
                 "or enable it with /auto-approve safe|all.")
@@ -674,15 +811,18 @@ def auto_approve_blocked(row, policy):
                 "Auto-approve=safe only approves read-only cards; this "
                 "one can change things — review manually, or use "
                 "/auto-approve all.")
-    if _allow_once_option(row) is None:
+    if allow_once_option(row) is None:
         kinds = [o.get("kind") for o in row.get("options") or []]
-        if any(str(k).startswith("allow_always") for k in kinds):
+        if any(_is_persistent_allow(o) for o in row.get("options") or []):
             return ("allow_always_only",
                     "This card only offers “always allow”; auto-approve "
-                    "never grants a persistent scope — review manually.")
+                    f"(even policy={policy}) never grants a persistent "
+                    "scope — review it manually in F2 if you want to "
+                    "grant always-allow yourself.")
         return ("no_allow_once",
-                "This card offers no allow-once option, so auto-approve "
-                "cannot decide it — review manually.")
+                "This card offers no allow-once option (offered: "
+                + (", ".join(str(k) for k in kinds) or "none")
+                + "), so auto-approve cannot decide it — review manually.")
     return None
 
 
@@ -690,12 +830,12 @@ def auto_approve_option(row, policy):
     """The allow-once option to auto-decide with, or None to ask the user.
 
     safe: read-only cards only. all: everything except the never-list.
-    A card offering only allow_always is never auto-decided: automation
-    must not grant a persistent scope.
+    A card offering only allow_always is never auto-decided, at any
+    policy: automation must not grant a persistent scope.
     """
     if auto_approve_blocked(row, policy) is not None:
         return None
-    return _allow_once_option(row)
+    return allow_once_option(row)
 
 
 _LINK_RE = re.compile(r"\[([^\]]+)\]\((https?://[^)\s]+)\)")
@@ -813,6 +953,20 @@ def server_reason(e):
             detail = problem.get("detail")
             return "emailMailboxNotFound", detail if isinstance(detail, str) else None
     return code, message
+
+
+def _clean_error(e):
+    """User-facing error text: the server's message, never a raw payload."""
+    if isinstance(e, GatewayError):
+        _code, message = server_reason(e)
+        if message:
+            return message
+        if e.status and e.status > 0:
+            return (f"Muse's gateway refused the connection "
+                    f"(HTTP {e.status}). Rescan/import the account's "
+                    "Chrome profile, or open that profile and sign in "
+                    "again.")
+    return str(e)
 
 
 def to_messages(events):
@@ -1023,26 +1177,31 @@ def _attachments(p):
         if not isinstance(a, dict):
             raise BadRequest("each attachment must be an object")
         mime = a.get("mime_type")
+        name = a.get("filename")
+        if not isinstance(name, str) or not name.strip():
+            name = ("image." + mime.split("/")[1].replace("jpeg", "jpg")
+                    if mime in ATTACH_MIMES else "image")
+        name = name.strip()[:200]
+        # Name the offending file: with several images attached, "an
+        # attachment is bad" leaves the user guessing which to remove.
         if mime not in ATTACH_MIMES:
-            raise BadRequest(f"unsupported image type {mime!r}; use PNG, JPEG, GIF or WebP")
+            raise BadRequest(
+                f"{name}: unsupported image type {mime!r}; use PNG, JPEG, GIF or WebP")
         data = a.get("data_base64")
         if not isinstance(data, str) or not data:
-            raise BadRequest("attachment is missing its image data")
+            raise BadRequest(f"{name}: missing its image data")
         try:
             blob = base64.b64decode(data, validate=True)
         except (binascii.Error, ValueError):
-            raise BadRequest("attachment image data is not valid base64") from None
+            raise BadRequest(f"{name}: image data is not valid base64") from None
         if not blob:
-            raise BadRequest("attachment image is empty")
+            raise BadRequest(f"{name}: image is empty")
         if len(blob) > ATTACH_MAX_BYTES:
             raise BadRequest(
-                f"image is {len(blob) // (1024 * 1024)} MB; the limit is "
+                f"{name} is {len(blob) / (1024 * 1024):.1f} MB; the limit is "
                 f"{ATTACH_MAX_BYTES // (1024 * 1024)} MB per image")
-        name = a.get("filename")
-        if not isinstance(name, str) or not name.strip():
-            name = "image." + mime.split("/")[1].replace("jpeg", "jpg")
         items.append({"type": "image", "mime_type": mime,
-                      "data_base64": data, "filename": name.strip()[:200]})
+                      "data_base64": data, "filename": name})
     return items
 
 
@@ -1540,12 +1699,25 @@ class Backend:
         self._usage_inflight = None   # (done Event, box) while fetching
         self.approvals_rows = []
         self.approval_failures = 0
-        policy = (cfg or {}).get("auto_approve") or "off"
+        # Effective policy plus where it came from: the account's own
+        # setting, or the global default an unset/new account inherits.
+        # A cfg without the source fields (tests, demo) counts as the
+        # account's own when it names a policy, else inheriting off.
+        cfg = cfg or {}
+        policy = cfg.get("auto_approve") or "off"
         self.auto_approve = policy if policy in \
+            account_store.AUTO_APPROVE_POLICIES else "off"
+        self.auto_approve_set = cfg.get("auto_approve_set")
+        self.auto_approve_source = cfg.get("auto_approve_source") or (
+            "account" if cfg.get("auto_approve") else "global_default")
+        default = cfg.get("auto_approve_default") or "off"
+        self.auto_approve_default = default if default in \
             account_store.AUTO_APPROVE_POLICIES else "off"
         self.approval_history = []   # auto-approved audit trail (this run)
         self._auto_decided = {}    # (id, revision) -> clock, server lag guard
         self._auto_failures = {}   # (id, revision) -> attempts/next_at/error
+        self._auto_logged = {}     # (id, revision, policy, code) -> clock
+        self._auto_reevaluate = False  # policy changed; recheck pending
         self.dictation = None
         self.voice = None
         self.voice_gateway = VoiceGateway(self._connect_voice)
@@ -1597,10 +1769,37 @@ class Backend:
             self.cfg = cli.load_config(self.account_id)
             self.account_label = self.cfg.get("account_label") or self.account_label
             # A backend created without cfg must still honour the
-            # registry policy once its config loads.
-            self.set_auto_approve(self.cfg.get("auto_approve") or "off",
-                                  clear_failures=False)
+            # registry policy once its config loads; cards that arrived
+            # before that are re-evaluated (see set_auto_approve).
+            self.set_auto_approve(
+                self.cfg.get("auto_approve") or "off",
+                clear_failures=False,
+                source=self.cfg.get("auto_approve_source"),
+                own=self.cfg.get("auto_approve_set"),
+                default=self.cfg.get("auto_approve_default"))
         return self.cfg
+
+    def _sync_auto_approve_from_registry(self):
+        """Apply the registry's current policy for this account live.
+
+        The registry is the persisted truth (the CLI or another bridge
+        may have changed it under this runtime, including the global
+        default a newly imported account inherits); the row and the
+        decider must never disagree. Returns True when it applied.
+        """
+        config_dir = (self.cfg or {}).get("config_dir")
+        if not config_dir or self.demo:
+            return False
+        try:
+            acct, registry = account_store.get_account(
+                config_dir, self.account_id)
+        except Exception:
+            return False
+        default = registry.get("auto_approve_default") or "off"
+        policy, source = account_store.effective_auto_approve(acct, default)
+        self.set_auto_approve(policy, clear_failures=False, source=source,
+                              own=acct.get("auto_approve"), default=default)
+        return True
 
     def run_login(self, browser=None, profile=None):
         # browser/profile pick the exact browser profile holding this
@@ -1757,6 +1956,11 @@ class Backend:
             "pending_approvals": pending,
             "approvals": pending,
             "auto_approve": self.auto_approve,
+            "auto_approve_set": getattr(self, "auto_approve_set", None),
+            "auto_approve_source": getattr(
+                self, "auto_approve_source", "global_default"),
+            "auto_approve_default": getattr(
+                self, "auto_approve_default", "off"),
             "unread": self.unread_count,
             "status_seq": status_seq,
         }
@@ -1777,7 +1981,8 @@ class Backend:
             snapshot = tuple(status[key] for key in (
                 "connection", "working", "thinking", "working_since",
                 "activity", "pending_approvals", "approvals", "unread",
-                "auto_approve"))
+                "auto_approve", "auto_approve_set", "auto_approve_source",
+                "auto_approve_default"))
             with self._status_lock:
                 if snapshot == self._status_snapshot:
                     return False
@@ -1969,13 +2174,74 @@ class Backend:
             self.emit("connection", {"state": state, "detail": detail})
             self._refresh_account_status()
 
+    def _refresh_cookies_from_source(self):
+        """Re-read this account's login from its source Chrome profile.
+
+        The user may have just signed in again in that profile while
+        the saved jar (and its VM/token pairing) is the stale one the
+        gateway refuses with HTTP 400. Throttled, and only a changed
+        hatch_sess counts: re-importing the same cookie cannot help.
+        Returns True when a fresh jar was written.
+        """
+        if self.demo:
+            return False
+        now = self.clock()
+        if now - getattr(self, "_cookie_refresh_at", 0) < 300:
+            return False
+        self._cookie_refresh_at = now
+        config_dir = (self.cfg or {}).get("config_dir")
+        if not config_dir:
+            return False
+        try:
+            acct, _registry = account_store.get_account(
+                config_dir, self.account_id)
+        except Exception:
+            return False
+        browser, profile = acct.get("login_browser"), \
+            acct.get("login_profile")
+        if not browser or not profile:
+            return False
+        try:
+            jar, _source = browsers.read_profile_login(browser, profile)
+        except Exception as e:
+            log_exception(
+                f"refreshing cookies for {self.account_id} from "
+                f"{browser} profile '{profile}' failed", e)
+            return False
+        fresh = next((c["value"] for c in account_store.dedupe_jar(jar)
+                      if c["name"] == "hatch_sess"), None)
+        if not fresh:
+            return False
+        cfg = self.config()
+        try:
+            saved = load_cookies(cfg["cookies_file"])
+        except Exception:
+            saved = ""
+        if f"hatch_sess={fresh}" in saved:
+            return False   # same login already saved; nothing to gain
+        paths = account_store.account_paths(config_dir, acct)
+        account_store.write_cookie_jar(cfg["cookies_file"], jar)
+        usage_store.clear_usage_cache(self.account_id)
+        cli._drop_tokens(paths["tokens_file"])
+        cli._clear_vm_pin(cfg)
+        self.emit("log", {"level": "info", "text":
+            f"Refreshed {self.account_label}'s login from "
+            f"{browser} profile '{profile}' and reconnecting…"})
+        return True
+
     def gw(self):
         if self._gw is not None and getattr(self._gw, "dead", False):
             self.drop_gw()   # wire died under us; dial a fresh session
         if self._gw is None:
             self.set_state("connecting")
             try:
-                self._gw = self.connect_fn(self.config())
+                try:
+                    self._gw = self.connect_fn(self.config())
+                except GatewayError as e:
+                    if e.status not in (400, 401, 403) \
+                            or not self._refresh_cookies_from_source():
+                        raise
+                    self._gw = self.connect_fn(self.config())
             except AuthError as e:
                 self.reconnect_at = None
                 self.note_health("signed_out")
@@ -1986,7 +2252,7 @@ class Backend:
                 # (connector account-health): unknown, retry later.
                 self.note_health("signed_out" if _auth_refused(e) else "unknown")
                 self.set_state("offline", "Mất kết nối tới Muse, đang thử lại…"
-                               if is_transient(e) else str(e))
+                               if is_transient(e) else _clean_error(e))
                 raise
             self.failures, self.backoff, self.reconnect_at = 0, 0, None
             now = self.clock()
@@ -1999,6 +2265,11 @@ class Backend:
             self.next_sessions = now + 0.2 + stagger
             self.next_approvals = now + (2 if self.background else 1)
             self.approval_failures = 0
+            # A fresh connection earns waiting cards a fresh decide
+            # attempt; failures from the dead wire must not stick.
+            self._auto_failures = {}
+            if self.approvals_rows:
+                self._auto_reevaluate = True
             self.note_health("signed_in", vm_id=self._gw.vm_id)
             self.set_state("online")
             self._start_subscription(self._gw)
@@ -2063,7 +2334,7 @@ class Backend:
         self.drop_gw()
         self.backoff = min(BACKOFF_MAX, self.backoff * 2 or 2)
         self.reconnect_at = self.clock() + self.backoff
-        self.set_state("offline", str(err))
+        self.set_state("offline", _clean_error(err))
 
     def reconnect(self):
         try:
@@ -2091,6 +2362,14 @@ class Backend:
         return min(times)
 
     def tick(self):
+        # A policy that became ready after cards were already waiting
+        # (late config load, CLI/global-default change synced via the
+        # account row) re-evaluates those cards here, on the worker
+        # thread that owns the gateway — not on a request thread.
+        if getattr(self, "_auto_reevaluate", False):
+            self._auto_reevaluate = False
+            if self.approvals_rows:
+                self.publish_approvals(list(self.approvals_rows))
         self.expire_approvals()
         now = self.clock()
         if (self._gw is not None and self.reconnect_at is None
@@ -2165,28 +2444,90 @@ class Backend:
     AUTO_DECIDE_ATTEMPTS = 3
     AUTO_DECIDE_BACKOFF = (2, 5)
 
-    def set_auto_approve(self, policy, clear_failures=True):
-        """Apply this account's policy live (registry write is caller's)."""
+    def set_auto_approve(self, policy, clear_failures=True, source=None,
+                         own="__keep__", default=None):
+        """Apply this account's effective policy live.
+
+        Registry writes are the caller's. `source`/`own`/`default`
+        describe where the policy came from (the account itself vs the
+        global default it inherits) for account rows and card reasons.
+        A change schedules waiting cards for re-evaluation on the
+        worker tick and pulls the next approvals poll to now, so a
+        card that arrived before the policy was ready is decided as
+        soon as it is — without deciding from a request thread, which
+        would race the worker's gateway.
+        """
         if policy not in account_store.AUTO_APPROVE_POLICIES:
             policy = "off"
         changed = policy != self.auto_approve
         self.auto_approve = policy
+        if source in ("account", "global_default"):
+            self.auto_approve_source = source
+        elif clear_failures:
+            # A direct set (TUI/CLI path) is the account's own policy.
+            self.auto_approve_source = "account"
+            own = policy
+        if own != "__keep__":
+            self.auto_approve_set = own
+        if default in account_store.AUTO_APPROVE_POLICIES:
+            self.auto_approve_default = default
         if self.cfg is not None:
             self.cfg["auto_approve"] = policy
+            self.cfg["auto_approve_set"] = self.auto_approve_set
+            self.cfg["auto_approve_source"] = self.auto_approve_source
+            self.cfg["auto_approve_default"] = self.auto_approve_default
         if clear_failures or changed:
             # Re-evaluate waiting cards from scratch: a card whose
             # decide failed under the old policy gets a fresh chance.
             self._auto_failures = {}
         if changed:
+            self._auto_reevaluate = True
+            self.next_approvals = min(self.next_approvals, self.clock())
             self._refresh_account_status()
         return changed
 
     def _annotate_approval(self, row, blocked):
         code, reason = blocked if blocked else (None, None)
         return {**row, "auto_approve_policy": self.auto_approve,
+                "auto_approve_source": getattr(
+                    self, "auto_approve_source", "global_default"),
+                "auto_approve_default": getattr(
+                    self, "auto_approve_default", "off"),
                 "auto_approve_risk": approval_risk(row),
+                # auto_approve_reason/code are the short names; the
+                # _blocked_ spellings stay for existing picker code.
+                "auto_approve_code": code,
+                "auto_approve_reason": reason,
                 "auto_approve_blocked_code": code,
                 "auto_approve_blocked_reason": reason}
+
+    def _log_auto_blocked(self, row, blocked, now):
+        """One stderr (tui.log) line per card/policy/reason, deduped.
+
+        publish_approvals runs on every poll and tick, so without the
+        dedupe a manual card would spam the log; with it, the log
+        still answers "why is this card asking me?" exactly once per
+        distinct reason.
+        """
+        code, reason = blocked
+        key = (row["id"], row.get("revision"), self.auto_approve, code)
+        logged = getattr(self, "_auto_logged", None)
+        if logged is None:
+            logged = self._auto_logged = {}
+        if key in logged and now - logged[key] < 600:
+            return
+        logged[key] = now
+        try:
+            print(f"muse-cli bridge: auto-approve not deciding "
+                  f"{row['id']} for {self.account_id} "
+                  f"(policy={self.auto_approve} "
+                  f"source={getattr(self, 'auto_approve_source', '?')} "
+                  f"default={getattr(self, 'auto_approve_default', '?')} "
+                  f"code={code}): {reason} "
+                  f"[{row.get('action') or row.get('title') or ''}]",
+                  file=sys.stderr, flush=True)
+        except Exception:
+            pass
 
     def publish_approvals(self, rows):
         rows = self._auto_approve(rows)
@@ -2199,45 +2540,74 @@ class Backend:
     def _auto_approve(self, rows):
         """Decide eligible cards per this account's opt-in policy.
 
-        Returns the rows still needing the user, each annotated with
-        auto_approve_policy/risk and, when it was not auto-decided, the
-        blocked code+reason for the picker. Every auto-decision is
-        logged, emitted as auto_approved, and kept in approval_history.
-        A card already decided here is filtered out even if the server
-        still lists it (eventual consistency must not resurrect it as a
-        manual F2 card); a transient decide failure retries a bounded
-        number of times with a toast, then leaves the card manual with
-        the failure as its blocked reason.
+        Every card path funnels here through publish_approvals: the
+        focused/background poll, the approvals.snapshot-triggered
+        read, the F2 `approvals` method, orchestrator dispatch of
+        `approvals`, and the tick re-evaluation after a late policy
+        load. Returns the rows still needing the user, each annotated
+        with auto_approve_policy/source/risk and the blocked
+        code+reason (auto_approve_reason) for the picker, and logged
+        once to stderr. Every auto-decision is emitted as
+        auto_approved plus a log toast, written to stderr, and kept
+        in approval_history. A card already decided here is filtered
+        out even if the server still lists it (eventual consistency
+        must not resurrect it as a manual F2 card); a transient decide
+        failure retries a bounded number of times with a toast, then
+        leaves the card manual with the failure as its reason. While
+        the gateway is down no decide is attempted at all — burning
+        the retry budget on a dead connection used to leave the card
+        manual forever after reconnect.
         """
         now = self.clock()
-        # Prune decided/failure memory so a long run cannot grow it
-        # without bound; ten minutes covers server-side lag.
+        # Prune decided/failure/log memory so a long run cannot grow
+        # it without bound; ten minutes covers server-side lag.
         self._auto_decided = {k: at for k, at in self._auto_decided.items()
                               if now - at < 600}
+        if getattr(self, "_auto_logged", None):
+            self._auto_logged = {
+                k: at for k, at in self._auto_logged.items()
+                if now - at < 600}
         keep = []
         for row in rows:
             key = (row["id"], row.get("revision"))
             if key in self._auto_decided:
                 continue
-            blocked = auto_approve_blocked(row, self.auto_approve)
+            blocked = auto_approve_blocked(
+                row, self.auto_approve,
+                source=getattr(self, "auto_approve_source", None),
+                default=getattr(self, "auto_approve_default", None))
             if blocked is not None:
+                self._log_auto_blocked(row, blocked, now)
+                keep.append(self._annotate_approval(row, blocked))
+                continue
+            if self._gw is None:
+                blocked = ("waiting_connection",
+                           "Auto-approve will decide this card once "
+                           "the account reconnects.")
+                self._log_auto_blocked(row, blocked, now)
                 keep.append(self._annotate_approval(row, blocked))
                 continue
             failure = self._auto_failures.get(key)
             if failure and (failure["attempts"] >= self.AUTO_DECIDE_ATTEMPTS
                             or now < failure["next_at"]):
-                keep.append(self._annotate_approval(row, (
+                blocked = (
                     "decide_failed",
                     f"Auto-approve could not decide this card "
-                    f"({failure['error']}); review it manually.")))
+                    f"({failure['error']}); review it manually.")
+                self._log_auto_blocked(row, blocked, now)
+                keep.append(self._annotate_approval(row, blocked))
                 continue
+            option = allow_once_option(row)
             try:
-                self._decide(row, _allow_once_option(row))
+                self._decide(row, option)
             except Exception as e:
                 attempts = (failure or {}).get("attempts", 0) + 1
-                transient = is_transient(e) or (
-                    isinstance(e, GatewayError)
-                    and (e.status == 429 or (e.status or 0) >= 500))
+                # Auth/connection failures are not the card's fault:
+                # they retry after reconnect instead of exhausting.
+                transient = is_transient(e) or isinstance(e, AuthError) \
+                    or _auth_refused(e) or (
+                        isinstance(e, GatewayError)
+                        and (e.status == 429 or (e.status or 0) >= 500))
                 retrying = transient and attempts < self.AUTO_DECIDE_ATTEMPTS
                 backoff = self.AUTO_DECIDE_BACKOFF[
                     min(attempts - 1, len(self.AUTO_DECIDE_BACKOFF) - 1)]
@@ -2256,23 +2626,36 @@ class Backend:
                 log_exception(
                     f"auto-approve decide failed for {self.account_id} "
                     f"approval {row['id']}", e)
-                keep.append(self._annotate_approval(row, (
+                blocked = (
                     "decide_failed",
                     f"Auto-approve could not decide this card ({e}); "
                     + ("retrying automatically." if retrying
-                       else "review it manually."))))
+                       else "review it manually."))
+                self._log_auto_blocked(row, blocked, now)
+                keep.append(self._annotate_approval(row, blocked))
                 continue
             self._auto_decided[key] = now
             self._auto_failures.pop(key, None)
-            entry = {"id": row["id"], "action": row.get("action"),
+            entry = {"id": row["id"], "account_id": self.account_id,
+                     "action": row.get("action"),
                      "title": row.get("title"), "risk": approval_risk(row),
                      "policy": self.auto_approve,
+                     "source": getattr(self, "auto_approve_source", None),
+                     "decision": option.get("kind") if option else None,
                      "at_ms": int(time.time() * 1000)}
             self.approval_history.append(entry)
             self.emit("auto_approved", entry)
             self.emit("log", {"level": "info", "text":
                 f"Auto-approved {entry['action'] or entry['title']} "
                 f"({self.account_label})"})
+            try:
+                print(f"muse-cli bridge: auto-approved {row['id']} for "
+                      f"{self.account_id} (policy={self.auto_approve} "
+                      f"decision={entry['decision']}): "
+                      f"{entry['action'] or entry['title'] or ''}",
+                      file=sys.stderr, flush=True)
+            except Exception:
+                pass
         return keep
 
     def _decide(self, row, opt):
@@ -2863,15 +3246,7 @@ class Backend:
 
     def m_account_refresh(self, p):
         """Reconnect after auto-import replaced this account's cookies."""
-        config_dir = (self.cfg or {}).get("config_dir")
-        if config_dir and not self.demo:
-            try:
-                acct, _ = account_store.get_account(config_dir,
-                                                    self.account_id)
-                self.set_auto_approve(acct.get("auto_approve") or "off",
-                                      clear_failures=False)
-            except Exception:
-                pass
+        self._sync_auto_approve_from_registry()
         self.clear_caches()
         usage_store.clear_usage_cache(self.account_id)
         if self.voice is not None:
@@ -2899,14 +3274,16 @@ class Backend:
         config_dir = (self.cfg or {}).get("config_dir")
         if config_dir and not self.demo:
             try:
-                acct, _ = account_store.get_account(config_dir, self.account_id)
+                acct, registry = account_store.get_account(
+                    config_dir, self.account_id)
                 row.update(account_store.public_account(
-                    config_dir, acct, self.account_id))
+                    config_dir, acct, self.account_id,
+                    default=registry.get("auto_approve_default")))
                 # The registry is the persisted truth (the CLI may have
-                # changed it under this runtime); apply it live so the
-                # row and the decider never disagree.
-                self.set_auto_approve(acct.get("auto_approve") or "off",
-                                      clear_failures=False)
+                # changed it under this runtime, global default
+                # included); apply it live so the row and the decider
+                # never disagree, and waiting cards re-evaluate.
+                self._sync_auto_approve_from_registry()
             except Exception:
                 pass
         status = self._account_status()
@@ -2932,6 +3309,9 @@ class Backend:
             "activity_label": status["activity_label"],
             "status_seq": status["status_seq"],
             "auto_approve": self.auto_approve,
+            "auto_approve_set": status["auto_approve_set"],
+            "auto_approve_source": status["auto_approve_source"],
+            "auto_approve_default": status["auto_approve_default"],
             "active": not self.background})
         return row
 
@@ -3024,7 +3404,24 @@ class Backend:
                     "quota unknown in usage response")
             row["usage"] = usage
         except Exception as e:
-            row["error"] = str(e) or type(e).__name__
+            row["error"] = _clean_error(e) or type(e).__name__
+            # Why usage is unavailable, in the same terms as the
+            # connection state, so the row does not just say
+            # "unavailable" while the account is offline/auth-needed.
+            state = self.state[0] if self.state else "connecting"
+            detail = self.state[1] if self.state else None
+            if isinstance(e, AuthError) or state == "auth_needed":
+                row["error_reason"] = (
+                    "login refused; sign in again in the account's "
+                    "Chrome profile, then rescan/import it")
+            elif state == "offline":
+                row["error_reason"] = (
+                    f"account is offline ({detail or row['error']}); "
+                    "usage returns once it reconnects — rescan/import "
+                    "its Chrome profile if it stays offline")
+            else:
+                row["error_reason"] = row["error"]
+            row["connection"] = state
             try:
                 print(f"muse-cli bridge: account_usage failed for "
                       f"{self.account_id}: {row['error']}",
@@ -3807,9 +4204,11 @@ class Supervisor:
         registry = {}
         if not self.demo:
             try:
-                accounts, _active = account_store.list_accounts(cli.CONFIG_DIR)
+                reg = account_store.load_registry(cli.CONFIG_DIR)
                 registry = {a["id"]: account_store.public_account(
-                    cli.CONFIG_DIR, a, active_id) for a in accounts}
+                    cli.CONFIG_DIR, a, active_id,
+                    default=reg["auto_approve_default"])
+                    for a in reg["accounts"]}
             except BaseException as e:
                 log_exception("reading account registry failed", e)
         for aid, runtime in runtimes:
@@ -3831,6 +4230,15 @@ class Supervisor:
             row["active"] = aid == active_id
             rows.append(row)
         return rows
+
+    def auto_approve_default(self):
+        """The global default unset/new accounts inherit (demo: in-memory)."""
+        if self.demo:
+            return getattr(self, "_demo_auto_approve_default", "off")
+        try:
+            return account_store.auto_approve_default(cli.CONFIG_DIR)
+        except Exception:
+            return "off"
 
     def _runtime(self, params):
         account_id = params.get("account_id") if isinstance(params, dict) else None
@@ -3865,7 +4273,8 @@ class Supervisor:
             return {}, []
         if method == "accounts":
             return {"accounts": self.account_rows(),
-                    "active_account_id": self.active_id}, []
+                    "active_account_id": self.active_id,
+                    "auto_approve_default": self.auto_approve_default()}, []
         if method == "orchestrate_board":
             board = self._orchestrator_board()
             return {"board": board.public(),
@@ -4544,8 +4953,18 @@ class Supervisor:
                 if not isinstance(code, str) or not code.strip():
                     raise BadRequest("'code' must be a non-empty string")
                 decision = params.get("decision")
+                text = opt("text")
+                if decision is None and text and text.strip().lower() in (
+                        "approve", "approved", "allow", "yes",
+                        "deny", "denied", "reject", "no"):
+                    decision = "approve" if text.strip().lower() in (
+                        "approve", "approved", "allow", "yes") else "deny"
+                # Peek at the route first and only mark the item
+                # resolved after it actually executed: resolving first
+                # used to lose the item when the decide then failed.
                 resolved = board.resolve_needs_you(
-                    code.strip(), reply=opt("text"), decision=decision)
+                    code.strip(), reply=text, decision=decision,
+                    mark_resolved=False)
                 route = resolved.get("route") or {}
                 extra["code"] = resolved.get("code")
                 extra["route"] = route
@@ -4559,10 +4978,9 @@ class Supervisor:
                         "session_id": route["session_id"],
                         "text": route["text"]})
                 elif route.get("type") == "approval_decision":
-                    self.dispatch("approval_decide", {
-                        "account_id": route["account_id"],
-                        "approval_id": route["approval_id"],
-                        "decision": route["decision"]})
+                    extra.update(self._decide_needs_you_approval(route))
+                board.resolve_needs_you(code.strip(), reply=text,
+                                        decision=decision)
             elif action == "answer_questions":
                 goal_id = params.get("goal_id") or (
                     board.selected_goal() or {}).get("id")
@@ -4617,6 +5035,53 @@ class Supervisor:
         if warnings:
             result["warnings"] = warnings
         return result
+
+    def _decide_needs_you_approval(self, route):
+        """Execute a Needs-You approval decision on the real card.
+
+        Goes through the `approvals` method first, so the card passes
+        the same publish_approvals/auto-approve hook as every other
+        path (a card the policy can decide is already gone). The
+        user's approve maps to the card's one-time allow option —
+        never a silent allow_always grant; a card offering only
+        always-allow must be granted deliberately in the F2 picker.
+        """
+        account_id = route.get("account_id")
+        approval_id = route.get("approval_id")
+        decision = route.get("decision")
+        if decision not in ("approve", "deny"):
+            raise BadRequest(
+                "this needs-you item is an approval; reply approve or deny")
+        if not account_id or not approval_id:
+            raise BadRequest("approval item is missing its account/card")
+        got = self.dispatch("approvals", {"account_id": account_id})
+        row = next((r for r in (got or {}).get("pending") or []
+                    if isinstance(r, dict) and r.get("id") == approval_id),
+                   None)
+        if row is None:
+            # Already decided (auto-approve or elsewhere): the
+            # needs-you item is satisfied, not an error.
+            return {"approval_decided": approval_id, "already_decided": True}
+        option = allow_once_option(row) if decision == "approve" \
+            else deny_option(row)
+        if option is None:
+            if decision == "approve" and any(
+                    _is_persistent_allow(o) for o in row.get("options") or []):
+                raise BadRequest(
+                    "this card only offers “always allow”; grant that "
+                    "persistent scope deliberately in the F2 picker")
+            raise BadRequest(
+                f"this card offers no {decision} option (offered: "
+                + ", ".join(str(o.get("kind"))
+                            for o in row.get("options") or []) + ")")
+        params = {"account_id": account_id, "id": approval_id,
+                  "decision": option["kind"],
+                  "revision": row.get("revision")}
+        if option.get("scope"):
+            params["scope"] = option["scope"]
+        self.dispatch("approval_decide", params)
+        return {"approval_decided": approval_id,
+                "decision_kind": option["kind"]}
 
     def _spawn_runtime(self, acct):
         """Start monitoring a newly registered account; caller holds _lock."""
@@ -4964,8 +5429,27 @@ class Supervisor:
                 f"'{profile}'; the login may have expired — sign in "
                 "there again and retry")
         name, email = cli._session_identity(info)
-        _accounts, known = self._known_accounts_by_vm(probe_missing=True)
+        # Session OK is not import OK: prove the gateway accepts this
+        # login before writing anything, so a 400 (stale VM/token
+        # pairing, VM not ready) is reported as the failing step
+        # instead of a false "imported" that stays offline.
+        try:
+            cli._probe_gateway(jar, vm_id)
+        except Exception as e:
+            raise BadRequest(
+                f"login in {browser} profile '{profile}' verified "
+                f"but was not imported: {e}") from None
+        accounts, known = self._known_accounts_by_vm(probe_missing=True)
         acct = known.get(vm_id)
+        if acct is None:
+            # Re-signing-in in an account's own source profile updates
+            # that account even when the VM changed (handoff), instead
+            # of creating a duplicate while the old row stays offline.
+            acct = next((a for a in accounts
+                         if a.get("login_browser") == browser
+                         and a.get("login_profile") == profile), None)
+        vm_changed = bool(acct is not None and acct.get("vm_id")
+                          and acct["vm_id"] != vm_id)
         created = acct is None
         if created:
             label = name or email or (
@@ -4978,6 +5462,7 @@ class Supervisor:
                 self._account_cookies_file(acct), jar)
             usage_store.clear_usage_cache(acct["id"])
             cli._drop_tokens(paths["tokens_file"])
+            cli._clear_vm_pin({"config_file": paths["config_file"]})
             account_store.mark_checked(
                 cli.CONFIG_DIR, acct["id"], status="signed_in",
                 vm_id=vm_id, identity_name=name)
@@ -5028,6 +5513,7 @@ class Supervisor:
                        "identity_name": name, "identity_email": email,
                        "imported": True, "waiting": False}
         result = {"ok": True, "action": action, "profile": profile_out,
+                  "gateway_ok": True, "vm_changed": vm_changed,
                   "account": next(
                       (r for r in self.account_rows()
                        if r["id"] == acct["id"]), None),
@@ -5371,28 +5857,129 @@ class Supervisor:
                     "active_account_id": self.active_id}
 
     def _set_auto_approve(self, params):
+        """Set a policy: one account's, or the global default.
+
+        {account_id, policy: off|safe|all} sets that account (persisted
+        + applied live + waiting cards re-evaluated on its queue).
+        {account_id, policy: "default"} clears it back to inheriting.
+        {global: true, policy} (or scope:"global", or no account_id)
+        sets the default unset and newly imported accounts inherit,
+        applying live to every account without its own policy; an
+        explicit per-account off is never overridden by the default
+        alone. {all_accounts: true, policy} (scope:"all_accounts") is
+        the explicit "everywhere" command: every account's own policy
+        plus the global default, applied live to all runtimes. It is
+        only ever run on the user's explicit request.
+        """
         account_id = params.get("account_id")
         policy = params.get("policy")
+        if params.get("all_accounts") or params.get("all") \
+                or params.get("scope") in ("all_accounts", "all"):
+            if policy not in account_store.AUTO_APPROVE_POLICIES:
+                raise BadRequest("'policy' must be one of "
+                                 + ", ".join(
+                                     account_store.AUTO_APPROVE_POLICIES))
+            with self._lock:
+                if self.demo:
+                    self._demo_auto_approve_default = policy
+                    applied = list(self.runtimes)
+                else:
+                    try:
+                        applied = account_store.set_auto_approve_all(
+                            cli.CONFIG_DIR, policy)
+                    except account_store.AccountError as e:
+                        raise BadRequest(str(e)) from None
+                for aid, runtime in self.runtimes.items():
+                    runtime.backend.set_auto_approve(
+                        policy, source="account", own=policy,
+                        default=policy)
+                    runtime.enqueue("approvals", {})
+                return {"accounts": self.account_rows(),
+                        "active_account_id": self.active_id,
+                        "auto_approve_default": policy,
+                        "applied_account_ids": applied}
+        want_global = bool(params.get("global")) \
+            or params.get("scope") == "global" or not account_id
+        if want_global:
+            if policy not in account_store.AUTO_APPROVE_POLICIES:
+                raise BadRequest("'policy' must be one of "
+                                 + ", ".join(
+                                     account_store.AUTO_APPROVE_POLICIES))
+            with self._lock:
+                # Snapshot each account's own policy from the registry
+                # (the persisted truth) before writing the default: a
+                # backend whose in-memory source is stale must not let
+                # the global default override an explicit off.
+                own_policies = {}
+                if not self.demo:
+                    try:
+                        registry = account_store.load_registry(
+                            cli.CONFIG_DIR)
+                        own_policies = {
+                            a["id"]: a.get("auto_approve")
+                            for a in registry["accounts"]}
+                    except Exception:
+                        own_policies = {}
+                if self.demo:
+                    self._demo_auto_approve_default = policy
+                else:
+                    try:
+                        account_store.set_auto_approve_default(
+                            cli.CONFIG_DIR, policy)
+                    except account_store.AccountError as e:
+                        raise BadRequest(str(e)) from None
+                applied = []
+                for aid, runtime in self.runtimes.items():
+                    backend = runtime.backend
+                    own = own_policies.get(
+                        aid, getattr(backend, "auto_approve_set", None))
+                    if own not in account_store.AUTO_APPROVE_POLICIES:
+                        backend.set_auto_approve(
+                            policy, source="global_default", own=None,
+                            default=policy)
+                        runtime.enqueue("approvals", {})
+                        applied.append(aid)
+                    else:
+                        # Own policy stands; only the default it would
+                        # inherit if cleared moves.
+                        backend.set_auto_approve(
+                            own, clear_failures=False,
+                            source="account", own=own, default=policy)
+                return {"accounts": self.account_rows(),
+                        "active_account_id": self.active_id,
+                        "auto_approve_default": policy,
+                        "applied_account_ids": applied}
         if not isinstance(account_id, str) or not account_id:
             raise BadRequest("'account_id' must be a non-empty string")
-        if policy not in account_store.AUTO_APPROVE_POLICIES:
+        inherit = policy in account_store.AUTO_APPROVE_INHERIT[1:]
+        if not inherit and policy not in account_store.AUTO_APPROVE_POLICIES:
             raise BadRequest("'policy' must be one of "
-                             + ", ".join(account_store.AUTO_APPROVE_POLICIES))
+                             + ", ".join(account_store.AUTO_APPROVE_POLICIES)
+                             + ", default")
         with self._lock:
             runtime = self.runtimes.get(account_id)
             if runtime is None:
                 raise BadRequest(f"unknown account '{account_id}'")
+            default = self.auto_approve_default()
             if not self.demo:
                 try:
                     account_store.set_auto_approve(
-                        cli.CONFIG_DIR, account_id, policy)
+                        cli.CONFIG_DIR, account_id,
+                        None if inherit else policy)
                 except account_store.AccountError as e:
                     raise BadRequest(str(e)) from None
-            runtime.backend.set_auto_approve(policy)
+            if inherit:
+                runtime.backend.set_auto_approve(
+                    default, source="global_default", own=None,
+                    default=default)
+            else:
+                runtime.backend.set_auto_approve(
+                    policy, source="account", own=policy, default=default)
             # Apply to cards already waiting, on the account's own queue.
             runtime.enqueue("approvals", {})
             return {"accounts": self.account_rows(),
-                    "active_account_id": self.active_id}
+                    "active_account_id": self.active_id,
+                    "auto_approve_default": default}
 
     def error_of(self, e):
         return getattr(e, "error_dict", None) or {

@@ -197,7 +197,9 @@ muse-cli accounts login work --browser default    # fallback: opens muse.ai in t
 muse-cli accounts login work --profile <p>   # refresh one account's login from a profile
 muse-cli accounts check                      # probe every account (exit 1 if any is signed out; stderr warns on cookies expiring <7 days)
 muse-cli accounts refresh work               # re-read login from work's dedicated browser profile, no window opens
-muse-cli accounts auto-approve work safe     # opt-in per account: off (default) | safe (read-only cards) | all (except money/delete/send/credentials/destructive, which always ask)
+muse-cli accounts auto-approve work safe     # opt-in per account: off | safe (read-only cards) | all (except money/delete/send/credentials/destructive, which always ask) | default (inherit global)
+muse-cli accounts auto-approve --all all     # every account + global default at once (explicit only)
+muse-cli accounts auto-approve --global all  # global default unset/newly imported accounts inherit (off until set; explicit per-account off is never overridden). Account rows show auto_approve (effective), auto_approve_set (null = unset), auto_approve_source, auto_approve_default
 muse-cli doctor [--account work] [--no-probe] # JSON diagnosis + problems[] (exit 1 on missing cookies/signed_out)
 muse-cli accounts usage                      # plan usage/quota per account (exit 1 if any row errors)
 muse-cli accounts use work                   # make it the default account

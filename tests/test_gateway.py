@@ -16,7 +16,8 @@ from curl_cffi.requests.websockets import WebSocketTimeout
 
 from muse_cli import gateway
 from muse_cli.gateway import (ROUTES, SERVICE_IDS, AuthError, Gateway, GatewayError,
-                              NoiseTransportFrame, ServiceFrame, ServiceResponse)
+                              NoiseTransportFrame, ServiceFrame, ServiceRequest,
+                              ServiceResponse)
 
 
 def make_gateway(frames):
@@ -89,6 +90,112 @@ class ReadFrameTest(unittest.TestCase):
         gw = make_gateway(frames)
         self.assertEqual(gw._read_frame().response.body, b"small")
         self.assertEqual(gw._read_frame().response.body, b"y" * 200)
+
+
+class SendEnvelopeTest(unittest.TestCase):
+    """Outbound framing: a request past one Noise message is chunked.
+
+    A pasted screenshot rides chat.stream as base64, so its envelope is
+    routinely megabytes; sending it as a single NoiseTransportFrame used
+    to die in noiseprotocol with "Data must be bytes and less or equal
+    65535 bytes in length" before anything reached the wire.
+    """
+
+    def make_sender(self):
+        gw = Gateway.__new__(Gateway)
+        gw._send_lock = threading.Lock()
+        gw.dead = False
+        gw.ws = MagicMock()
+        gw.noise = MagicMock()
+
+        def encrypt(data):
+            # Mirror noiseprotocol's real limit so a regression to a
+            # single oversized frame fails here the way it did live.
+            if len(data) > 65535:
+                raise ValueError("Data must be bytes and less or equal "
+                                 "65535 bytes in length")
+            return data
+        gw.noise.encrypt.side_effect = encrypt
+        return gw
+
+    def sent_frames(self, gw):
+        return [NoiseTransportFrame.FromString(c.args[0])
+                for c in gw.ws.send_bytes.call_args_list]
+
+    def test_small_request_stays_one_frame(self):
+        gw = self.make_sender()
+        gw._send_envelope(0, b"small frame")
+        frames = self.sent_frames(gw)
+        self.assertEqual(len(frames), 1)
+        self.assertEqual((frames[0].chunk_index, frames[0].total_chunks), (0, 1))
+        outer = ServiceRequest.FromString(frames[0].payload)
+        self.assertEqual((outer.service, outer.payload), (0, b"small frame"))
+
+    def test_boundary_at_one_chunk(self):
+        chunk = gateway._TRANSPORT_CHUNK_BYTES
+        # Size the inner payload so the serialized ServiceRequest is
+        # exactly one transport chunk, then one byte past it.
+        n = chunk - (len(ServiceRequest(service=0, payload=b"x" * chunk)
+                         .SerializeToString()) - chunk)
+        for size, want in ((n, 1), (n + 1, 2)):
+            gw = self.make_sender()
+            gw._send_envelope(0, b"x" * size)
+            frames = self.sent_frames(gw)
+            self.assertEqual(len(frames), want)
+            for c in gw.ws.send_bytes.call_args_list:
+                self.assertLessEqual(len(c.args[0]), 65535)
+
+    def test_large_image_is_chunked_byte_for_byte(self):
+        # An 8 MB "screenshot" (PNG header claiming 3840x2160, then
+        # filler): chunking must not recompress or resize it, so the
+        # reassembled payload is identical and the text stays readable.
+        import struct as _struct
+        header = (b"\x89PNG\r\n\x1a\n" + _struct.pack(">I", 13) + b"IHDR"
+                  + _struct.pack(">IIBBBBB", 3840, 2160, 8, 2, 0, 0, 0))
+        image = header + bytes(range(256)) * (8 * 1024 * 1024 // 256)
+        body = json.dumps({"items": [
+            {"type": "image", "mime_type": "image/png",
+             "data_base64": base64.b64encode(image).decode(),
+             "filename": "shot.png"},
+            {"type": "text", "text": "look"}]}).encode()
+        gw = self.make_sender()
+        gw._send_envelope(0, body)
+        frames = self.sent_frames(gw)
+        self.assertGreater(len(frames), 100)
+        self.assertEqual(len({f.chunk_id for f in frames}), 1)
+        self.assertEqual([f.chunk_index for f in frames],
+                         list(range(len(frames))))
+        self.assertTrue(all(f.total_chunks == len(frames) for f in frames))
+        for c in gw.ws.send_bytes.call_args_list:
+            self.assertLessEqual(len(c.args[0]), 65535)
+        joined = b"".join(f.payload for f in frames)
+        self.assertEqual(ServiceRequest.FromString(joined).payload, body)
+        sent = json.loads(body)["items"][0]["data_base64"]
+        self.assertEqual(base64.b64decode(sent), image)
+
+    def test_several_images_keep_their_order(self):
+        items = [{"type": "image", "mime_type": "image/png",
+                  "data_base64": base64.b64encode(
+                      bytes([i]) * (2 * 1024 * 1024)).decode(),
+                  "filename": f"img{i}.png"} for i in range(4)]
+        body = json.dumps(
+            {"items": [*items, {"type": "text", "text": "all"}]}).encode()
+        gw = self.make_sender()
+        gw._send_envelope(0, body)
+        frames = self.sent_frames(gw)
+        joined = b"".join(f.payload for f in frames)
+        got = json.loads(ServiceRequest.FromString(joined).payload)["items"]
+        self.assertEqual([it.get("filename") for it in got],
+                         ["img0.png", "img1.png", "img2.png", "img3.png", None])
+        self.assertEqual(got[-1], {"type": "text", "text": "all"})
+
+    def test_failure_mid_chunks_is_a_clean_transient(self):
+        from curl_cffi.requests.exceptions import CurlError
+        gw = self.make_sender()
+        gw.ws.send_bytes.side_effect = [None, None, CurlError("send", 55)]
+        with self.assertRaises(gateway.TransientError):
+            gw._send_envelope(0, b"x" * (3 * gateway._TRANSPORT_CHUNK_BYTES))
+        self.assertTrue(gw.dead)
 
 
 class WebSocketUpgradeTest(unittest.TestCase):

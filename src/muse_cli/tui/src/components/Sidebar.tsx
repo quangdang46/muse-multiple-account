@@ -3,6 +3,7 @@ import { useEffect, useRef, useState } from "react"
 import { accountActivity, accountStatusCompact, accountsStatusSummaryCompact, isWorkingKind } from "../account-status"
 import { useApp, useDims, useNow, useS, useTick } from "../context"
 import { ago, truncate, truncateTitle, usageBadge, usageLevel, usageSummary, width } from "../format"
+import { accountAutoApprove } from "../auto-approve"
 import { accountNeedsLogin, accountSourceLabel } from "../mentions"
 import { theme } from "../theme"
 import { Kbd, spinner } from "./common"
@@ -23,6 +24,7 @@ export function Sidebar({ width: columns = SIDEBAR_WIDTH, picker = false }: { wi
   const bridgePath = useS((s) => s.bridgePath)
   const [hoverAction, setHoverAction] = useState<string | null>(null)
   const syncBusy = useS((st) => st.syncBusy)
+  const autoApproveGlobal = useS((st) => st.autoApproveGlobal)
   // The working spinner ticks here only — the rest of the app does not
   // re-render for a sidebar animation. The interval runs only while
   // some account is actually working (useTick cleans it up otherwise),
@@ -131,8 +133,9 @@ export function Sidebar({ width: columns = SIDEBAR_WIDTH, picker = false }: { wi
             // (the @alias still shows in chat/autocomplete/overview).
             const tag = a.alias && a.label.length > 10 ? `@${a.alias}` : ""
             const rowLabel = tag ? `${tag} ${a.label}` : a.label
-            const policy = a.auto_approve ?? "off"
-            const policyBadge = `aa:${policy}`
+            const policyInfo = accountAutoApprove(a, autoApproveGlobal)
+            const policy = policyInfo.policy
+            const policyBadge = policyInfo.badge
             // The right cluster (usage, unread, policy, ^N, ✎, ✕) and
             // the status icon + time never shrink; the label truncates
             // first on a narrow row.
@@ -185,9 +188,14 @@ export function Sidebar({ width: columns = SIDEBAR_WIDTH, picker = false }: { wi
                   </box>
                 ) : null}
                 {badges ? <text fg={theme.link} attributes={TextAttributes.BOLD} selectable={false} marginRight={1} flexShrink={0}>{badges}</text> : null}
-                <text fg={policy === "off" ? theme.textFaint : policy === "safe" ? theme.green : theme.yellow}
-                  attributes={policy !== "off" ? TextAttributes.BOLD : 0}
-                  selectable={false} marginRight={1} flexShrink={0} wrapMode="none">{policyBadge}</text>
+                {/* aa:off is why F2 keeps appearing: red + bold, never
+                    faint. Clicking the badge shows every account. */}
+                <box flexShrink={0} marginRight={1}
+                  onMouseDown={(e) => { e.stopPropagation(); ctl.showAutoApproveStatus() }}>
+                  <text fg={policy === "off" ? theme.red : policy === "safe" ? theme.green : theme.yellow}
+                    attributes={TextAttributes.BOLD}
+                    selectable={false} wrapMode="none">{policyBadge}</text>
+                </box>
                 <text fg={theme.textFaint} selectable={false} marginRight={1} flexShrink={0}>{shortcut}</text>
                 <box flexShrink={0} backgroundColor={hoveredRename || selected ? theme.selection : undefined}
                   onMouseOver={() => setHoverAction(`rename:${a.id}`)}

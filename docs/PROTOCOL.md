@@ -44,7 +44,13 @@ chat / feed / goals / ideas / sessions / ...
   Only the concatenated payloads parse as a `ServiceResponse`; parsing a single
   chunk fails with `DecodeError: Wire format was corrupt`. Frames of different
   `chunk_id`s can interleave, so `Gateway._read_frame()` buffers per id.
-  (`egress.approvals` returns ~123 KB and hit this.)
+  (`egress.approvals` returns ~123 KB and hit this.) The same chunking applies
+  outbound: `Gateway._send_envelope()` splits a serialized `ServiceRequest`
+  past one Noise message across frames sharing a `chunk_id` (payload chunks of
+  65535-64 bytes, reserving room for the frame's protobuf overhead), sent
+  back-to-back under the send lock. There is no separate upload route in
+  `routes.json`; a pasted image's base64 rides `chat.stream` this way, at full
+  size and quality, up to the server's per-file cap.
 - **Request:** `ServiceRequest{service, payload =
   ServiceFrame{stream_id, request =
   ApplicationRequest{verb, path, headers, body, end_body}}}`. Stream ids start

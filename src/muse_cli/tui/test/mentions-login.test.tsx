@@ -194,7 +194,7 @@ describe("orchestrator mentions + alias + needs reply", () => {
     await frame((x) => x.includes("▸ CHAT"))
     await s.mockInput.typeText("/goal @wr")
     const menu = await frame((x) => x.includes("@wrk") && x.includes("Work"))
-    expect(menu).toContain("auto-approve all")
+    expect(menu).toContain("aa:all")
     s.mockInput.pressTab() // pick @wrk
     await Bun.sleep(60)
     await frame((x) => x.includes("→ worker") && x.includes("@wrk Work"))
@@ -381,7 +381,7 @@ describe("broken account source profile (sidebar + overview)", () => {
     const flat = f.replace(/[│┃╭╮╰╯─]/g, " ").replace(/\s+/g, " ")
     expect(flat).toContain("Chrome · Personal (Default) · personal@example.com")
     expect(flat).toContain("Chrome · Trading Age (Profile 3) · trading.age@example.com")
-    expect(flat).toContain("saved login was refused by muse.ai (401) — sign in again in the source profile")
+    expect(flat).toContain("Phiên đăng nhập hết hiệu lực (401) — mở profile để đăng nhập lại rồi Rescan")
     expect(flat).toContain("chưa rõ profile nguồn")
     expect(flat).toContain("Mở profile")
     // Click the overview card's button (right of the sidebar).
