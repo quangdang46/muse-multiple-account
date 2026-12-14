@@ -11,7 +11,7 @@ import { Kbd } from "./components/common"
 import { Composer, type ComposerHandle } from "./components/Composer"
 import { Header } from "./components/Header"
 import { ApprovalBar, Approvals, Confirm, CopyMode, Detail, Help, ConnectPrompt, Palette, Prompt, QuoteMode, Toasts, AccountsOverview } from "./components/Overlays"
-import { ORCH_REGIONS, Orchestrator, orchEnter, orchHints, orchRows } from "./components/Orchestrator"
+import { ORCH_REGIONS, Orchestrator, orchDetailEnter, orchDetailRows, orchEnter, orchHints, orchRows } from "./components/Orchestrator"
 import { MAIL_SPLIT, PANEL_HINTS, Panel, feedDetail, feedMeta, goalDetail, ideaDetail, panelItems, runDetail, taskName } from "./components/Panels"
 import { SIDEBAR_WIDTH, Sidebar } from "./components/Sidebar"
 import { Splash } from "./components/Splash"
@@ -21,6 +21,7 @@ function StatusBar(props: { width: number; inlineSend: boolean; aligned: boolean
   const { ctl, store } = useApp()
   // Orchestrator hints follow the focused region and selected row.
   useS((s) => s.orchRegion); useS((s) => s.orchIndex); useS((s) => s.orchestrator)
+  useS((s) => s.orchDetail); useS((s) => s.orchForm); useS((s) => s.orchChat)
   const focus = useS((s) => s.focus)
   const view = useS((s) => s.view)
   const awaiting = useS((s) => s.awaiting)
@@ -29,7 +30,8 @@ function StatusBar(props: { width: number; inlineSend: boolean; aligned: boolean
   const off = useS((s) => s.view !== "chat" && s[s.view].off === true)
   const composing = view === "chat" && focus === "composer"
   const showSend = composing && !props.inlineSend
-  const panel = view !== "chat" && focus === "list" && !off
+  const orchChatFocus = view === "orchestrator" && store.get().orchRegion === "chat"
+  const panel = view !== "chat" && !off && (focus === "list" || orchChatFocus)
     ? view === "orchestrator" ? orchHints(store.get()) : PANEL_HINTS[view] : null
   const tiny = props.width < (showSend ? 72 : 54)
   const compactBar = props.width < 80 || props.aligned
@@ -41,7 +43,7 @@ function StatusBar(props: { width: number; inlineSend: boolean; aligned: boolean
       {composing && props.width >= 60 ? <Kbd k="Ctrl+R" label="Quote" dim /> : null}
       {panel && props.width >= 80 ? <Kbd k="↑↓" label="Move" dim /> : null}
       {panel && props.width >= (view === "files" ? 38 : 56) ? (props.width >= 110 ? panel : panel.slice(0, 2)).map(([key, label]) => <Kbd key={key} k={key} label={label} dim />) : null}
-      {panel && props.width >= 70 ? <Kbd k="r" label="Refresh" dim /> : null}
+      {panel && focus === "list" && !store.get().orchForm && props.width >= 70 ? <Kbd k="r" label="Refresh" dim /> : null}
       <box flexGrow={1} />
       {call !== "idle" ? (
         <box flexDirection="row" flexShrink={0} gap={tiny ? 1 : 2} onMouseDown={call !== "ending" ? () => void ctl.stopVoiceCall() : undefined}>
@@ -340,19 +342,96 @@ export function App() {
 
   function orchKey(name: string, shift: boolean): boolean {
     const s = store.get()
+    const killSwitch = () => {
+      const paused = s.orchestrator.data?.paused
+      void ctl.orchAction({ action: paused ? "resume_all" : "pause_all" },
+        paused ? "Orchestration resumed" : "Orchestration paused")
+      return true
+    }
+    // Detail view: ↑↓ over action/task rows, Enter activates, letter
+    // shortcuts mirror the row labels, Esc back to the panels (the
+    // region/selection underneath is untouched).
+    if (s.orchDetail) {
+      const drows = orchDetailRows(s)
+      const cur = Math.min(s.orchDetailIndex, Math.max(0, drows.length - 1))
+      const set = (i: number) =>
+        store.set({ orchDetailIndex: Math.max(0, Math.min(drows.length - 1, i)) })
+      const act = (id: string) => {
+        const row = drows.find((r) => r.kind === "action" && r.id === id)
+        if (!row) return false
+        orchDetailEnter(ctl, s, row)
+        return true
+      }
+      if (name === "escape") return ctl.closeOrchDetail(), true
+      if (name === "tab") return ctl.focusOrchChat(), true
+      if (name === "i") return ctl.focusOrchChat(), true
+      if (name === "/") return ctl.focusOrchChat("/"), true
+      if (name === "up" || name === "k") return set(cur - 1), true
+      if (name === "down" || name === "j") return set(cur + 1), true
+      // No g=home here: g is Send instruction in the task detail.
+      if (name === "home") return set(0), true
+      if (name === "end") return set(drows.length - 1), true
+      if (name === "pageup") return set(cur - 5), true
+      if (name === "pagedown") return set(cur + 5), true
+      if (name === "r") return void ctl.loadOrchDetail(), void ctl.loadOrchestrator(), true
+      if (name === "p" && shift) return killSwitch()
+      if (name === "return" || name === "space") {
+        const row = drows[cur]
+        if (row) orchDetailEnter(ctl, s, row)
+        return true
+      }
+      if (s.orchDetail.kind === "goal") {
+        if (name === "p") return act("pause") || act("resume")
+        if (name === "a") return act("add_task")
+        if (name === "b") return act("budget")
+        if (name === "x") return act("close_goal")
+      } else if (s.orchDetail.kind === "task") {
+        if (name === "o") return act("open_chat")
+        if (name === "n") return act("nudge")
+        if (name === "g") return act("instruct")
+        if (name === "e") return act("close_evidence")
+      } else if (name === "o") return act("open_chat")
+      return false
+    }
     const rows = orchRows(s)
     const region = s.orchRegion
+    const cycle = (d: number) => {
+      const at = ORCH_REGIONS.indexOf(region)
+      const next = ORCH_REGIONS[(at + d + ORCH_REGIONS.length) % ORCH_REGIONS.length]!
+      // Landing on chat focuses the composer (or the account picker).
+      if (next === "chat") ctl.focusOrchChat()
+      else store.set({ orchRegion: next, focus: "list" })
+      return true
+    }
+    // No orchestrator account yet: the chat region is the account picker.
+    if (region === "chat") {
+      const n = s.accounts.length
+      const cur = Math.min(s.orchPickerIndex, Math.max(0, n - 1))
+      if (name === "tab") return cycle(shift ? -1 : 1)
+      if (name === "right" || name === "l") return cycle(1)
+      if (name === "left" || name === "h") return cycle(-1)
+      if (name === "escape") return store.set({ orchRegion: "goals", focus: "list" }), true
+      if (name === "up" || name === "k")
+        return store.set({ orchPickerIndex: Math.max(0, cur - 1) }), true
+      if (name === "down" || name === "j")
+        return store.set({ orchPickerIndex: Math.min(n - 1, cur + 1) }), true
+      if (name === "return" || name === "space") {
+        const account = s.accounts[cur]
+        if (account) void ctl.setOrchestrator(account.id)
+        return true
+      }
+      if (name === "r") return void ctl.loadOrchestrator(), void ctl.loadOrchChat(), true
+      if (name === "p" && shift) return killSwitch()
+      return false
+    }
     const list = rows[region]
     const cur = Math.min(s.orchIndex[region], Math.max(0, list.length - 1))
     const set = (i: number) => store.set({ orchIndex: { ...s.orchIndex, [region]: Math.max(0, Math.min(list.length - 1, i)) } })
-    const cycle = (d: number) => {
-      const at = ORCH_REGIONS.indexOf(region)
-      store.set({ orchRegion: ORCH_REGIONS[(at + d + ORCH_REGIONS.length) % ORCH_REGIONS.length]! })
-      return true
-    }
     if (name === "tab") return cycle(shift ? -1 : 1)
     if (name === "right" || name === "l") return cycle(1)
     if (name === "left" || name === "h") return cycle(-1)
+    if (name === "i") return ctl.focusOrchChat(), true
+    if (name === "/") return ctl.focusOrchChat("/"), true
     if (name === "up" || name === "k") return set(cur - 1), true
     if (name === "down" || name === "j") return set(cur + 1), true
     if (name === "home" || name === "g") return set(0), true
@@ -363,17 +442,18 @@ export function App() {
       const row = list[cur]
       if (row?.kind === "inbox")
         return void ctl.orchAction({ action: "resolve_inbox", inbox_id: row.item.id }, "Marked resolved"), true
-      return void ctl.loadOrchestrator(), true
+      return void ctl.loadOrchestrator(), void ctl.loadOrchChat(), true
     }
-    if (name === "p" && shift) {
-      const paused = s.orchestrator.data?.paused
-      void ctl.orchAction({ action: paused ? "resume_all" : "pause_all" },
-        paused ? "Orchestration resumed" : "Orchestration paused")
-      return true
-    }
+    if (name === "p" && shift) return killSwitch()
     const row = list[cur]
     if (!row) return false
-    if (name === "return" || name === "space") return orchEnter(ctl, row), true
+    if (name === "return" || name === "space") {
+      // Enter opens the detail view; approvals/inbox keep their action.
+      if (row.kind === "goal") return ctl.openOrchDetail("goal", row.goal.id), true
+      if (row.kind === "task") return ctl.openOrchDetail("task", row.task.id), true
+      if (row.kind === "worker") return ctl.openOrchDetail("worker", row.account.id), true
+      return orchEnter(ctl, row), true
+    }
     if (name === "p" && row.kind === "goal") return orchEnter(ctl, row), true
     if (name === "a" && row.kind === "approval") return void ctl.orchDecide(row.approval, true), true
     if (name === "d" && row.kind === "approval") return void ctl.orchDecide(row.approval, false), true
@@ -479,6 +559,9 @@ export function App() {
     }
     if (name === "f1") return done(), ctl.setOverlay({ kind: "help" })
     if (name === "f2" && s.approvals.length) return done(), ctl.setOverlay({ kind: "approvals" })
+    // The orchestrator composer and its inline detail forms own the
+    // keyboard (Tab/Esc/slash menu/fields); globals above still apply.
+    if (s.view === "orchestrator" && (s.focus === "composer" || s.orchForm)) return
     const digit = /^[1-9]$/.test(name) && Number(name) <= VIEWS.length ? Number(name) : 0
     if (digit && (key.meta || key.option || s.focus !== "composer")) return done(), ctl.go(VIEWS[digit - 1]!.id)
     // Tab completes a slash command; the composer handles that itself.
@@ -514,6 +597,9 @@ export function App() {
       if (name === "escape") {
         done()
         if (s.view === "mail" && s.mailThread.status !== "idle") return store.set({ mailThread: { status: "idle" } })
+        // Esc backs out of an orchestrator detail/picker before leaving.
+        if (s.view === "orchestrator" && (s.orchDetail || s.orchRegion === "chat"))
+          return void orchKey("escape", key.shift)
         return ctl.go("chat")
       }
       if (name === "?" || (key.shift && name === "/")) return done(), ctl.setOverlay({ kind: "help" })

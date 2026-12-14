@@ -51,6 +51,23 @@ def _opt_text(value, field):
     return _need_text(value, field)
 
 
+def _validate_budget(budget, base, allow_empty=False):
+    if not isinstance(budget, dict) or (not budget and not allow_empty):
+        raise BoardError("'budget' must be a non-empty object")
+    merged = dict(base)
+    for key, value in budget.items():
+        if key not in DEFAULT_BUDGET:
+            raise BoardError(f"unknown budget field '{key}'")
+        if value is not None and (
+                isinstance(value, bool)
+                or not isinstance(value, (int, float))
+                or value <= 0):
+            raise BoardError(
+                f"budget '{key}' must be a positive number or null")
+        merged[key] = value
+    return merged
+
+
 class Board:
     """Goals/tasks/inbox persisted as one JSON file (or in memory).
 
@@ -169,6 +186,34 @@ class Board:
             os.close(fd)
         return row
 
+    def recent_audit(self, limit=30):
+        """Newest `limit` audit rows, chronological (oldest first).
+
+        File-backed boards read the jsonl log (corrupt lines skipped);
+        in-memory boards (demo, tests) use the audit_log list.
+        """
+        if not isinstance(limit, int) or isinstance(limit, bool) \
+                or limit <= 0:
+            return []
+        if self.audit_path is None:
+            return copy.deepcopy(self.audit_log[-limit:])
+        rows = []
+        try:
+            with open(self.audit_path, encoding="utf-8") as fh:
+                for line in fh:
+                    line = line.strip()
+                    if not line:
+                        continue
+                    try:
+                        row = json.loads(line)
+                    except ValueError:
+                        continue
+                    if isinstance(row, dict):
+                        rows.append(row)
+        except OSError:
+            return []
+        return rows[-limit:]
+
     def _next_id(self, kind):
         self.data["counters"][kind] += 1
         return f"{kind}-{self.data['counters'][kind]}"
@@ -183,18 +228,7 @@ class Board:
             raise BoardError("'done_criteria' must be a string")
         merged = dict(DEFAULT_BUDGET)
         if budget is not None:
-            if not isinstance(budget, dict):
-                raise BoardError("'budget' must be an object")
-            for key, value in budget.items():
-                if key not in DEFAULT_BUDGET:
-                    raise BoardError(f"unknown budget field '{key}'")
-                if value is not None and (
-                        isinstance(value, bool)
-                        or not isinstance(value, (int, float))
-                        or value <= 0):
-                    raise BoardError(
-                        f"budget '{key}' must be a positive number or null")
-                merged[key] = value
+            merged = _validate_budget(budget, merged, allow_empty=True)
         now = self.now_ms()
         goal = {"id": self._next_id("goal"), "title": title,
                 "objective": objective, "done_criteria": done_criteria,
@@ -242,6 +276,16 @@ class Board:
         self.save()
         self.audit("goal_status", goal_id=goal_id, status=status,
                    reason=reason)
+        return copy.deepcopy(goal)
+
+    def update_goal_budget(self, goal_id, budget):
+        goal = self._goal(goal_id)
+        goal["budget"] = _validate_budget(
+            budget, {**DEFAULT_BUDGET, **(goal.get("budget") or {})})
+        goal["updated_at"] = self.now_ms()
+        self.save()
+        self.audit("goal_budget", goal_id=goal_id,
+                   budget=copy.deepcopy(goal["budget"]))
         return copy.deepcopy(goal)
 
     # -- tasks -----------------------------------------------------------
@@ -578,6 +622,185 @@ def decision_prompt(snapshot):
         "- If a worker is idle, nudge it with the goal, done criteria, and "
         "what evidence to report. If nothing is needed, return noop.\n"
     )
+
+
+# --- goal proposals (orchestrator chat) ------------------------------------
+#
+# In chat the orchestrator may end a reply with one fenced block:
+#   ```orchestrator-proposal {"goal": {...}, "tasks": [...]} ```
+# Nothing is created until the user confirms in the UI; the proposal is
+# identified by the sha256 of its canonical JSON so confirm/dismiss audit
+# events can retire exactly that proposal.
+
+PROPOSAL_MAX_TASKS = 10
+_PROPOSAL_RE = re.compile(r"```orchestrator-proposal\s*(.*?)```", re.S)
+
+
+def validate_proposal(proposal):
+    """Normalize a proposal dict or raise BoardError."""
+    if not isinstance(proposal, dict):
+        raise BoardError("'proposal' must be an object")
+    goal = proposal.get("goal")
+    if not isinstance(goal, dict):
+        raise BoardError("proposal 'goal' must be an object")
+    done_criteria = goal.get("done_criteria") or ""
+    if not isinstance(done_criteria, str):
+        raise BoardError("proposal 'done_criteria' must be a string")
+    tasks = proposal.get("tasks")
+    if tasks is None:
+        tasks = []
+    if not isinstance(tasks, list) or len(tasks) > PROPOSAL_MAX_TASKS:
+        raise BoardError(
+            f"proposal 'tasks' must be a list of at most "
+            f"{PROPOSAL_MAX_TASKS} tasks")
+    normalized_tasks = []
+    for task in tasks:
+        if not isinstance(task, dict):
+            raise BoardError("proposal tasks must be objects")
+        initial = task.get("initial_message") or ""
+        if not isinstance(initial, str):
+            raise BoardError(
+                "proposal task 'initial_message' must be a string")
+        normalized_tasks.append({
+            "account_id": _need_text(task.get("account_id"), "account_id"),
+            "title": _need_text(task.get("title"), "title"),
+            "initial_message": initial.strip()})
+    return {
+        "goal": {"title": _need_text(goal.get("title"), "title"),
+                 "objective": _need_text(goal.get("objective"),
+                                         "objective"),
+                 "done_criteria": done_criteria.strip()},
+        "tasks": normalized_tasks}
+
+
+def proposal_hash(proposal):
+    """sha256 of the canonical {goal, tasks} JSON (hash field ignored)."""
+    normalized = validate_proposal(proposal)
+    canonical = json.dumps(normalized, sort_keys=True,
+                           ensure_ascii=False, separators=(",", ":"))
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def parse_proposal(text):
+    """(clean_text, proposal|None): strip proposal fences from a reply.
+
+    The last valid block wins; invalid blocks are still stripped so raw
+    JSON never shows in the transcript, they just yield no proposal.
+    """
+    if not isinstance(text, str):
+        return "", None
+    proposal = None
+    for match in _PROPOSAL_RE.finditer(text):
+        try:
+            candidate = validate_proposal(json.loads(match.group(1)))
+        except (ValueError, BoardError):
+            continue
+        proposal = candidate
+    clean = _PROPOSAL_RE.sub("", text)
+    clean = re.sub(r"\n{3,}", "\n\n", clean).strip()
+    return clean, proposal
+
+
+# --- audit activity lines --------------------------------------------------
+#
+# One short English line per meaningful audit row, for the chat activity
+# feed and the detail panels. Noisy rows (decision rounds, chat sends,
+# inbox resolutions) map to None and are dropped by the caller.
+
+def _short(text, limit=160):
+    text = " ".join(str(text or "").split())
+    return text if len(text) <= limit else text[:limit - 1].rstrip() + "…"
+
+
+def activity_text(board, row, account_labels=None):
+    """Map one audit row to a display line, or None to skip it."""
+    if not isinstance(row, dict):
+        return None
+    labels = account_labels or {}
+    goals = {g.get("id"): g for g in board.data.get("goals") or []}
+    tasks = {t.get("id"): t for t in board.data.get("tasks") or []}
+    inbox = {i.get("id"): i for i in board.data.get("inbox") or []}
+
+    def account_name(account_id):
+        return labels.get(account_id) or account_id or "worker"
+
+    def task_title(task_id, fallback=None):
+        task = tasks.get(task_id) or {}
+        return task.get("title") or fallback or task_id or "task"
+
+    def goal_title(goal_id, fallback=None):
+        goal = goals.get(goal_id) or {}
+        return goal.get("title") or fallback or goal_id or "goal"
+
+    event = row.get("event")
+    action = row.get("action") if isinstance(row.get("action"), dict) \
+        else {}
+    if event == "action_executed":
+        kind = action.get("type")
+        if kind == "send_message":
+            task = tasks.get(action.get("task_id")) or {}
+            return (f"Sent to worker {account_name(task.get('account_id'))} "
+                    f"({task_title(action.get('task_id'))})")
+        if kind == "close_task":
+            return (f"Closed task {task_title(action.get('task_id'))} "
+                    f"— evidence: {_short(action.get('evidence'))}")
+        if kind == "create_task":
+            return (f"Created task {action.get('title') or 'task'} for "
+                    f"worker {account_name(action.get('account_id'))}")
+        if kind == "ask_user":
+            return f"Asked you: {_short(action.get('text'))}"
+        if kind == "decide_approval":
+            verb = "Approved" if action.get("decision") == "approve" \
+                else "Denied"
+            return (f"{verb} an approval on "
+                    f"{account_name(action.get('account_id'))}")
+        return None  # noop and anything unknown: noise
+    if event == "action_blocked":
+        return f"Blocked: {_short(row.get('reason') or 'action blocked')}"
+    if event == "action_error":
+        return f"Error: {_short(row.get('error'))}"
+    if event == "task_closed":
+        return (f"Closed task {task_title(row.get('task_id'))} "
+                f"— evidence: {_short(row.get('evidence'))}")
+    if event == "task_added":
+        return (f"Created task {row.get('title') or 'task'} for worker "
+                f"{account_name(row.get('account_id'))}")
+    if event == "task_nudged":
+        return f"Nudged {task_title(row.get('task_id'))}"
+    if event == "goal_added":
+        return f"Added goal {row.get('title') or goal_title(row.get('goal_id'))}"
+    if event == "goal_status":
+        line = (f"Goal {goal_title(row.get('goal_id'))} is now "
+                f"{row.get('status')}")
+        if row.get("reason"):
+            line += f" — {_short(row['reason'])}"
+        return line
+    if event == "goal_budget":
+        return f"Updated budget for goal {goal_title(row.get('goal_id'))}"
+    if event == "inbox_added":
+        kind = row.get("kind")
+        item = inbox.get(row.get("inbox_id")) or {}
+        text = _short(item.get("text"))
+        if kind == "ask_user":
+            return f"Asked you: {text}" if text else "Asked you a question"
+        if kind == "budget":
+            return f"Budget limit: {text}" if text else "Budget limit hit"
+        if kind == "approval":
+            return (f"Approval needs you: {text}" if text
+                    else "Approval needs your decision")
+        return None
+    if event == "proposal_confirmed":
+        return (f"Confirmed proposal — created goal "
+                f"{goal_title(row.get('goal_id'))}")
+    if event == "proposal_dismissed":
+        return "Dismissed a goal proposal"
+    if event == "orchestrator_set" and row.get("account_id"):
+        return f"Orchestrator set to {account_name(row['account_id'])}"
+    if event == "paused":
+        return "Watchdog paused"
+    if event == "resumed":
+        return "Watchdog resumed"
+    return None
 
 
 # --- watchdog --------------------------------------------------------------

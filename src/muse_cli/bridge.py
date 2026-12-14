@@ -24,7 +24,8 @@ from .chat import QUIET, WAIT, is_not_found, load_state, save_state
 from .dictation import Dictation, DictationError, card_recorder
 from .gateway import (AuthError, GatewayError, TransientError, fetch_voyager_token,
                       is_transient, load_cookies)
-from .orchestrator import Board, BoardError
+from .orchestrator import (Board, BoardError, activity_text, parse_proposal,
+                           proposal_hash, validate_proposal)
 from .voice_call import VoiceCall, VoiceCallError, VoiceGateway, cosmos_call
 
 
@@ -79,7 +80,8 @@ METHODS = ("connect", "accounts", "account_check", "account_add", "account_remov
            "idea_exec", "tasks", "task_runs", "task_pause", "task_resume", "email", "email_thread",
            "files", "download", "image_preview", "approvals", "approval_decide", "dictation_start", "dictation_stop",
            "voice_call_start", "voice_call_stop", "orchestrate_board",
-           "orchestrate_action", "ping", "shutdown")
+           "orchestrate_action", "orchestrate_chat", "orchestrate_chat_send",
+           "orchestrate_detail", "ping", "shutdown")
 SESSION_OPS = ("rename", "pin", "unpin", "archive", "unarchive", "delete")
 REACTIONS = ("like", "love", "dislike")
 FILE_KEYS = ("seq", "message_id", "path", "kind", "mime", "label", "byte_len")
@@ -3117,6 +3119,12 @@ class Supervisor:
                     "accounts": self.account_rows()}, []
         if method == "orchestrate_action":
             return self._orchestrate_action(params), []
+        if method == "orchestrate_chat":
+            return self._orchestrate_chat(params), []
+        if method == "orchestrate_chat_send":
+            return self._orchestrate_chat_send(params), []
+        if method == "orchestrate_detail":
+            return self._orchestrate_detail(params), []
         if method == "account_add":
             return self._add_account(params), []
         if method == "account_remove":
@@ -3228,6 +3236,320 @@ class Supervisor:
         except BoardError as e:
             raise BadRequest(str(e)) from None
 
+    # -- orchestrator chat / detail -------------------------------------
+    #
+    # The orchestrator account has one pinned chat session on the board.
+    # The watchdog's decision prompts and the chat wrapper both land in
+    # that same transcript, so the chat view filters them back out: only
+    # the user's own words and the orchestrator's conversational replies
+    # (with any goal-proposal block lifted into a confirm card) show.
+
+    @staticmethod
+    def _account_labels(accounts):
+        return {row["id"]: row.get("label") or row["id"]
+                for row in accounts or []
+                if isinstance(row, dict) and row.get("id")}
+
+    def _require_account(self, account_id):
+        with self._lock:
+            known = list(self.runtimes)
+        if account_id not in known:
+            raise BadRequest(
+                f"unknown account '{account_id}' "
+                f"(known: {', '.join(sorted(known)) or 'none'})")
+        return account_id
+
+    def _orchestrate_activity(self, board, accounts, rows=None, limit=30):
+        labels = self._account_labels(accounts)
+        if rows is None:
+            rows = board.recent_audit(limit=300)
+        lines = []
+        for row in rows:
+            text = activity_text(board, row, labels)
+            if not text:
+                continue
+            ts_ms = row.get("ts_ms") or 0
+            # One happening can audit twice (close_task + the executed
+            # action, ask_user + its inbox item): show it once.
+            if lines and lines[-1]["text"] == text \
+                    and abs(ts_ms - lines[-1]["ts_ms"]) <= 5000:
+                continue
+            lines.append({"ts_ms": ts_ms, "text": text})
+        return lines[-limit:]
+
+    @staticmethod
+    def _is_decision_json(text):
+        body = text.strip()
+        fence = re.fullmatch(r"```(?:json)?\s*(.*?)\s*```", body,
+                             re.S | re.I)
+        if fence:
+            body = fence.group(1)
+        if not body.startswith("{"):
+            return False
+        try:
+            obj = json.loads(body)
+        except ValueError:
+            return False
+        return isinstance(obj, dict) and set(obj) == {"actions"} \
+            and isinstance(obj["actions"], list)
+
+    @staticmethod
+    def _unwrap_chat_text(text):
+        """User text from a chat wrapper, or the text itself."""
+        if not text.startswith("[Board context"):
+            return text
+        marker = "\n[User]\n"
+        start = text.find(marker)
+        if start < 0:
+            return text
+        rest = text[start + len(marker):]
+        tail = rest.rfind("\n[Reply conversationally")
+        if tail >= 0:
+            rest = rest[:tail]
+        return rest.strip()
+
+    def _chat_transcript(self, board, raw_messages):
+        resolved = {row.get("hash")
+                    for row in board.recent_audit(limit=5000)
+                    if row.get("event") in ("proposal_confirmed",
+                                            "proposal_dismissed")
+                    and row.get("hash")}
+        messages, proposal = [], None
+        for msg in raw_messages or []:
+            if not isinstance(msg, dict):
+                continue
+            role, text = msg.get("role"), msg.get("text")
+            if role not in ("user", "assistant") \
+                    or not isinstance(text, str):
+                continue
+            if role == "user":
+                stripped = text.lstrip()
+                if stripped.startswith("You are the orchestrator.") \
+                        or stripped.startswith(
+                            "Your previous reply was not a valid decision"):
+                    continue  # watchdog decision / repair prompt
+                text = self._unwrap_chat_text(text.strip())
+            else:
+                text, candidate = parse_proposal(text)
+                if candidate is not None:
+                    digest = proposal_hash(candidate)
+                    if digest not in resolved:
+                        proposal = {"hash": digest, **candidate}
+                if self._is_decision_json(text):
+                    continue  # watchdog decision, not conversation
+            if not text.strip():
+                continue
+            messages.append({
+                "seq": msg.get("seq"), "role": role, "text": text,
+                "at_ms": msg.get("at_ms"),
+                "final": bool(msg.get("final", True))})
+        return messages, proposal
+
+    def _orchestrate_chat(self, params):
+        board = self._orchestrator_board()
+        accounts = self.account_rows()
+        account_id = board.orchestrator_account
+        session_id = board.orchestrator_session_id
+        chat = {"account_id": account_id, "session_id": session_id,
+                "messages": [],
+                "activity": self._orchestrate_activity(board, accounts),
+                "proposal": None}
+        if not account_id or not session_id:
+            # Viewing never creates the session; the first send does.
+            chat["session_id"] = session_id if account_id else None
+            return {"board": board.public(), "accounts": accounts,
+                    "chat": chat}
+        try:
+            opened = self.dispatch("open", {
+                "account_id": account_id, "session_id": session_id,
+                "title": "Orchestrator", "limit": 40})
+        except Exception as e:
+            chat["error"] = str(e)
+            return {"board": board.public(), "accounts": accounts,
+                    "chat": chat}
+        raw = opened.get("messages") if isinstance(opened, dict) else []
+        chat["messages"], chat["proposal"] = self._chat_transcript(
+            board, raw)
+        return {"board": board.public(), "accounts": accounts,
+                "chat": chat}
+
+    def _new_session(self, account_id, title):
+        created = self.dispatch("new_chat", {"account_id": account_id,
+                                             "title": title})
+        chat = (created or {}).get("chat") or {}
+        session_id = chat.get("session_id") or created.get("session_id")
+        if not session_id:
+            raise BadRequest("new_chat returned no session id")
+        return session_id
+
+    def _orchestrate_chat_send(self, params):
+        text = params.get("text")
+        if not isinstance(text, str) or not text.strip():
+            raise BadRequest("'text' must be a non-empty string")
+        text = text.strip()
+        board = self._orchestrator_board()
+        account_id = board.orchestrator_account
+        if not account_id:
+            raise BadRequest(
+                "no orchestrator account configured; choose one first")
+        self._require_account(account_id)
+        session_id = board.orchestrator_session_id
+        if not session_id:
+            session_id = self._new_session(account_id, "Orchestrator")
+            board.set_orchestrator(account_id, session_id)
+        # Open first: send goes to the account's tracked chat, so pin it
+        # to the orchestrator session before sending.
+        opened = self.dispatch("open", {
+            "account_id": account_id, "session_id": session_id,
+            "title": "Orchestrator", "limit": 40})
+        raw = opened.get("messages") if isinstance(opened, dict) else []
+        baseline = max([m.get("seq") or 0 for m in raw or []
+                        if isinstance(m, dict)] or [0])
+        context = {**board.snapshot([]),
+                   "accounts": [{"id": row["id"],
+                                 "label": row.get("label") or row["id"]}
+                                for row in self.account_rows()]}
+        wrapper = (
+            "[Board context — pursuing goals and open tasks only]\n"
+            + json.dumps(context, ensure_ascii=False,
+                         separators=(",", ":"))
+            + "\n[User]\n" + text
+            + "\n[Reply conversationally as the orchestrator. If the user "
+              "asks to create a goal, propose it and end with exactly one "
+              "fenced block: ```orchestrator-proposal "
+              "{\"goal\":{\"title\":...,\"objective\":...,"
+              "\"done_criteria\":...},\"tasks\":[{\"account_id\":...,"
+              "\"title\":...,\"initial_message\":...}]} ``` using only "
+              "account ids from the snapshot/accounts list; do not claim "
+              "it is created — the user confirms in the UI.]")
+        self.dispatch("send", {"account_id": account_id,
+                               "session_id": session_id, "text": wrapper})
+        board.audit("chat_sent", account_id=account_id,
+                    session_id=session_id)
+        return {"ok": True, "baseline": baseline,
+                "session_id": session_id, "account_id": account_id,
+                "board": board.public()}
+
+    def _detail_sessions(self, account_id):
+        try:
+            result = self.dispatch("sessions", {"account_id": account_id})
+        except Exception:
+            return []
+        rows = result.get("sessions") if isinstance(result, dict) else []
+        return [{"session_id": row["session_id"],
+                 "title": row.get("title") or "untitled"}
+                for row in rows or []
+                if isinstance(row, dict) and row.get("session_id")]
+
+    @staticmethod
+    def _audit_refs(board, row):
+        """Goal/task/account ids one audit row touches (inbox included)."""
+        refs = {"goal": set(), "task": set(), "account": set()}
+        action = row.get("action") if isinstance(row.get("action"), dict) \
+            else {}
+        for source in (row, action):
+            for field, key in (("goal_id", "goal"), ("task_id", "task"),
+                               ("account_id", "account")):
+                if source.get(field):
+                    refs[key].add(source[field])
+        if row.get("inbox_id"):
+            item = next((i for i in board.data.get("inbox") or []
+                         if i.get("id") == row["inbox_id"]), None)
+            if item:
+                for field, key in (("goal_id", "goal"),
+                                   ("task_id", "task"),
+                                   ("account_id", "account")):
+                    if item.get(field):
+                        refs[key].add(item[field])
+        return refs
+
+    def _orchestrate_detail(self, params):
+        kind = params.get("kind")
+        if kind not in ("goal", "task", "worker"):
+            raise BadRequest("'kind' must be 'goal', 'task' or 'worker'")
+        ident = params.get("id")
+        if not isinstance(ident, str) or not ident.strip():
+            raise BadRequest("'id' must be a non-empty string")
+        board = self._orchestrator_board()
+        accounts = self.account_rows()
+        detail = {"kind": kind, "tasks": [], "audit": [],
+                  "latest_reply": None, "sessions": []}
+        rows = board.recent_audit(limit=1000)
+        try:
+            if kind == "goal":
+                detail["goal"] = board.get_goal(ident)
+                detail["tasks"] = board.list_tasks(goal_id=ident)
+                task_ids = {t["id"] for t in detail["tasks"]}
+                rows = [r for r in rows
+                        if (refs := self._audit_refs(board, r))
+                        and (ident in refs["goal"]
+                             or refs["task"] & task_ids)]
+            elif kind == "task":
+                task = board.get_task(ident)
+                detail["task"] = task
+                detail["tasks"] = [task]
+                try:
+                    detail["goal"] = board.get_goal(task["goal_id"])
+                except BoardError:
+                    detail["goal"] = None
+                rows = [r for r in rows
+                        if ident in self._audit_refs(board, r)["task"]]
+                detail["sessions"] = self._detail_sessions(
+                    task["account_id"])
+                try:
+                    opened = self.dispatch("open", {
+                        "account_id": task["account_id"],
+                        "session_id": task["session_id"],
+                        "title": task["title"], "limit": 20})
+                    raw = opened.get("messages") \
+                        if isinstance(opened, dict) else []
+                    finals = [m for m in raw or []
+                              if isinstance(m, dict)
+                              and m.get("role") == "assistant"
+                              and m.get("final", True)
+                              and (m.get("text") or "").strip()]
+                    if finals:
+                        latest = max(finals,
+                                     key=lambda m: m.get("seq") or 0)
+                        detail["latest_reply"] = {
+                            "text": latest["text"],
+                            "at_ms": latest.get("at_ms"),
+                            "seq": latest.get("seq")}
+                except Exception as e:
+                    detail["error"] = str(e)
+            else:  # worker
+                self._require_account(ident)
+                detail["account"] = next(
+                    (row for row in accounts if row.get("id") == ident),
+                    {"id": ident, "label": ident})
+                detail["tasks"] = [t for t in board.list_tasks()
+                                   if t.get("account_id") == ident]
+                task_ids = {t["id"] for t in detail["tasks"]}
+                rows = [r for r in rows
+                        if (refs := self._audit_refs(board, r))
+                        and (ident in refs["account"]
+                             or refs["task"] & task_ids)]
+                detail["sessions"] = self._detail_sessions(ident)
+        except BoardError as e:
+            raise BadRequest(str(e)) from None
+        detail["audit"] = self._orchestrate_activity(
+            board, accounts, rows=rows)
+        return {"board": board.public(), "accounts": accounts,
+                "detail": detail}
+
+    def _send_initial(self, board, task, text, warnings):
+        """Initial message into a task's exact session; never fatal."""
+        try:
+            self.dispatch("open", {"account_id": task["account_id"],
+                                   "session_id": task["session_id"],
+                                   "title": task["title"], "limit": 20})
+            self.dispatch("send", {"account_id": task["account_id"],
+                                   "session_id": task["session_id"],
+                                   "text": text})
+        except Exception as e:
+            warnings.append(f"initial message for {task['id']}: {e}")
+            board.audit("action_error", task_id=task["id"], error=str(e))
+
     def _orchestrate_action(self, params):
         action = params.get("action")
         board = self._orchestrator_board()
@@ -3238,6 +3560,14 @@ class Supervisor:
                 raise BadRequest(f"'{field}' must be a non-empty string")
             return value
 
+        def opt(field):
+            value = params.get(field)
+            if value is not None and (not isinstance(value, str)
+                                      or not value.strip()):
+                raise BadRequest(f"'{field}' must be a non-empty string")
+            return value.strip() if isinstance(value, str) else None
+
+        extra, warnings = {}, []
         try:
             if action == "pause_all":
                 board.set_paused(True)
@@ -3279,11 +3609,78 @@ class Supervisor:
                 board.record_nudge(task["id"], count_budget=False)
                 board.audit("task_nudged", task_id=task["id"],
                             demo=self.demo)
+            elif action == "set_orchestrator":
+                # Changing account resets the pinned session (it belongs
+                # to the old account); set_orchestrator audits the change.
+                board.set_orchestrator(
+                    self._require_account(need("account_id")))
+            elif action == "create_goal_proposal":
+                proposal = validate_proposal(params.get("proposal"))
+                digest = proposal_hash(proposal)
+                given = (params.get("proposal") or {}).get("hash")
+                if given is not None and given != digest:
+                    raise BadRequest("proposal hash does not match")
+                for spec in proposal["tasks"]:
+                    self._require_account(spec["account_id"])
+                goal = board.add_goal(
+                    proposal["goal"]["title"],
+                    proposal["goal"]["objective"],
+                    done_criteria=proposal["goal"]["done_criteria"],
+                    orchestrator_account=board.orchestrator_account)
+                for spec in proposal["tasks"]:
+                    session_id = self._new_session(spec["account_id"],
+                                                   spec["title"])
+                    task = board.add_task(goal["id"], spec["account_id"],
+                                          session_id, spec["title"])
+                    if spec["initial_message"]:
+                        self._send_initial(board, task,
+                                           spec["initial_message"],
+                                           warnings)
+                board.audit("proposal_confirmed", hash=digest,
+                            goal_id=goal["id"])
+                extra["goal_id"] = goal["id"]
+            elif action == "dismiss_proposal":
+                board.audit("proposal_dismissed", hash=need("hash"))
+            elif action == "add_task":
+                goal_id = need("goal_id")
+                board.get_goal(goal_id)  # fail before creating a chat
+                account_id = self._require_account(need("account_id"))
+                title = need("title").strip()
+                session_id = opt("session_id") or self._new_session(
+                    account_id, title)
+                task = board.add_task(goal_id, account_id, session_id,
+                                      title)
+                initial = opt("initial_message")
+                if initial:
+                    self._send_initial(board, task, initial, warnings)
+                extra["task_id"] = task["id"]
+            elif action == "update_goal_budget":
+                board.update_goal_budget(need("goal_id"),
+                                         params.get("budget"))
+            elif action == "close_goal":
+                status = params.get("status")
+                if status not in ("achieved", "unmet"):
+                    raise BadRequest(
+                        "'status' must be 'achieved' or 'unmet'")
+                board.set_goal_status(need("goal_id"), status,
+                                      reason=opt("reason"))
+            elif action == "add_goal":
+                criteria = params.get("done_criteria")
+                if criteria is not None and not isinstance(criteria, str):
+                    raise BadRequest("'done_criteria' must be a string")
+                goal = board.add_goal(
+                    need("title"), need("objective"),
+                    done_criteria=criteria or "",
+                    orchestrator_account=board.orchestrator_account)
+                extra["goal_id"] = goal["id"]
             else:
                 raise BadRequest(f"unknown orchestrate action '{action}'")
         except BoardError as e:
             raise BadRequest(str(e)) from None
-        return {"ok": True, "board": board.public()}
+        result = {"ok": True, "board": board.public(), **extra}
+        if warnings:
+            result["warnings"] = warnings
+        return result
 
     def _spawn_runtime(self, acct):
         """Start monitoring a newly registered account; caller holds _lock."""

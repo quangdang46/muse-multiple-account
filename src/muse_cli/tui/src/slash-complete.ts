@@ -230,3 +230,31 @@ export function slashSuggestions(text: string, accounts: Account[], activeAccoun
   if (cmd === "attach") return attachSuggestions(rest)
   return []
 }
+
+/** Orchestrator chat commands: /goal asks for a proposal, the rest are
+ *  handled locally by the controller (board summary, kill switch). */
+export const ORCH_SLASH = [
+  { cmd: "/goal", args: "<description>", desc: "Ask the orchestrator to propose a goal" },
+  { cmd: "/status", args: "", desc: "Board summary, right here in chat" },
+  { cmd: "/pause", args: "", desc: "Pause all orchestration (kill switch)" },
+  { cmd: "/resume", args: "", desc: "Resume orchestration" },
+]
+
+/** Suggestions for the orchestrator composer, same shape as slashSuggestions. */
+export function orchSlashSuggestions(text: string): SlashSuggestion[] {
+  if (!text.startsWith("/") || text.includes("\n")) return []
+  if (!/^\/\S*$/.test(text)) return [] // arguments are free text; get out of the way
+  const q = text.slice(1)
+  return ORCH_SLASH
+    .map((c) => ({ c, score: q ? fuzzyScore(q, c.cmd.slice(1)) : 0 }))
+    .filter((x) => x.score >= 0)
+    .sort((a, b) => b.score - a.score)
+    .map(({ c }) => ({
+      key: `orch:${c.cmd}`,
+      label: c.cmd,
+      args: c.args || undefined,
+      desc: c.desc,
+      insert: c.cmd + (c.args ? " " : ""),
+      submit: !c.args,
+    }))
+}

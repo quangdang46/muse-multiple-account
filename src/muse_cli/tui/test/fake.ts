@@ -23,6 +23,8 @@ export type FakeOptions = {
   chromeImport?: boolean
   /** orchestrate_board fails, like a bridge without the feature. */
   orchFails?: boolean
+  /** No orchestrator account on the board yet (chat shows the picker). */
+  orchNoAccount?: boolean
 }
 
 const now = Date.now()
@@ -81,8 +83,8 @@ export function createFakeTransport(opts: FakeOptions = {}): Transport & { sent:
   // Orchestrator board seed: every goal/task status, plus inbox items.
   const board: any = {
     paused: false,
-    orchestrator_account: "personal",
-    orchestrator_session_id: null,
+    orchestrator_account: opts.orchNoAccount ? null : "personal",
+    orchestrator_session_id: opts.orchNoAccount ? null : "s-orch",
     goals: [
       { id: "og1", title: "Ship the release", objective: "Get v2 out the door", done_criteria: "Release tagged and notes posted",
         status: "pursuing", budget: { max_nudges: 12, max_rounds: 6, max_minutes: 240, quota_percent: 80 },
@@ -102,7 +104,7 @@ export function createFakeTransport(opts: FakeOptions = {}): Transport & { sent:
         created_at: now - 80 * min, updated_at: now - 5 * min, closed_at: null, close_reason: null },
     ],
     tasks: [
-      { id: "ot1", goal_id: "og1", account_id: "research", session_id: "s-rel", title: "Draft release notes",
+      { id: "ot1", goal_id: "og1", account_id: "work", session_id: "s-sprint", title: "Draft release notes",
         status: "working", evidence: null, note: null, nudge_count: 1, last_nudge_at: now - 10 * min,
         last_activity_at: now - min, last_seen_seq: 42, created_at: now - 40 * min, updated_at: now - min, closed_at: null },
       { id: "ot2", goal_id: "og1", account_id: "work", session_id: null, title: "Post the announcement",
@@ -131,6 +133,39 @@ export function createFakeTransport(opts: FakeOptions = {}): Transport & { sent:
     ],
   }
   const boardCopy = () => JSON.parse(JSON.stringify(board))
+
+  // Orchestrator chat seed: a short conversation, activity lines and a
+  // proposal waiting for Create/Dismiss.
+  let orchSeq = 500
+  const orchChat: any = {
+    account_id: opts.orchNoAccount ? null : "personal",
+    session_id: opts.orchNoAccount ? null : "s-orch",
+    messages: opts.orchNoAccount ? [] : [
+      { seq: 501, role: "user", text: "How is the release going?", at_ms: now - 12 * min, final: true },
+      { seq: 502, role: "assistant", text: "On track: release notes are being drafted by Work, the announcement is waiting on your approval, and tagging is queued for Personal.",
+        at_ms: now - 11 * min, final: true },
+    ],
+    activity: opts.orchNoAccount ? [] : [
+      { ts_ms: now - 10 * min, text: "Sent to worker Work: Draft release notes" },
+      { ts_ms: now - 4 * min, text: "Work is waiting on your approval" },
+    ],
+    proposal: opts.orchNoAccount ? null : {
+      hash: "prop-1",
+      goal: { title: "Launch the docs site", objective: "Publish the new docs and announce them",
+        done_criteria: "Docs live at the public URL and announcement posted" },
+      tasks: [
+        { account_id: "work", title: "Build and deploy the docs site",
+          initial_message: "Build the docs site and deploy it, then report the public URL." },
+        { account_id: "personal", title: "Write the launch announcement",
+          initial_message: "Draft a short launch announcement for the docs site." },
+      ],
+    },
+  }
+  orchSeq = 502
+  let orchGoalSeq = 10
+  let orchTaskSeq = 10
+  let orchPropSeq = 1
+  const orchChatCopy = () => JSON.parse(JSON.stringify(orchChat))
   let accountId = "personal"
   const data = () => byAccount[accountId] ?? byAccount.personal!
   const activeByAccount: Record<string, string | null> = { personal: null, work: null }
@@ -431,6 +466,78 @@ export function createFakeTransport(opts: FakeOptions = {}): Transport & { sent:
         if (opts.orchFails) throw { kind: "bad_request", message: "unknown method orchestrate_board" }
         return { board: boardCopy(), accounts }
       }
+      case "orchestrate_chat": {
+        if (opts.orchFails) throw { kind: "bad_request", message: "unknown method orchestrate_chat" }
+        return { board: boardCopy(), accounts, chat: orchChatCopy() }
+      }
+      case "orchestrate_chat_send": {
+        if (opts.orchFails) throw { kind: "bad_request", message: "unknown method orchestrate_chat_send" }
+        if (!board.orchestrator_account)
+          throw { kind: "bad_request", message: "no orchestrator account set" }
+        const text = String(params.text ?? "")
+        const baseline = orchSeq
+        orchChat.messages.push({ seq: ++orchSeq, role: "user", text, at_ms: Date.now(), final: true })
+        const propose = text.match(/^Propose a goal:\s*(.+)$/s)
+        let reply: string
+        if (propose) {
+          const desc = propose[1].trim()
+          const title = desc.length > 48 ? `${desc.slice(0, 47)}…` : desc
+          orchChat.proposal = {
+            hash: `prop-${++orchPropSeq}`,
+            goal: { title, objective: desc, done_criteria: "Done and reported back with evidence" },
+            tasks: [{ account_id: "work", title: `Start: ${title}`,
+              initial_message: `Please start on this goal: ${desc}` }],
+          }
+          reply = `Here is a proposed goal for “${title}” — review the card below and create it when ready.`
+        } else {
+          reply = `Got it — noted “${text}”. I will keep the workers moving and report back here.`
+          orchChat.activity.push({ ts_ms: Date.now(), text: "Sent to worker Work: follow-up instruction" })
+        }
+        orchChat.messages.push({ seq: ++orchSeq, role: "assistant", text: reply, at_ms: Date.now(), final: true })
+        return { ok: true, baseline, session_id: orchChat.session_id,
+          account_id: orchChat.account_id, board: boardCopy() }
+      }
+      case "orchestrate_detail": {
+        if (opts.orchFails) throw { kind: "bad_request", message: "unknown method orchestrate_detail" }
+        const { kind, id } = params
+        const audit = [
+          { ts_ms: now - 40 * min, text: "Created by the orchestrator" },
+          { ts_ms: now - 10 * min, text: "Nudged the worker to keep going" },
+          { ts_ms: now - 2 * min, text: "Worker reported progress" },
+        ]
+        const sessionsOf = (accountId: string) =>
+          (byAccount[accountId]?.sessions ?? [])
+            .filter((s) => s.session_id)
+            .map((s) => ({ session_id: s.session_id, title: s.title }))
+        if (kind === "goal") {
+          const goal = board.goals.find((g: any) => g.id === id)
+          if (!goal) throw { kind: "not_found", message: `unknown goal ${id}` }
+          return { board: boardCopy(), accounts, detail: {
+            kind, goal: JSON.parse(JSON.stringify(goal)), task: null, account: null,
+            tasks: JSON.parse(JSON.stringify(board.tasks.filter((t: any) => t.goal_id === id))),
+            audit, latest_reply: null,
+            sessions: sessionsOf("work"),
+          } }
+        }
+        if (kind === "task") {
+          const task = board.tasks.find((t: any) => t.id === id)
+          if (!task) throw { kind: "not_found", message: `unknown task ${id}` }
+          return { board: boardCopy(), accounts, detail: {
+            kind, goal: null, task: JSON.parse(JSON.stringify(task)), account: null,
+            tasks: [], audit,
+            latest_reply: { text: "Draft is about 80% done — highlights and upgrade notes are in, links check next.",
+              at_ms: now - 3 * min, seq: 777 },
+            sessions: sessionsOf(task.account_id ?? "personal"),
+          } }
+        }
+        const account = accounts.find((a) => a.id === id)
+        if (!account) throw { kind: "not_found", message: `unknown account ${id}` }
+        return { board: boardCopy(), accounts, detail: {
+          kind, goal: null, task: null, account: { ...account },
+          tasks: JSON.parse(JSON.stringify(board.tasks.filter((t: any) => t.account_id === id))),
+          audit, latest_reply: null, sessions: sessionsOf(id),
+        } }
+      }
       case "orchestrate_action": {
         const goal = board.goals.find((g: any) => g.id === params.goal_id)
         const task = board.tasks.find((t: any) => t.id === params.task_id)
@@ -447,6 +554,64 @@ export function createFakeTransport(opts: FakeOptions = {}): Transport & { sent:
             break
           case "close_task":
             if (task) { task.status = "done"; task.evidence = params.evidence ?? "Closed by you"; task.closed_at = Date.now() }
+            break
+          case "set_orchestrator": {
+            board.orchestrator_account = params.account_id
+            board.orchestrator_session_id = "s-orch"
+            orchChat.account_id = params.account_id
+            orchChat.session_id = "s-orch"
+            if (!orchChat.messages.length)
+              orchChat.messages.push({ seq: ++orchSeq, role: "assistant",
+                text: "I am your orchestrator now. Tell me an outcome — /goal … — and I will propose a plan.",
+                at_ms: Date.now(), final: true })
+            break
+          }
+          case "create_goal_proposal": {
+            const proposal = params.proposal
+            const goalId = `og-new-${++orchGoalSeq}`
+            board.goals.push({ id: goalId, title: proposal.goal.title,
+              objective: proposal.goal.objective, done_criteria: proposal.goal.done_criteria,
+              status: "pursuing",
+              budget: { max_nudges: 12, max_rounds: 6, max_minutes: 240, quota_percent: 80 },
+              usage: { nudges: 0, rounds: 0, started_at: Date.now() },
+              orchestrator_account: board.orchestrator_account,
+              created_at: Date.now(), updated_at: Date.now(), closed_at: null, close_reason: null })
+            for (const t of proposal.tasks)
+              board.tasks.push({ id: `ot-new-${++orchTaskSeq}`, goal_id: goalId,
+                account_id: t.account_id, session_id: null, title: t.title, status: "open",
+                evidence: null, note: t.initial_message ?? null, nudge_count: 0,
+                last_nudge_at: null, last_activity_at: null, last_seen_seq: null,
+                created_at: Date.now(), updated_at: Date.now(), closed_at: null })
+            orchChat.proposal = null
+            orchChat.activity.push({ ts_ms: Date.now(), text: `Goal created: ${proposal.goal.title}` })
+            break
+          }
+          case "dismiss_proposal":
+            if (orchChat.proposal?.hash === params.hash) orchChat.proposal = null
+            break
+          case "add_task":
+            board.tasks.push({ id: `ot-new-${++orchTaskSeq}`, goal_id: params.goal_id,
+              account_id: params.account_id, session_id: params.session_id ?? null,
+              title: params.title, status: "open", evidence: null,
+              note: params.initial_message ?? null, nudge_count: 0, last_nudge_at: null,
+              last_activity_at: null, last_seen_seq: null,
+              created_at: Date.now(), updated_at: Date.now(), closed_at: null })
+            break
+          case "update_goal_budget":
+            if (goal) { goal.budget = { ...(goal.budget ?? {}), ...params.budget }; goal.updated_at = Date.now() }
+            break
+          case "close_goal":
+            if (goal) { goal.status = params.status ?? "achieved"
+              goal.close_reason = params.reason ?? null; goal.closed_at = Date.now() }
+            break
+          case "add_goal":
+            board.goals.push({ id: `og-new-${++orchGoalSeq}`, title: params.title,
+              objective: params.objective ?? null, done_criteria: params.done_criteria ?? null,
+              status: "pursuing",
+              budget: { max_nudges: 12, max_rounds: 6, max_minutes: 240, quota_percent: 80 },
+              usage: { nudges: 0, rounds: 0, started_at: Date.now() },
+              orchestrator_account: board.orchestrator_account,
+              created_at: Date.now(), updated_at: Date.now(), closed_at: null, close_reason: null })
             break
           default: throw { kind: "bad_request", message: `unknown action ${params.action}` }
         }
