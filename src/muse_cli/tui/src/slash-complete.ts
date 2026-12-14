@@ -1,6 +1,7 @@
 import { accountAutoApprove, type AutoApprovePolicy } from "./auto-approve"
+import { exportFormatFromName, parseExportArg } from "./export-chat"
 import { fuzzyScore } from "./format"
-import type { Account } from "./protocol"
+import type { Account, ExportFormat } from "./protocol"
 
 export const SLASH = [
   { cmd: "/new", args: "[title]", desc: "Start a new side chat" },
@@ -13,6 +14,7 @@ export const SLASH = [
   { cmd: "/tasks", args: "", desc: "Scheduled tasks" },
   { cmd: "/mail", args: "", desc: "Muse Mail inbox" },
   { cmd: "/files", args: "", desc: "Files in this chat" },
+  { cmd: "/export", args: "[tên] [--format md|json|html]", desc: "Export this chat to a file" },
   { cmd: "/orchestrator", args: "", desc: "Fleet goals, workers, needs-you (Ctrl+O)" },
   { cmd: "/history", args: "", desc: "Load older messages" },
   { cmd: "/account", args: "[name|number]", desc: "Switch account" },
@@ -279,6 +281,86 @@ function attachSuggestions(restRaw: string): SlashSuggestion[] {
   return rows.filter((r) => fuzzyScore(rest, `${r.label} ${r.args ?? ""} ${r.desc}`) >= 0)
 }
 
+const EXPORT_FORMAT_ROWS: { format: ExportFormat; desc: string }[] = [
+  { format: "md", desc: "Markdown — dễ đọc, dán vào docs/notes" },
+  { format: "json", desc: "JSON — dữ liệu thô cho script" },
+  { format: "html", desc: "HTML — mở bằng browser" },
+]
+
+/** `/export ` argument suggestions, shared by both composers: run it
+ *  bare, pick a format, or start from an example name. A complete
+ *  command (name, name.ext, --format value) gets no menu, so Enter
+ *  runs it; a half-typed name gets none either, like /attach paths. */
+export function exportSuggestions(restRaw: string): SlashSuggestion[] {
+  const trailing = /\s$/.test(restRaw)
+  const rest = norm(restRaw)
+  const runRow = (insert: string, desc: string): SlashSuggestion =>
+    ({ key: "export:run", label: "Export ngay", desc, insert, submit: true })
+  const formatRows = (prefix: string, query = ""): SlashSuggestion[] =>
+    EXPORT_FORMAT_ROWS
+      .filter((r) => !query || r.format.startsWith(query.toLowerCase()))
+      .map((r) => ({
+        key: `export:format:${r.format}`,
+        label: `--format ${r.format}`,
+        desc: r.desc,
+        insert: prefix ? `/export ${prefix} --format ${r.format}` : `/export --format ${r.format}`,
+      }))
+  // The already-typed part a format row can still follow: nothing, or
+  // one bare name token (a name.ext already implies its format).
+  const prefixOk = (prefix: string) =>
+    !prefix || (!prefix.includes(" ") && !prefix.startsWith("-") && !exportFormatFromName(prefix))
+
+  if (!rest) {
+    return [
+      runRow("/export", "Chạy ngay — tên + format mặc định, backend tự sinh"),
+      ...formatRows(""),
+      { key: "export:example:md", label: "my-chat.md",
+        desc: "Ví dụ tên — đuôi .md tự suy format, sửa tên tuỳ ý", insert: "/export my-chat.md" },
+      { key: "export:example:json", label: "my-chat.json",
+        desc: "Ví dụ tên — đuôi .json tự suy format JSON", insert: "/export my-chat.json" },
+    ]
+  }
+
+  const tokens = rest.split(" ")
+  const last = tokens[tokens.length - 1]!
+  const head = tokens.slice(0, -1).join(" ")
+
+  // "/export [--format] " / "/export report --format " — pick the value.
+  if (trailing && (last === "--format" || last === "--format="))
+    return prefixOk(head) ? formatRows(head) : []
+  // "/export --format j" — filter values; an exact value is complete.
+  if (!trailing && tokens.length >= 2 && tokens[tokens.length - 2] === "--format") {
+    const prefix = tokens.slice(0, -2).join(" ")
+    const exact = EXPORT_FORMAT_ROWS.some((r) => r.format === last.toLowerCase())
+    return !exact && prefixOk(prefix) ? formatRows(prefix, last) : []
+  }
+  // "/export --format=j" — same, normalized on pick.
+  if (!trailing && last.startsWith("--format=")) {
+    const value = last.slice("--format=".length)
+    const exact = EXPORT_FORMAT_ROWS.some((r) => r.format === value.toLowerCase())
+    return !exact && prefixOk(head) ? formatRows(head, value) : []
+  }
+  // "/export --" / "/export report --f" — the flag itself.
+  if (!trailing && last.startsWith("-"))
+    return "--format".startsWith(last) && prefixOk(head) ? formatRows(head) : []
+
+  if (trailing) {
+    const parsed = parseExportArg(rest)
+    if (!parsed.ok) return []
+    // "/export report " — run with the default format, or pick one.
+    if (parsed.value.name && !parsed.value.format)
+      return [runRow(`/export ${rest}`, "Export với tên này, format mặc định"), ...formatRows(rest)]
+    // "/export --format json " — run bare, or add a name.
+    if (!parsed.value.name && parsed.value.format)
+      return [
+        runRow(`/export ${rest}`, `Export ${parsed.value.format} ngay, tên tự sinh`),
+        { key: "export:example:name", label: "my-chat",
+          desc: "Ví dụ tên file — sửa tuỳ ý", insert: `/export ${rest} my-chat` },
+      ]
+  }
+  return []
+}
+
 /** Suggestions for the composer text: commands first, then each command's
  *  arguments, so nobody has to remember policies or account names. */
 export function slashSuggestions(
@@ -314,6 +396,7 @@ export function slashSuggestions(
       (value) => `/${cmd} ${value}`, (a) => policyDesc(a, global))
   }
   if (cmd === "attach") return attachSuggestions(rest)
+  if (cmd === "export") return exportSuggestions(rest)
   return []
 }
 
@@ -324,6 +407,7 @@ export const ORCH_SLASH = [
   { cmd: "/status", args: "", desc: "Board summary, right here in chat" },
   { cmd: "/login", args: "", desc: "Pick a browser profile to sign in / import" },
   { cmd: "/alias", args: "@old new", desc: "Rename an @alias (account, goal, task)" },
+  { cmd: "/export", args: "[tên] [--format md|json|html]", desc: "Export the orchestrator chat to a file" },
   { cmd: "/pause", args: "", desc: "Pause all orchestration (kill switch)" },
   { cmd: "/resume", args: "", desc: "Resume orchestration" },
 ]
@@ -331,7 +415,12 @@ export const ORCH_SLASH = [
 /** Suggestions for the orchestrator composer, same shape as slashSuggestions. */
 export function orchSlashSuggestions(text: string): SlashSuggestion[] {
   if (!text.startsWith("/") || text.includes("\n")) return []
-  if (!/^\/\S*$/.test(text)) return [] // arguments are free text; get out of the way
+  if (!/^\/\S*$/.test(text)) {
+    // Arguments are free text and get out of the way — except /export,
+    // whose format/name suggestions match the main composer's.
+    const m = text.match(/^\/export\s+(.*)$/s)
+    return m ? exportSuggestions(m[1]!) : []
+  }
   const q = text.slice(1)
   return ORCH_SLASH
     .map((c) => ({ c, score: q ? fuzzyScore(q, c.cmd.slice(1)) : 0 }))

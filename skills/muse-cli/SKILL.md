@@ -314,6 +314,8 @@ muse-cli watch --timeout 60                             # tail live agent events
 muse-cli watch --thread <session-id>                    # tail one side chat
 muse-cli files --limit 20                               # images/videos the agent produced
 muse-cli download <seq|message-id|sandbox://...> -o DIR # save them locally
+muse export --chat <session-id|main>                # whole conversation -> Markdown (attachments in sibling folder)
+muse --account work export --out notes.json --dir DIR  # JSON; --format md|json|html, --no-attachments skips files
 muse-cli history --limit 3 --download DIR               # save files from these messages
 muse-cli send "make an image of X" --wait 300 --download DIR
 muse-cli activity --limit 20                            # recent agent activity log
@@ -429,6 +431,15 @@ commands above; use raw only for methods with no wrapper.
   the terminal. Linux uses `arecord` (alsa-utils), or PortAudio without it.
   Dictation errors appear in the TUI.
 - `history` without `--thread` reads the main chat only.
+- `export` writes the whole conversation (paginated, not just `--limit`
+  messages) and prints `{path, dir, format, messages, attachments, bytes}`
+  as JSON. Default file name is `muse-export-YYYYMMDD-HHMM-<chat title>.md`
+  in `$MUSE_CLI_EXPORT_DIR`, else `~/Downloads`, else the cwd; existing
+  files are never overwritten (`-2`, `-3`, ...). Attachments download into
+  a sibling folder named after the file (caps: 100 files, 50 MB each,
+  200 MB total; failures are noted in the export, not fatal) unless
+  `--no-attachments`. Credential-shaped text (tokens, `password=...`,
+  cookies) is redacted in the export.
 - Agent media shows up as `sandbox://workspace/...` paths, often in a
   separate `delta.presentation` event after the text reply. `download` looks
   up a message id or seq in the last `--limit` messages (main chat unless

@@ -780,7 +780,7 @@ class BuildParserTest(unittest.TestCase):
         self.assertTrue(sub_actions)
         choices = sub_actions[0].choices
         expected = {"auth", "chat", "status", "threads", "history", "send", "files",
-                    "download", "watch", "search", "delete-message", "delete-turn",
+                    "download", "export", "watch", "search", "delete-message", "delete-turn",
                     "activity", "feed", "goals", "goal-actions", "ideas", "unread", "raw",
                     "tasks", "task-runs", "task-run", "task-pause", "task-resume", "task-delete",
                     "connectors", "connector", "connector-webhooks", "connector-reconnect",

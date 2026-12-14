@@ -34,6 +34,8 @@ export type FakeOptions = {
   orchNoAccount?: boolean
   /** login_* bridge methods are unknown, like an older bridge. */
   loginFails?: boolean
+  /** export_chat fails with this message. */
+  exportFails?: string
   /** Two extra signed-out accounts: one with a recorded source
    *  profile, one without any login metadata. */
   brokenAccounts?: boolean
@@ -922,6 +924,27 @@ export function createFakeTransport(opts: FakeOptions = {}): Transport & { sent:
         calling = null
         setTimeout(() => emit({ event: "voice_call", data: { attempt_id: ended, state: "ended", reason: "hung up" } }), delay)
         return { stopping: true }
+      case "export_chat": {
+        if (opts.exportFails) throw { kind: "gateway", message: opts.exportFails }
+        // Contract: absent session_id = the account's open chat; the
+        // orchestrator composer passes its pinned session explicitly.
+        const sessionId = params.session_id !== undefined ? params.session_id : active
+        const orch = sessionId != null && sessionId === board.orchestrator_session_id
+        const list: any[] = orch ? orchChat.messages
+          : data().messages[sessionId ?? "main"] ?? []
+        const title = orch ? "orchestrator-chat"
+          : data().sessions.find((s) => (s.session_id ?? null) === (sessionId ?? null))?.title
+            ?? "main chat"
+        const slug = title.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "")
+        const format = params.format ?? "md"
+        const name = String(params.name ?? slug ?? "chat-export")
+          .replace(/\.(md|json|html)$/i, "") || "chat-export"
+        const dir = "/home/you/Downloads/muse/exports"
+        const attachments = list.reduce((n, m) => n + (m.files?.length ?? 0), 0)
+        const bytes = list.reduce((n, m) => n + String(m.text ?? "").length + 64, 128)
+        return { path: `${dir}/${name}.${format}`, dir, format,
+          messages: list.length, attachments, bytes }
+      }
       case "download":
         return { rows: [{ path: params.path, file: `/tmp/${params.path.split("/").pop()}`, bytes: 10 }] }
       case "image_preview":

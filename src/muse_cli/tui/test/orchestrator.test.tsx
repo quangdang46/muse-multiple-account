@@ -516,7 +516,7 @@ describe("orchestrator helpers", () => {
 
   test("orch slash suggestions", () => {
     expect(orchSlashSuggestions("/").map((x) => x.label))
-      .toEqual(["/goal", "/status", "/login", "/alias", "/pause", "/resume"])
+      .toEqual(["/goal", "/status", "/login", "/alias", "/export", "/pause", "/resume"])
     expect(orchSlashSuggestions("/st").map((x) => x.insert)).toEqual(["/status"])
     expect(orchSlashSuggestions("/goal ")[0]).toBeUndefined() // free-text argument
     expect(orchSlashSuggestions("hello")).toEqual([])

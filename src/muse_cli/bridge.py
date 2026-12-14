@@ -19,7 +19,8 @@ import time
 import traceback
 
 from . import (__version__, accounts as account_store, audio, browsers,
-               build_stamp, cli, extras, media, usage as usage_store)
+               build_stamp, cli, export as chat_export, extras, media,
+               usage as usage_store)
 from .chat import QUIET, WAIT, is_not_found, load_state, save_state
 from .dictation import Dictation, DictationError, card_recorder
 from .gateway import (AuthError, GatewayError, TransientError, fetch_voyager_token,
@@ -84,7 +85,7 @@ DOWNLOADS = os.path.join("~", "Downloads", "muse")
 METHODS = ("connect", "accounts", "account_check", "account_add", "account_remove", "account_rename", "account_auto_approve", "account_usage", "accounts_sync_chrome", "account_refresh", "login", "login_profiles", "login_profiles_list", "login_profile_import", "login_profile_open", "login_profile_open_cancel", "login_profile_cancel", "sessions", "open", "history", "send", "new_chat",
            "session_op", "status", "feed", "feed_react", "goals", "goal", "ideas", "idea",
            "idea_exec", "tasks", "task_runs", "task_pause", "task_resume", "email", "email_thread",
-           "files", "download", "image_preview", "approvals", "approval_decide", "dictation_start", "dictation_stop",
+           "files", "download", "export_chat", "image_preview", "approvals", "approval_decide", "dictation_start", "dictation_stop",
            "voice_call_start", "voice_call_stop", "orchestrate_board",
            "orchestrate_action", "orchestrate_chat", "orchestrate_chat_send",
            "orchestrate_detail", "ping", "shutdown")
@@ -3874,6 +3875,69 @@ class Backend:
         directory = _str(p, "dir", required=False)
         directory = os.path.expanduser(directory) if directory else self.download_dir()
         return {"rows": cli.save_resources(self.gw(), [{"path": path}], directory)}
+
+    def m_export_chat(self, p):
+        """Export a whole conversation to a local md/json/html file.
+
+        Params: {name?, format?: "md"|"json"|"html", session_id?:
+        string|null ("main"/null = main chat, absent = the open chat),
+        dir?, attachments?: bool}. Result: {path, dir, format,
+        messages, attachments, bytes}. Runs on this account's worker
+        thread like every request, so the UI stays responsive; log
+        events report progress on long histories.
+        """
+        if "session_id" in p:
+            sid = p["session_id"]
+            if sid == "main":
+                sid = None
+            elif sid is not None and (not isinstance(sid, str) or not sid):
+                raise BadRequest("'session_id' must be a string, \"main\" or null")
+        else:
+            sid = self.need_chat()
+        name = _str(p, "name", required=False)
+        fmt = _str(p, "format", required=False)
+        directory = _str(p, "dir", required=False)
+        attachments = p.get("attachments", True)
+        if not isinstance(attachments, bool):
+            raise BadRequest("'attachments' must be a boolean")
+        title = p.get("title") if isinstance(p.get("title"), str) else None
+        if sid is None:
+            title = "main chat"
+        elif not title:
+            st = self.load_state()
+            if st.get("session_id") == sid and st.get("title"):
+                title = st["title"]
+            else:
+                # Best effort: the export must not fail over a title.
+                try:
+                    for s in self.gw().call_json("sessions.list").get("sessions", []):
+                        if s.get("session_id") == sid:
+                            title = s.get("title") or None
+                            break
+                except Exception:
+                    pass
+        self.emit("log", {"level": "info",
+                          "text": f"Exporting {title or 'conversation'}…"})
+        reported = [0]
+
+        def progress(stage, count):
+            if stage == "fetch" and count - reported[0] >= 500:
+                reported[0] = count
+                self.emit("log", {"level": "info",
+                                  "text": f"Exporting… {count} messages so far"})
+
+        try:
+            return chat_export.write_export(
+                lambda limit, before: self.history_events(sid, limit, before),
+                account_id=self.account_id, account_label=self.account_label,
+                chat_title=title, session_id=sid, name=name, fmt=fmt,
+                directory=directory, attachments=attachments,
+                download=lambda ref: self.gw().download_file(ref),
+                progress=progress)
+        except chat_export.ExportError as e:
+            raise BadRequest(str(e)) from None
+        except OSError as e:
+            raise BadRequest(f"could not write the export: {e}") from None
 
     # Inline transcript previews: the TUI renders these bytes with
     # OpenTUI's <image> (kitty graphics / sixel / unicode blocks).
