@@ -10,7 +10,7 @@ import { buildRows } from "../src/components/Transcript"
 import { HELP, paletteCommands } from "../src/components/Overlays"
 import { Store, mergeMessages } from "../src/store"
 import { createFakeTransport } from "./fake"
-import { fitStatusSegments, resetIn, statusLineText, statusSegments, usageStale } from "../src/status-line"
+import { fitStatusSegments, footerHints, resetIn, statusLineText, statusSegments, usageStale } from "../src/status-line"
 
 function pipe() {
   const lines: ((l: string) => void)[] = []
@@ -279,8 +279,12 @@ describe("Controller", () => {
     const others: any[] = [{ ...base, id: "b", label: "Work", unread: 3, pending_approvals: 1 }]
     const line = (acct: any, budget = 200) =>
       statusLineText(fitStatusSegments(statusSegments(acct, [acct, ...others], null, now), budget))
-    expect(line(mk(28))).toContain("Trading Age @ta")
-    expect(line(mk(28))).toContain("28%")
+    // Account segment is just the @alias; the label lives elsewhere.
+    expect(line(mk(28))).toContain("@ta")
+    expect(line(mk(28))).not.toContain("Trading Age")
+    expect(line({ ...mk(28), alias: null })).toContain("Trading Age")
+    // Quota bar is 4 cells.
+    expect(line(mk(28))).toContain("█░░░ 28%")
     expect(line(mk(28))).toContain("reset 2d 4h")
     expect(line(mk(28))).toContain("Plus")
     expect(line(mk(28))).toContain("aa:all")
@@ -289,15 +293,23 @@ describe("Controller", () => {
     expect(statusSegments(mk(86), [], null, now).find((x) => x.key === "quota")!.level).toBe("warn")
     expect(statusSegments(mk(97), [], null, now).find((x) => x.key === "quota")!.level).toBe("crit")
     expect(line(mk(null))).toContain("∞ unlimited")
-    // Not loaded / unknown quota is not unlimited.
+    // Not loaded / unknown quota is not unlimited, and loading reads
+    // differently from a failed refresh (which names the retry key).
     expect(line({ ...base })).toContain("quota …")
     expect(line({ ...base })).not.toContain("unlimited")
-    expect(line({ ...base, usage_error: "boom" })).toContain("quota ?")
+    expect(statusSegments({ ...base }, [], null, now).find((x) => x.key === "quota")!.quotaState).toBe("loading")
+    expect(line({ ...base, usage_error: "boom" })).toContain("quota ! Ctrl+U")
+    expect(statusSegments({ ...base, usage_error: "boom" }, [], null, now)
+      .find((x) => x.key === "quota")!.quotaState).toBe("error")
     expect(line(mk(null, { quota_known: false }))).toContain("quota …")
-    // Ancient working_since never renders days.
+    expect(line({ ...mk(null, { quota_known: false }), usage_error: "quota unknown" }))
+      .toContain("quota ! Ctrl+U")
+    expect(statusSegments(mk(28), [], null, now).find((x) => x.key === "quota")!.quotaState).toBe("known")
+    // Genuine long work shows its real duration, uncapped.
+    const long = { ...mk(28), working: true, working_since: now - (3 * 60 + 5) * 60_000 }
+    expect(line(long)).toContain("working 3h05m")
     const ancient = { ...mk(28), working: true, working_since: now - 3 * 86400_000 }
-    expect(line(ancient)).toContain("working 2h+")
-    expect(line(ancient)).not.toContain("3d")
+    expect(line(ancient)).toContain("working 72h00m")
     // Stale: failed refresh keeps the old number, marked stale.
     const stale = { ...mk(42), usage_error: "boom" }
     expect(usageStale(stale, now)).toBe(true)
@@ -305,13 +317,135 @@ describe("Controller", () => {
     expect(usageStale(mk(42, { checked_at: now / 1000 - 3600 }), now)).toBe(true)
     expect(resetIn(now / 1000 + 45 * 60, now)).toBe("45m")
     expect(resetIn(now / 1000 - 60, now)).toBe("")
-    // Narrow: quota and working state survive; plan/aa/reset drop first.
+    // Narrow: non-core drops first (aa, plan, unread, approvals),
+    // keeping account, the full quota bar, working state and reset.
     const working = { ...mk(86), working: true, working_since: now - 120_000 }
-    const narrow = line(working, 34)
-    expect(narrow).toContain("86%")
-    expect(narrow).toContain("working 2m")
-    expect(narrow).not.toContain("Plus")
-    expect(narrow).not.toContain("aa:all")
+    expect(line(working, 45)).toBe("@ta · ███░ 86% · ⠋ working 2m · reset 2d 4h")
+    expect(line(working, 34)).toBe("███░ 86% · ⠋ working 2m · ↻2d4h")
+    // Narrower still: core segments shorten (reset, activity, quota)
+    // before any of them drops.
+    expect(line(working, 25)).toBe("███░ 86% · ⠋2m · ↻2d4h")
+    expect(line(working, 17)).toBe("86% · ⠋2m · ↻2d4h")
+    expect(line(working, 9)).toBe("86% · ⠋2m")
+  })
+
+  test("footer hints yield before the status line at 80/100/120 cols", () => {
+    const now = 1_800_000_000_000
+    const base: any = { id: "a", label: "openrecord", alias: "openreco", status: "signed_in",
+      connection: "online", auto_approve: "off", unread: 0, approvals: 0,
+      working: true, working_since: now - (3 * 60 + 5) * 60_000,
+      usage: { plan: "Plus", percent_used: 86,
+        resets_at: now / 1000 + 2 * 86400 + 4 * 3600, checked_at: now / 1000 } }
+    const others: any[] = [{ ...base, id: "b", label: "Work", unread: 3, pending_approvals: 1 }]
+    const hintsAt = (w: number) => footerHints(w, {
+      showStatus: true, chat: true, callActive: false, callText: "",
+      approvals: 0, tabAvailable: true, tabLabelText: "Chats", gap: 2 })
+    const lineAt = (w: number) => statusLineText(fitStatusSegments(
+      statusSegments(base, [base, ...others], null, now), hintsAt(w).budget))
+    // 80: no call/Tab hints, bare Ctrl+K/F1 keys; status keeps core.
+    expect(hintsAt(80).showCall).toBe(false)
+    expect(hintsAt(80).showTab).toBe(false)
+    expect(hintsAt(80).paletteLabel).toBe("")
+    expect(hintsAt(80).f1Label).toBe(false)
+    expect(lineAt(80)).toContain("@openreco")
+    expect(lineAt(80)).toContain("███░ 86%")
+    expect(lineAt(80)).toContain("working 3h05m")
+    expect(lineAt(80)).toContain("reset 2d 4h")
+    // 100: phone icon only, Tab key only, still no hint labels.
+    expect(hintsAt(100).showCall).toBe(true)
+    expect(hintsAt(100).callText).toBe("📞")
+    expect(hintsAt(100).showTab).toBe(true)
+    expect(hintsAt(100).tabLabel).toBe(false)
+    expect(hintsAt(100).paletteLabel).toBe("")
+    expect(lineAt(100)).toContain("███░ 86%")
+    expect(lineAt(100)).toContain("working 3h05m")
+    expect(lineAt(100)).toContain("reset 2d 4h")
+    // 120: same compact hints, room for the whole status line.
+    expect(hintsAt(120).callText).toBe("📞")
+    expect(lineAt(120)).toContain("@openreco")
+    expect(lineAt(120)).toContain("aa:off")
+    // Labels return only at ~130+.
+    expect(hintsAt(130).callText).toBe("📞 Call Muse")
+    expect(hintsAt(130).paletteLabel).toBe("Palette")
+    expect(hintsAt(130).f1Label).toBe(true)
+    expect(hintsAt(150).paletteLabel).toBe("Command palette")
+    // Every budget actually fits its fitted line.
+    for (const w of [60, 80, 100, 120, 130, 150]) {
+      expect(Bun.stringWidth(lineAt(w))).toBeLessThanOrEqual(hintsAt(w).budget)
+    }
+  })
+
+  test("unknown quota records an error; retryUsage force-refreshes it", async () => {
+    const usageOpts: Record<string, { usage: any; error: string | null }> = {
+      personal: { usage: { plan: "Plus", percent_used: null, quota_known: false }, error: null },
+    }
+    const fake = createFakeTransport({ usage: usageOpts, chromeImport: false })
+    const store = new Store()
+    const ctl = new Controller(new Bridge(fake), store)
+    const errors: string[] = []
+    const origError = console.error
+    console.error = (...args: any[]) => errors.push(args.join(" "))
+    try {
+      await ctl.boot()
+      const row = () => store.get().accounts.find((a) => a.id === "personal")!
+      // quota_known false with no bridge error still lands an error
+      // state (and a tui.log line), not endless loading.
+      await until(() => row().usage_error === "quota unknown")
+      expect(errors.some((e) => e.includes("personal") && e.includes("quota unknown"))).toBe(true)
+      expect(ctl.usageTimeoutMs).toBe(50_000)
+      // The request itself carries the 50 s deadline.
+      const timeouts: number[] = []
+      const bridge = (ctl as any).bridge
+      const origRequest = bridge.request.bind(bridge)
+      bridge.request = (method: string, params: any, timeoutMs?: number) => {
+        if (method === "account_usage") timeouts.push(timeoutMs ?? -1)
+        return origRequest(method, params, timeoutMs)
+      }
+      usageOpts.personal = { usage: { plan: "Plus", percent_used: 41, quota_known: true,
+        checked_at: Math.floor(Date.now() / 1000) }, error: null }
+      await ctl.retryUsage("personal")
+      expect(timeouts).toEqual([50_000])
+      expect(row().usage?.percent_used).toBe(41)
+      expect(row().usage_error).toBeNull()
+      expect(store.get().toasts.some((t) => t.text === "Quota updated")).toBe(true)
+    } finally {
+      console.error = origError
+    }
+  })
+
+  test("retryUsage during a pending refresh reports instead of doubling", async () => {
+    const fake = createFakeTransport({ methodDelayMs: { account_usage: 250 } })
+    const store = new Store()
+    const ctl = new Controller(new Bridge(fake), store)
+    await ctl.boot()
+    const count = () => fake.sent.filter((r: any) =>
+      r.method === "account_usage" && r.params.account_id === "personal").length
+    await until(() => count() >= 1)
+    const before = count()
+    await ctl.retryUsage("personal")
+    expect(count()).toBe(before)
+    expect(store.get().toasts.some((t) => t.text.includes("already running"))).toBe(true)
+    await until(() => store.get().accounts.find((a) => a.id === "personal")!.usage?.percent_used === 28)
+  })
+
+  test("a later usage schedule never replaces an earlier pending retry", async () => {
+    const fake = createFakeTransport()
+    const store = new Store()
+    const ctl = new Controller(new Bridge(fake), store)
+    ctl.usageMinIntervalMs = 0
+    await ctl.boot()
+    const count = () => fake.sent.filter((r: any) =>
+      r.method === "account_usage" && r.params.account_id === "personal").length
+    await until(() => store.get().accounts.find((a) => a.id === "personal")!.usage?.percent_used === 28)
+    const before = count()
+    ctl.scheduleUsageRefresh("personal", 30)
+    ctl.scheduleUsageRefresh("personal", 60_000) // must not lose the 30 ms retry
+    await until(() => count() > before, 1000)
+    // And an earlier schedule still replaces a later one.
+    const before2 = count()
+    ctl.scheduleUsageRefresh("personal", 60_000)
+    ctl.scheduleUsageRefresh("personal", 30)
+    await until(() => count() > before2, 1000)
   })
 
   test("a finished reply schedules a throttled quota refresh", async () => {
@@ -581,6 +715,7 @@ describe("Controller", () => {
     expect(accountStatusCompact(at({ connection: "auth_needed", status: "signed_out" }), now)).toBe("!")
     expect(accountStatusCompact(at({ connection: "connecting", status: "unknown" }), now)).toBe("◌")
     expect(workingDuration(now - 65 * 60_000, now)).toBe("1h05m")
+    expect(workingDuration(now - (3 * 60 + 5) * 60_000, now)).toBe("3h05m")
     expect(workingDuration(null, now)).toBe("")
 
     const fleet = [

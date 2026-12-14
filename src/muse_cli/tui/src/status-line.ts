@@ -1,19 +1,25 @@
-import { accountActivity, accountStatusLabel, isWorkingKind, pendingApprovals, spinnerFrame } from "./account-status"
+import { accountActivity, accountStatusCompact, accountStatusLabel, isWorkingKind, pendingApprovals, spinnerFrame } from "./account-status"
 import { accountUsagePercent, meterBar, truncate, width } from "./format"
-import { accountAlias, aliasTag } from "./mentions"
+import { accountAlias } from "./mentions"
 import type { Account, OrchestratorBoard } from "./protocol"
 
 // The one-line status strip under the composer: who you are talking
 // to, how much quota is left, whether the agent is working, and what
 // else needs attention. Pure segment builder so the fitting rules
-// (quota > working > reset when narrow) are unit-testable.
+// (quota > activity > reset > account > approvals when narrow) are
+// unit-testable. Every segment carries a short form; fitting shortens
+// before it drops, and core segments (quota/activity/reset) drop last.
 
 export type StatusSegment = {
   key: string
   text: string
+  /** Compact form used before the segment is dropped entirely. */
+  short?: string
   level: "ok" | "warn" | "crit" | "muted" | "stale" | "accent"
   /** Higher survives longer when the line must shrink. */
   priority: number
+  /** Quota only: known opens the detail on click; loading/error retry. */
+  quotaState?: "known" | "loading" | "error"
 }
 
 /** Usage older than this (or a failed refresh) reads as stale. The
@@ -21,8 +27,8 @@ export type StatusSegment = {
 export const USAGE_STALE_MS = 10 * 60_000
 
 export function usageStale(account: Account, now = Date.now()): boolean {
-  if (!account.usage) return false
   if (account.usage_error) return true
+  if (!account.usage) return false
   const checked = account.usage.checked_at
   if (!checked) return false
   const ms = typeof checked === "string" ? Date.parse(checked)
@@ -49,37 +55,53 @@ function quotaSegment(account: Account, now: number): StatusSegment {
   const stale = usageStale(account, now)
   const suffix = stale ? " stale" : ""
   if (pct === null) {
-    return { key: "quota", text: `∞ unlimited${suffix}`, level: stale ? "stale" : "ok", priority: 100 }
+    return {
+      key: "quota", text: `∞ unlimited${suffix}`, short: "∞",
+      level: stale ? "stale" : "ok", priority: 100, quotaState: "known",
+    }
   }
   if (pct === undefined || !Number.isFinite(pct)) {
-    return {
-      key: "quota",
-      text: account.usage_error ? "quota ?" : "quota …",
-      level: "muted", priority: 100,
-    }
+    // Loading and failed are different states: a failure names the
+    // retry key instead of spinning at "…" forever.
+    return account.usage_error
+      ? {
+          key: "quota", text: "quota ! Ctrl+U", short: "quota !",
+          level: "warn", priority: 100, quotaState: "error",
+        }
+      : {
+          key: "quota", text: "quota …", short: "quota …",
+          level: "muted", priority: 100, quotaState: "loading",
+        }
   }
   const level = stale ? "stale" : pct >= 95 ? "crit" : pct >= 80 ? "warn" : "ok"
   return {
     key: "quota",
-    text: `${meterBar(pct, 6)} ${Math.round(pct)}%${suffix}`,
-    level, priority: 100,
+    text: `${meterBar(pct, 4)} ${Math.round(pct)}%${suffix}`,
+    short: `${Math.round(pct)}%`,
+    level, priority: 100, quotaState: "known",
   }
 }
 
 function activitySegment(account: Account, now: number, tick: number): StatusSegment {
   const kind = accountActivity(account)
   const label = accountStatusLabel(account, now)
+  const short = accountStatusCompact(account, now, tick)
   if (isWorkingKind(kind)) {
-    return { key: "activity", text: `${spinnerFrame(tick)} ${label}`, level: "accent", priority: 90 }
+    return {
+      key: "activity", text: `${spinnerFrame(tick)} ${label}`, short,
+      level: "accent", priority: 90,
+    }
   }
   const icon = { approval: "", idle: "● ", offline: "✕ ", auth: "! ", connecting: "◌ " }[kind as string] ?? ""
   const level = kind === "approval" || kind === "offline" ? "crit"
     : kind === "auth" ? "warn" : "muted"
-  return { key: "activity", text: `${icon}${label}`, level, priority: 90 }
+  return { key: "activity", text: `${icon}${label}`, short, level, priority: 90 }
 }
 
 /** All segments for the focused account, richest first. Fitting to a
- *  width happens in fitStatusSegments. */
+ *  width happens in fitStatusSegments. The account segment is just
+ *  "@alias" (the label lives in the sidebar/header), or a short label
+ *  when the account has no explicit alias. */
 export function statusSegments(
   account: Account,
   accounts: Account[],
@@ -87,19 +109,25 @@ export function statusSegments(
   now = Date.now(),
   tick = 0,
 ): StatusSegment[] {
-  const alias = accountAlias(account, board)
-  const tag = aliasTag(alias, account.label)
+  const hasAlias = !!(account.alias || board?.account_aliases?.[account.id])
+  const accountText = hasAlias
+    ? `@${accountAlias(account, board)}`
+    : truncate(account.label || account.id, 12)
   const segs: StatusSegment[] = [
     {
-      key: "account",
-      text: tag ? `${account.label} ${tag}` : account.label,
-      level: "accent", priority: 55,
+      key: "account", text: accountText, short: truncate(accountText, 8),
+      level: "accent", priority: 70,
     },
     quotaSegment(account, now),
     activitySegment(account, now, tick),
   ]
   const reset = resetIn(account.usage?.resets_at, now)
-  if (reset) segs.push({ key: "reset", text: `reset ${reset}`, level: "muted", priority: 65 })
+  if (reset) {
+    segs.push({
+      key: "reset", text: `reset ${reset}`, short: `↻${reset.replace(/ /g, "")}`,
+      level: "muted", priority: 80,
+    })
+  }
   if (account.usage?.plan) {
     segs.push({ key: "plan", text: account.usage.plan, level: "muted", priority: 40 })
   }
@@ -110,7 +138,7 @@ export function statusSegments(
     segs.push({
       key: "other-approvals",
       text: `⚠${otherApprovals}`,
-      level: "crit", priority: 80,
+      level: "crit", priority: 60,
     })
   }
   if (otherUnread) {
@@ -131,35 +159,145 @@ export function statusSegments(
 
 const SEP = " · "
 
-/** Shrink to `budget` cells by dropping lowest-priority segments
- *  first (quota and working state go last), then shortening the
- *  account label, then hard-truncating. Display order is kept. */
+/** Shrink to `budget` cells: first shorten segments (lowest priority
+ *  first, quota last), then drop lowest-priority segments — core
+ *  quota/activity/reset only drop after everything else — then, if
+ *  dropping freed room, restore full forms (highest priority first).
+ *  Display order is kept; a lone remaining segment hard-truncates. */
 export function fitStatusSegments(segs: StatusSegment[], budget: number): StatusSegment[] {
   if (budget <= 0) return []
-  const total = (list: StatusSegment[]) =>
-    list.reduce((n, s) => n + width(s.text), 0) + SEP.length * Math.max(0, list.length - 1)
-  let list = [...segs]
-  while (list.length > 1 && total(list) > budget) {
-    const lowest = Math.min(...list.map((s) => s.priority))
-    // Among equals drop the rightmost, so quota (listed early) stays.
-    const idx = list.map((s, i) => [s.priority, i] as const)
-      .filter(([p]) => p === lowest).at(-1)![1]
-    list = list.filter((_, i) => i !== idx)
+  type Item = { seg: StatusSegment; full: string; shortened: boolean }
+  let list: Item[] = segs.map((seg) => ({ seg: { ...seg }, full: seg.text, shortened: false }))
+  const total = (items: Item[]) =>
+    items.reduce((n, i) => n + width(i.seg.text), 0) + SEP.length * Math.max(0, items.length - 1)
+  if (total(list) <= budget) return list.map((i) => i.seg)
+
+  const core = (i: Item) => i.seg.key === "quota" || i.seg.key === "activity" || i.seg.key === "reset"
+  const shorten = (items: Item[]) => {
+    for (const item of [...items].sort((a, b) => a.seg.priority - b.seg.priority)) {
+      if (total(list) <= budget) break
+      const short = item.seg.short
+      if (short && width(short) < width(item.seg.text)) {
+        item.seg = { ...item.seg, text: short }
+        item.shortened = true
+      }
+    }
   }
-  if (total(list) > budget) {
-    const acct = list.findIndex((s) => s.key === "account")
-    if (acct >= 0) {
-      const over = total(list) - budget
-      const keep = Math.max(4, width(list[acct]!.text) - over)
-      list = list.map((s, i) => i === acct ? { ...s, text: truncate(s.text, keep) } : s)
+  const dropLowest = (items: Item[]) => {
+    const lowest = Math.min(...items.map((i) => i.seg.priority))
+    const idx = list.map((i, n) => [i, n] as const)
+      .filter(([i]) => items.includes(i) && i.seg.priority === lowest).at(-1)![1]
+    list = list.filter((_, n) => n !== idx)
+  }
+  // Non-core segments shorten, then drop (aa/plan/unread/approvals/
+  // account, lowest priority first), before any core segment gives
+  // up its full form.
+  shorten(list.filter((i) => !core(i)))
+  while (total(list) > budget && list.some((i) => !core(i))) {
+    dropLowest(list.filter((i) => !core(i)))
+  }
+  // Core segments shorten (reset, then activity, then quota) before
+  // any of them drops; dropping goes reset, activity, quota last.
+  shorten(list.filter(core))
+  while (list.length > 1 && total(list) > budget) dropLowest(list)
+  // Dropping may have freed enough room for a fuller core segment.
+  for (const item of [...list].sort((a, b) => b.seg.priority - a.seg.priority)) {
+    if (!item.shortened) continue
+    const restored = total(list) - width(item.seg.text) + width(item.full)
+    if (restored <= budget) {
+      item.seg = { ...item.seg, text: item.full }
+      item.shortened = false
     }
   }
   if (total(list) > budget && list.length === 1) {
-    list = [{ ...list[0]!, text: truncate(list[0]!.text, budget) }]
+    list = [{ ...list[0]!, seg: { ...list[0]!.seg, text: truncate(list[0]!.seg.text, budget) } }]
   }
-  return list
+  return list.map((i) => i.seg)
 }
 
 export function statusLineText(segs: StatusSegment[]): string {
   return segs.map((s) => s.text).join(SEP)
+}
+
+/** Rendered width of a `<Kbd k label dim />` hint. */
+export function kbdWidth(key: string, label = ""): number {
+  return width(key) + (label ? 1 + width(label) : 0)
+}
+
+export type FooterHints = {
+  /** Cells left for the status line after padding, gaps and hints. */
+  budget: number
+  showCall: boolean
+  callText: string
+  callLabel: boolean
+  hangupLabel: boolean
+  paletteLabel: string
+  showTab: boolean
+  tabLabel: boolean
+  f1Label: boolean
+  approvalsLabel: boolean
+}
+
+/** Footer layout for a row `width` cells wide: key hints yield before
+ *  the status line does. With a status line shown, below ~130 cells
+ *  hint labels hide (phone icon only, bare Ctrl+K / F1 keys) and
+ *  below ~100 the call and Tab hints hide entirely, so quota and
+ *  activity are never truncated while a hint label remains. The
+ *  budget reserves the hints' actual rendered widths, padding and
+ *  gaps included. `extraWidths` are contextual hints the caller
+ *  already decided to show (send/quote/panel keys). */
+export function footerHints(widthCells: number, opts: {
+  showStatus: boolean
+  chat: boolean
+  callActive: boolean
+  callEnding?: boolean
+  callText: string
+  approvals: number
+  tabAvailable: boolean
+  tabLabelText: string
+  gap: number
+  extraWidths?: number[]
+}): FooterHints {
+  const w = widthCells
+  const labelled = opts.showStatus ? w >= 130 : w >= 54
+  const showCall = opts.callActive || (opts.chat && (!opts.showStatus || w >= 100))
+  const hints: FooterHints = {
+    budget: 0,
+    showCall,
+    callText: opts.callActive ? opts.callText : labelled ? "📞 Call Muse" : "📞",
+    callLabel: labelled,
+    hangupLabel: labelled,
+    paletteLabel: w >= 150 ? "Command palette" : labelled ? "Palette" : "",
+    showTab: opts.tabAvailable && (!opts.showStatus || w >= 100),
+    tabLabel: labelled,
+    f1Label: labelled,
+    approvalsLabel: labelled,
+  }
+  if (!opts.showStatus) return hints
+  const extra = opts.extraWidths ?? []
+  let reserved = 4 // paddingX={2}
+  let children = 1 + extra.length + 1 // status + extras + spacer
+  reserved += extra.reduce((n, x) => n + x, 0)
+  if (showCall) {
+    children++
+    // Call text + inner gap + Ctrl+T (+ hang-up label while on a call).
+    reserved += width(hints.callText) + (opts.callEnding ? 0 : 1 + kbdWidth("Ctrl+T",
+      opts.callActive && hints.hangupLabel ? "Hang up" : ""))
+  }
+  if (opts.approvals) {
+    children++
+    reserved += kbdWidth("F2", hints.approvalsLabel
+      ? `${opts.approvals} approval${opts.approvals === 1 ? "" : "s"}` : "")
+  }
+  children++ // Ctrl+K
+  reserved += kbdWidth("Ctrl+K", hints.paletteLabel)
+  if (hints.showTab) {
+    children++
+    reserved += kbdWidth("Tab", hints.tabLabel ? opts.tabLabelText : "")
+  }
+  children++ // F1
+  reserved += kbdWidth("F1", hints.f1Label ? "Help" : "")
+  reserved += opts.gap * Math.max(0, children - 1)
+  hints.budget = Math.max(0, w - reserved)
+  return hints
 }

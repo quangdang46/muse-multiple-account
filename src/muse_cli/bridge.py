@@ -61,11 +61,17 @@ WORKING_GRACE_MS = 120_000       # keep working this long after the last
                                  # draft/card evidence if the newest user
                                  # message still has no final reply and the
                                  # evidence merely slid out of the window
-WORKING_UNANSWERED_MAX_MS = 2 * 3600_000  # an unanswered user message older
-                                 # than this (with no newer session activity)
-                                 # is abandoned, not work in flight
-WORKING_PROBE_RECENT_MS = 30 * 60_000  # at first sight, probe sessions
-                                 # updated within this window for in-flight work
+WORKING_ACTIVITY_FRESH_MS = 45 * 60_000  # draft/card/unanswered evidence
+                                 # with no changed activity for longer than
+                                 # this is abandoned/unknown, not work in
+                                 # flight. Repeatedly observing the same
+                                 # evidence (or a fresh sessions.updated_at
+                                 # from a title/read change) does not
+                                 # refresh it; genuinely fresh activity in
+                                 # a turn older than this still counts, and
+                                 # its since_ms stays the actual turn start.
+WORKING_PROBE_RECENT_MS = WORKING_ACTIVITY_FRESH_MS  # at first sight, probe
+                                 # sessions updated within this window
 IDENTITY_TTL = 300  # seconds a fetched identity stays fresh for `connect`
 HISTORY_CACHE_MAX = 1000  # events kept per chat for instant account switches
 FAILS_OFFLINE = 3  # poll failures in a row before going offline
@@ -827,6 +833,18 @@ def _event_at_ms(ev, m=None):
     return max(stamps) if stamps else None
 
 
+def _activity_fresh(at_ms, now_ms):
+    return bool(at_ms) and now_ms - at_ms <= WORKING_ACTIVITY_FRESH_MS
+
+
+def _card_fingerprint(seq, at_ms, card):
+    if not isinstance(card, dict):
+        return None
+    return (seq, at_ms, tuple(sorted(
+        (key, card.get(key)) for key in
+        ("id", "kind", "title", "subtitle", "url", "status"))))
+
+
 def scan_events(events, now_ms=None, session_updated_ms=None):
     """Working state of one chat from a newest-history window.
 
@@ -836,13 +854,20 @@ def scan_events(events, now_ms=None, session_updated_ms=None):
     reply after it (whoever sent it — web, phone, MCP; proactive pushes
     do not answer it). The unanswered signal is what bridges the gaps
     between messages while a long tool/subagent runs with no draft.
-    Stale evidence (older than WORKING_UNANSWERED_MAX_MS with no newer
-    session activity) does not count.
+
+    Evidence only counts while its newest changed activity is within
+    WORKING_ACTIVITY_FRESH_MS: a draft/card/unanswered message that
+    has not changed for longer is abandoned/unknown, even when the
+    session row was touched recently (title/read changes do that too).
+    Fresh activity in an older turn still counts, and since_ms is the
+    actual earliest evidence stamp (no age clamp). The returned
+    evidence fingerprint/activity let callers tell a repeated
+    observation of unchanged evidence from new activity.
     """
     now_ms = now_ms or _now_ms()
-    last_user_seq, last_user_at = -1, None
+    last_user_seq, last_user_at, last_user_text = -1, None, None
     last_final_seq = -1
-    draft_seq, draft_at = -1, None
+    draft_seq, draft_at, draft_text, draft_status = -1, None, None, None
     latest_card, latest_card_seq, latest_card_at = None, -1, None
     latest_seq, last_activity = -1, None
     for ev in sorted(events or [], key=lambda e: e.get("seq") or 0):
@@ -859,6 +884,7 @@ def scan_events(events, now_ms=None, session_updated_ms=None):
         if name == "message.user":
             if seq >= last_user_seq:
                 last_user_seq, last_user_at = seq, at_ms
+                last_user_text = m["text"] if m else None
         elif name == "message.assistant":
             if _assistant_is_final(ev):
                 _reply_to, push = cli.reply_relation(ev, _payload(ev))
@@ -868,44 +894,79 @@ def scan_events(events, now_ms=None, session_updated_ms=None):
                 # Empty/status-less draft: to_message drops it, the raw
                 # event is still the agent working.
                 draft_seq, draft_at = seq, at_ms
+                draft_text = m["text"] if m else ""
+                draft_status = _norm_status(_payload(ev).get("status"))
     session_updated_ms = _valid_ms(session_updated_ms, now_ms)
-    fresh = lambda at: bool(at) and now_ms - at <= WORKING_UNANSWERED_MAX_MS
-    # Evidence with no timestamp only counts when the session itself
-    # was touched recently; a known-old timestamp is never rescued by
-    # a fresh session update (title/read changes update it too), and
-    # timestamp-less ancient history must not spin forever.
-    draft = draft_seq > last_final_seq and draft_seq >= 0 and (
-        fresh(draft_at) or (draft_at is None and fresh(session_updated_ms)))
+    fresh = lambda at: _activity_fresh(at, now_ms)
+    # Candidates are the evidence present, fresh or not. A candidate
+    # with a known-old stamp is never rescued by a fresh session
+    # update; a timestamp-less candidate only counts on a recently
+    # touched session at this stateless layer, and the probe's
+    # fingerprint then bounds it to 45 minutes from first sight.
+    draft_candidate = draft_seq > last_final_seq and draft_seq >= 0
     card_activity = _card_activity(latest_card)
-    card_fresh = bool(card_activity) and (
+    card_candidate = bool(card_activity)
+    unanswered_candidate = last_user_seq > last_final_seq and last_user_seq >= 0
+    draft_fresh = draft_candidate and (
+        fresh(draft_at) or (draft_at is None and fresh(session_updated_ms)))
+    card_fresh = card_candidate and (
         fresh(latest_card_at)
         or (latest_card_at is None and fresh(session_updated_ms)))
-    unanswered = last_user_seq > last_final_seq and last_user_seq >= 0 and (
+    unanswered_fresh = unanswered_candidate and (
         fresh(last_user_at)
         or (last_user_at is None and fresh(session_updated_ms)))
     # A final reply after the user message answers it, even when the
     # user message itself slid out of this window (last_user_seq -1).
     answered = last_final_seq > last_user_seq
-    working = bool(draft or card_fresh or unanswered)
+    working = bool(draft_fresh or card_fresh or unanswered_fresh)
+    if card_activity and not card_fresh \
+            and latest_card_seq <= last_user_seq:
+        # A stale card from before the current user turn does not
+        # name its work.
+        card_activity = None
     if working and not card_activity:
         card_activity = _card_activity(
             latest_card, assume_active=latest_card_seq >= latest_seq)
-    stamps = []
-    if draft and draft_at:
-        stamps.append(draft_at)
-    if card_fresh and latest_card_at:
-        stamps.append(latest_card_at)
-    if unanswered and last_user_at:
-        stamps.append(last_user_at)
+    elif not working:
+        # A stale card does not name current work.
+        card_activity = None
+    # Since/activity span every candidate in the turn, not only the
+    # fresh one: fresh draft activity at hour three still reports the
+    # unanswered user message that started the turn.
+    stamps = [at for candidate, at in (
+        (draft_candidate, draft_at), (card_candidate, latest_card_at),
+        (unanswered_candidate, last_user_at)) if candidate and at]
+    if working and session_updated_ms and any(
+            candidate and at is None for candidate, at in (
+                (draft_candidate, draft_at),
+                (card_candidate, latest_card_at),
+                (unanswered_candidate, last_user_at))):
+        stamps.append(session_updated_ms)
+    evidence_activity = max(stamps) if stamps else None
+    fingerprint = (
+        ("latest", latest_seq, last_activity),
+        ("final", last_final_seq),
+        ("user", last_user_seq, last_user_at, last_user_text)
+        if unanswered_candidate else None,
+        ("draft", draft_seq, draft_at, draft_text, draft_status)
+        if draft_candidate else None,
+        ("card", _card_fingerprint(latest_card_seq, latest_card_at,
+                                   latest_card))
+        if card_candidate else None,
+    )
     return {
         "working": working,
-        "since_ms": max(min(stamps), now_ms - WORKING_UNANSWERED_MAX_MS) if stamps else None,
+        "since_ms": min(stamps) if working and stamps else None,
         "card": latest_card, "card_seq": latest_card_seq,
         "card_at_ms": latest_card_at, "card_activity": card_activity,
         "card_is_latest": latest_card_seq >= latest_seq and latest_card_seq >= 0,
-        "draft": draft, "unanswered": unanswered, "answered": answered,
+        "draft": bool(draft_candidate and working),
+        "unanswered": bool(unanswered_candidate and working),
+        "answered": answered,
         "last_user_seq": last_user_seq, "last_final_seq": last_final_seq,
         "latest_seq": latest_seq, "last_activity_at_ms": last_activity,
+        "evidence_fingerprint": fingerprint,
+        "evidence_activity_at_ms": evidence_activity,
     }
 
 
@@ -1069,11 +1130,19 @@ class Tracker:
         self.latest_card_observed_ms = None
         self.latest_seq = -1
         self.last_activity_at_ms = None
+        # Changed-activity evidence, by source ("user", "card",
+        # "sending", ("draft", seq)): fingerprint of what was last
+        # seen and when it last actually changed. Re-observing the
+        # same draft/card/unanswered message on every poll must not
+        # refresh either, or stale work would spin forever.
+        self._evidence_fingerprints = {}
+        self._evidence_activity = {}
+        self._latest_card_fingerprint = None
         # Unanswered-user tracking: newest user seq vs newest final
         # assistant seq (pushes excluded). open_floor is the seq at
-        # open; a user message past it arrived while watching, so it is
-        # live work however long the turn runs. One already there at
-        # open only counts while recent (see unanswered()).
+        # open; a user message past it arrived while watching. Either
+        # way it only counts while changed activity is fresh (see
+        # unanswered()).
         self.open_floor = 0
         self.last_user_seq = -1
         self.last_user_at_ms = None
@@ -1086,19 +1155,72 @@ class Tracker:
         self.prime(events)
         self.open_floor = self.floor
 
+    def _note_evidence(self, source, fingerprint, at_ms, observed=False):
+        """Record changed working evidence; True only on a change.
+
+        First sight or a content/stamp change counts as activity:
+        observed live (a poll) at observation time, primed from
+        history at the event's own stamp. An unchanged fingerprint
+        returns False and refreshes nothing.
+        """
+        if self._evidence_fingerprints.get(source) == fingerprint:
+            return False
+        self._evidence_fingerprints[source] = fingerprint
+        now_ms = _now_ms()
+        candidate = now_ms if observed else _valid_ms(at_ms, now_ms)
+        if candidate:
+            self._evidence_activity[source] = max(
+                self._evidence_activity.get(source) or 0, candidate)
+        elif source not in self._evidence_activity:
+            self._evidence_activity[source] = None
+        return True
+
+    def _clear_evidence(self, source):
+        self._evidence_fingerprints.pop(source, None)
+        self._evidence_activity.pop(source, None)
+
+    def evidence_activity_at_ms(self):
+        stamps = [at for at in self._evidence_activity.values() if at]
+        return max(stamps) if stamps else None
+
+    def _evidence_fresh(self, now_ms):
+        return _activity_fresh(self.evidence_activity_at_ms(), now_ms)
+
     def _note_message(self, seq, m, at_ms, observed=False):
         self.latest_seq = max(self.latest_seq, seq)
         now_ms = _now_ms()
         at_ms = _valid_ms(at_ms, now_ms)
-        stamps = [s for s in (at_ms, now_ms if observed else None) if s]
+        card_changed = False
+        is_card = bool(m and m.get("card") and seq >= self.latest_card_seq)
+        if is_card:
+            card = dict(m["card"])
+            fingerprint = _card_fingerprint(seq, at_ms, card)
+            card_changed = fingerprint != self._latest_card_fingerprint
+            self._latest_card_fingerprint = fingerprint
+            if _card_activity(card) or _card_activity(
+                    card, assume_active=True):
+                self._note_evidence("card", fingerprint, at_ms,
+                                    observed=observed)
+            else:
+                # A terminal/unrelated newest card supersedes any
+                # active card evidence before it.
+                self._clear_evidence("card")
+            self.latest_card = card
+            self.latest_card_seq = seq
+            self.latest_card_at_ms = at_ms
+            if observed and card_changed:
+                self.latest_card_observed_ms = now_ms
+            elif card_changed and not observed:
+                self.latest_card_observed_ms = None
+        # Observation time is activity only for a genuinely new or
+        # changed message/card, never for a repeated poll of the same
+        # evidence.
+        stamps = [s for s in (
+            at_ms, now_ms if observed and (not is_card or card_changed)
+            else None) if s]
         if stamps:
             self.last_activity_at_ms = max(
                 [self.last_activity_at_ms or 0, *stamps])
-        if m and m.get("card") and seq >= self.latest_card_seq:
-            self.latest_card = dict(m["card"])
-            self.latest_card_seq = seq
-            self.latest_card_at_ms = at_ms
-            self.latest_card_observed_ms = now_ms if observed else None
         return at_ms
 
     def _note_draft(self, at_ms):
@@ -1108,6 +1230,7 @@ class Tracker:
     def _clear_draft(self, seq):
         self.pending.discard(seq)
         self.drafts.pop(seq, None)
+        self._clear_evidence(("draft", seq))
         if not self.pending and not self.drafts:
             self.draft_since_ms = None
 
@@ -1118,35 +1241,42 @@ class Tracker:
         for old in [s for s in self.drafts if s <= seq]:
             self._clear_draft(old)
 
-    def _note_turn(self, ev, seq, at_ms):
+    def _note_turn(self, ev, seq, at_ms, observed=False):
         """Track newest user / final-assistant seqs from a raw event."""
         name = ev.get("event_name")
         if name == "message.user":
             if seq >= self.last_user_seq:
                 self.last_user_seq = seq
-                self.last_user_at_ms = _valid_ms(at_ms) or self.last_user_at_ms
+                at_ms = _valid_ms(at_ms)
+                self.last_user_at_ms = at_ms or self.last_user_at_ms
+                payload = _payload(ev)
+                self._note_evidence(
+                    "user",
+                    (seq, at_ms, payload.get("display_text")
+                     or payload.get("content")),
+                    at_ms, observed=observed)
         elif name == "message.assistant" and _assistant_is_final(ev):
             _reply_to, push = cli.reply_relation(ev, _payload(ev))
             if not push:
                 self.last_final_seq = max(self.last_final_seq, seq)
                 self._clear_drafts_through(seq)
+                if seq > self.last_user_seq:
+                    self._clear_evidence("user")
 
     def unanswered(self, now_ms=None):
         """Newest user message has no final reply yet: waiting/working.
 
         Covers turns started on web/phone/MCP and the silent stretches
-        between messages while tools/subagents run. A user message that
-        was already the tail at open only counts while recent, so a
-        chat abandoned mid-turn last week does not spin forever.
+        between messages while tools/subagents run. It expires when
+        no evidence in the turn has changed for
+        WORKING_ACTIVITY_FRESH_MS, even if the turn started while
+        this app was open; fresh draft/card activity in an older
+        turn keeps it working. A timestamp-less message already at
+        the tail at open has unknown age and does not spin.
         """
         if self.last_user_seq <= self.last_final_seq or self.last_user_seq < 0:
             return False
-        if self.sending or self.last_user_seq > self.open_floor:
-            return True
-        at = self.last_user_at_ms
-        # No timestamp + already the tail at open = unknown age; do
-        # not spin forever on ancient history.
-        return at is not None and (now_ms or _now_ms()) - at <= WORKING_UNANSWERED_MAX_MS
+        return self._evidence_fresh(now_ms or _now_ms())
 
     def prime(self, events, newest=True):
         """Mark events the app already has. newest=False for an older page."""
@@ -1167,6 +1297,11 @@ class Tracker:
                     # a later final already superseded, is not current.)
                     self.pending.add(seq)
                     self._note_draft(at_ms)
+                    self._note_evidence(
+                        ("draft", seq),
+                        (seq, at_ms, m["text"] if m else "",
+                         _norm_status(_payload(ev).get("status"))),
+                        at_ms, observed=newest and at_ms is None)
                     if m:
                         self.drafts[seq] = m["text"]
             elif m:
@@ -1176,8 +1311,15 @@ class Tracker:
     def max_seq(self):
         return max([self.floor, *self.seen, *self.pending])
 
-    def source_since_ms(self, card_activity=None):
-        """Earliest start among the work sources still active, or None."""
+    def source_since_ms(self, card_activity=None, now_ms=None):
+        """Earliest actual start among fresh work sources, or None.
+
+        No age clamp: fresh activity in a turn that started hours
+        ago reports that start, not a moving window edge.
+        """
+        now = now_ms or _now_ms()
+        if not self._evidence_fresh(now):
+            return None
         stamps = []
         if self.sending and self.sending_since_ms:
             stamps.append(self.sending_since_ms)
@@ -1185,49 +1327,52 @@ class Tracker:
             stamps.append(self.draft_since_ms)
         if card_activity and self.latest_card_at_ms:
             stamps.append(self.latest_card_at_ms)
-        if self.unanswered() and self.last_user_at_ms:
+        if self.unanswered(now) and self.last_user_at_ms:
             stamps.append(self.last_user_at_ms)
-        return max(min(stamps), _now_ms() - WORKING_UNANSWERED_MAX_MS) if stamps else None
+        return min(stamps) if stamps else None
 
     def work_state(self, now_ms=None):
         """This chat's working snapshot, in scan_events() shape."""
-        card_activity = _card_activity(self.latest_card)
         now = now_ms or _now_ms()
-        # A draft/card observed long ago with no newer activity is
-        # abandoned work, not a multi-day turn.
-        draft_fresh = bool(self.pending or self.drafts) and (
-            self.draft_since_ms is None
-            or now - max(self.draft_since_ms,
-                         self.last_activity_at_ms or 0) <= WORKING_UNANSWERED_MAX_MS)
+        # Draft/card/unanswered evidence with no changed activity
+        # for WORKING_ACTIVITY_FRESH_MS is abandoned/unknown, however
+        # often polls re-observe it. Fresh changed activity in an
+        # older turn keeps every candidate in that turn working.
+        evidence_fresh = self._evidence_fresh(now)
+        draft_fresh = bool(self.pending or self.drafts) and evidence_fresh
+        card_activity = _card_activity(self.latest_card)
         card_fresh = bool(card_activity) and (
-            (self.latest_card_at_ms is not None
-             and now - self.latest_card_at_ms <= WORKING_UNANSWERED_MAX_MS)
-            # No timestamp but arrived after open: observed live.
-            or (getattr(self, "latest_card_observed_ms", None) is not None
-                and now - self.latest_card_observed_ms <= WORKING_UNANSWERED_MAX_MS))
+            _activity_fresh(self._evidence_activity.get("card"), now)
+            or (evidence_fresh
+                and self.latest_card_seq > self.last_user_seq
+                and self.latest_card_seq > self.last_final_seq))
         if card_activity and not card_fresh:
             card_activity = None
-        working = bool(self.sending or draft_fresh
-                       or card_fresh or self.unanswered(now_ms))
+        unanswered = self.unanswered(now)
+        working = bool((self.sending and evidence_fresh) or draft_fresh
+                       or card_fresh or unanswered)
         if working and not card_activity:
             card_activity = _card_activity(
                 self.latest_card,
                 assume_active=self.latest_card_seq >= self.latest_seq)
         return {
             "working": working,
-            "since_ms": self.source_since_ms(card_activity),
+            "since_ms": self.source_since_ms(card_activity, now),
             "card": self.latest_card, "card_seq": self.latest_card_seq,
             "card_at_ms": self.latest_card_at_ms,
             "card_activity": card_activity,
             "card_is_latest": self.latest_card_seq >= self.latest_seq
                               and self.latest_card_seq >= 0,
-            "draft": bool(self.pending or self.drafts),
-            "unanswered": self.unanswered(now_ms),
+            "draft": draft_fresh,
+            "unanswered": unanswered,
             "answered": self.last_final_seq > self.last_user_seq,
             "last_user_seq": self.last_user_seq,
             "last_final_seq": self.last_final_seq,
             "latest_seq": self.latest_seq,
             "last_activity_at_ms": self.last_activity_at_ms,
+            "evidence_fingerprint": tuple(sorted(
+                self._evidence_fingerprints.items(), key=lambda kv: repr(kv[0]))),
+            "evidence_activity_at_ms": self.evidence_activity_at_ms(),
         }
 
     def update(self, events, now):
@@ -1236,24 +1381,39 @@ class Tracker:
             m = to_message(ev)
             at_ms = _event_at_ms(ev, m)
             was_pending = seq in self.pending
-            self._note_turn(ev, seq, at_ms)
+            self._note_turn(ev, seq, at_ms, observed=True)
             if m is None:
                 # An empty/status-less assistant draft (agent thinking or
                 # running a tool before any text) maps to no message, but
                 # it is work: pending must still turn on. An empty final
-                # already cleared drafts via _note_turn.
+                # already cleared drafts via _note_turn. Only its first
+                # sight or a stamp/status change is activity; the same
+                # empty draft on every poll refreshes neither the
+                # freshness window nor a send deadline.
                 if ev.get("event_name") == "message.assistant" \
                         and not _assistant_is_final(ev) \
                         and seq > self.last_final_seq:
                     self.pending.add(seq)
-                    noted = self._note_message(seq, None, at_ms, observed=True)
+                    changed = self._note_evidence(
+                        ("draft", seq),
+                        (seq, _valid_ms(at_ms), "",
+                         _norm_status(_payload(ev).get("status"))),
+                        at_ms, observed=True)
+                    noted = self._note_message(
+                        seq, None, at_ms, observed=changed)
                     self._note_draft(noted)
-                    if self.sending:
+                    if self.sending and changed:
                         self.deadline = max(self.deadline, now + self.quiet)
                 continue
             fresh = seq > self.floor or was_pending
             if m["final"]:
                 if seq in self.seen or not fresh:
+                    # A card mutating under an already-seen seq still
+                    # updates working evidence (and a terminal status
+                    # ends it); _note_message itself ignores an
+                    # unchanged card fingerprint.
+                    if m.get("card"):
+                        self._note_message(seq, m, at_ms, observed=True)
                     continue
                 self.seen.add(seq)
                 self._clear_draft(seq)
@@ -1262,16 +1422,31 @@ class Tracker:
                 if self.sending and cli.is_reply(ev, self.baseline):
                     self.got_reply = True
                     self.deadline = now + self.quiet
-            elif m["role"] == "assistant" and seq > self.last_final_seq \
-                    and (fresh or seq not in self.drafts) \
-                    and self.drafts.get(seq) != m["text"]:
-                self.pending.add(seq)
-                self.drafts[seq] = m["text"]
-                at_ms = self._note_message(seq, m, m.get("at_ms"), observed=True)
-                self._note_draft(at_ms)
-                self.emit("draft", {"session_id": self.session_id, "message": m})
-                if self.sending:
-                    self.deadline = max(self.deadline, now + self.quiet)
+            elif m["role"] == "assistant" and seq > self.last_final_seq:
+                changed = self._note_evidence(
+                    ("draft", seq),
+                    (seq, _valid_ms(at_ms), m["text"],
+                     _norm_status(_payload(ev).get("status"))),
+                    at_ms, observed=True)
+                text_changed = self.drafts.get(seq) != m["text"]
+                if (fresh or seq not in self.drafts) and text_changed:
+                    self.pending.add(seq)
+                    self.drafts[seq] = m["text"]
+                    noted = self._note_message(
+                        seq, m, m.get("at_ms"), observed=True)
+                    self._note_draft(noted)
+                    self.emit("draft", {"session_id": self.session_id, "message": m})
+                    if self.sending:
+                        self.deadline = max(self.deadline, now + self.quiet)
+                elif changed:
+                    # Same text, newer stamp/status: activity without
+                    # re-emitting an identical draft.
+                    self.pending.add(seq)
+                    noted = self._note_message(
+                        seq, m, m.get("at_ms"), observed=True)
+                    self._note_draft(noted)
+                    if self.sending:
+                        self.deadline = max(self.deadline, now + self.quiet)
 
     def start_send(self, baseline, now):
         self.sending = True
@@ -1279,6 +1454,8 @@ class Tracker:
         self.baseline = baseline
         self.deadline = now + self.wait
         self.sending_since_ms = _now_ms()
+        self._note_evidence("sending", self.sending_since_ms,
+                            self.sending_since_ms, observed=True)
         self.last_activity_at_ms = max(
             self.last_activity_at_ms or 0, self.sending_since_ms)
 
@@ -1286,6 +1463,7 @@ class Tracker:
         if self.sending and now >= self.deadline:
             self.sending = False
             self.sending_since_ms = None
+            self._clear_evidence("sending")
             self.emit("idle", {"session_id": self.session_id, "replied": self.got_reply})
             return True
         return False
@@ -1350,6 +1528,16 @@ class Backend:
         # _status_lock for account-row readers on request threads.
         self._sessions_seen = {}   # session_id -> (updated, snippet, status, unread)
         self._session_work = {}    # session_id -> scan_events() + probe stamps
+        # Explicit sessions.list working status, by chat: fingerprint
+        # (status, snippet) -> first-seen activity/grace. A repeated
+        # identical status (even with a fresh updated_at_ms) does not
+        # extend either. Guarded by _status_lock.
+        self._session_status_evidence = {}
+        # account_usage runs on the request thread, not this account's
+        # runtime queue (it needs no gateway); duplicates coalesce
+        # onto one in-flight fetch instead of stampeding.
+        self._usage_lock = threading.Lock()
+        self._usage_inflight = None   # (done Event, box) while fetching
         self.approvals_rows = []
         self.approval_failures = 0
         policy = (cfg or {}).get("auto_approve") or "off"
@@ -1452,7 +1640,10 @@ class Backend:
         The tracker's chat plus probed states for other chats (work in a
         side chat, or started from web/phone/MCP, must light the account
         row even though the tracker polls only one chat). A probed state
-        in its grace window still counts; an answered one never does.
+        in its grace window still counts; an answered one never does
+        on scan/grace evidence. Any of it expires once its changed
+        activity is older than WORKING_ACTIVITY_FRESH_MS, however
+        often unchanged evidence was re-observed since.
         """
         states = []
         if self.tracker.active:
@@ -1462,9 +1653,15 @@ class Backend:
                       if not (self.tracker.active
                               and sid == self.tracker.session_id)]
         for state in probed:
-            if state.get("working") or (
-                    not state.get("answered")
-                    and (state.get("grace_until_ms") or 0) > now_ms):
+            activity = state.get("evidence_activity_at_ms")
+            scan_working = bool(state.get("working")) \
+                and _activity_fresh(activity, now_ms)
+            grace_working = not state.get("answered") \
+                and (state.get("grace_until_ms") or 0) > now_ms \
+                and (activity is None or _activity_fresh(activity, now_ms))
+            explicit_working = _activity_fresh(
+                state.get("session_status_activity_at_ms"), now_ms)
+            if scan_working or grace_working or explicit_working:
                 states.append({**state, "working": True})
             elif state.get("last_activity_at_ms"):
                 states.append({**state, "working": False,
@@ -1518,12 +1715,12 @@ class Backend:
                 stamps = [s["since_ms"] for s in working_states
                           if s.get("since_ms")]
                 since = min(stamps) if stamps else None
-                # Stable once set: a moving clamp would change the
-                # snapshot on every poll and re-emit forever.
-                if not self._working_since_ms:
-                    self._working_since_ms = max(
-                        since or now_ms,
-                        now_ms - WORKING_UNANSWERED_MAX_MS)
+                # Stable once set (only an earlier actual start
+                # replaces it), with no age clamp: fresh activity in
+                # a multi-hour turn reports when the turn began.
+                if not self._working_since_ms or (
+                        since and since < self._working_since_ms):
+                    self._working_since_ms = since or now_ms
                 working_since = self._working_since_ms
             else:
                 self._working_since_ms = None
@@ -1688,12 +1885,17 @@ class Backend:
         if not self._subscription_current(gw, generation, stop):
             return
         payload = rec.get("payload") if isinstance(rec.get("payload"), dict) else {}
+        duplicate = False
         for key, fields in (("stream", ("seq", "stream_seq")),
                             ("chat", ("chat_event_seq",))):
             for field in fields:
                 for src in (rec, payload):
                     value = src.get(field)
                     if isinstance(value, (int, float)) and not isinstance(value, bool):
+                        # A replayed record at/behind the cursor is
+                        # not new activity (see delta inference below).
+                        if cursors[key] and int(value) <= cursors[key]:
+                            duplicate = True
                         cursors[key] = max(cursors[key], int(value))
         name = str(rec.get("event") or rec.get("event_name")
                    or rec.get("type") or "")
@@ -1747,7 +1949,10 @@ class Backend:
             self._note_activity(ts_ms)
         elif name.startswith("delta.") or name.startswith("message."):
             self.next_poll = min(self.next_poll, now)
-            if name != "delta.message_done":
+            # Inference only fires on a genuinely new record; it
+            # never refreshes itself between records, and a replay
+            # behind the cursor does not resurrect working.
+            if name != "delta.message_done" and not duplicate:
                 with self._status_lock:
                     if not self._live_agent_working:
                         self._live_since_ms = self._live_since_ms or ts_ms or _now_ms()
@@ -2187,16 +2392,60 @@ class Backend:
                 - (known.get("probed_at") or 0) >= WORKING_REPROBE
             if status_working:
                 # Explicit working-ish session status is evidence on its
-                # own, even if the history probe below fails.
+                # own, even if the history probe below fails. Only a
+                # changed status/snippet is new activity: the same
+                # status on every poll (with a fresh updated_at_ms
+                # from title/read changes) must not reset its
+                # freshness window or grace.
+                status_fingerprint = (status, row.get("snippet") or "")
                 with self._status_lock:
                     prev = self._session_work.get(sid) or {}
+                    evidence = self._session_status_evidence.get(sid)
+                    if not evidence or evidence[0] != status_fingerprint:
+                        evidence = (
+                            status_fingerprint, now_ms,
+                            now_ms + WORKING_GRACE_MS,
+                            prev.get("since_ms") if (
+                                (prev.get("grace_until_ms") or 0) > now_ms
+                                or _activity_fresh(
+                                    prev.get("evidence_activity_at_ms"),
+                                    now_ms)
+                                or _activity_fresh(
+                                    prev.get(
+                                        "session_status_activity_at_ms"),
+                                    now_ms))
+                            else None)
+                        self._session_status_evidence[sid] = evidence
+                    _fp, status_activity, status_grace, status_since = evidence
                     self._session_work[sid] = {
                         **prev, "working": True, "answered": False,
-                        "since_ms": prev.get("since_ms") or updated or now_ms,
-                        "grace_until_ms": now_ms + WORKING_GRACE_MS,
-                        "last_activity_at_ms": updated or prev.get(
-                            "last_activity_at_ms"),
+                        "since_ms": (prev.get("since_ms") or status_since
+                                     or updated or now_ms),
+                        # Scan evidence/grace in prev stay untouched;
+                        # explicit status carries its own stamps so a
+                        # probe overwrite cannot make either look new.
+                        "evidence_activity_at_ms": prev.get(
+                            "evidence_activity_at_ms") or status_activity,
+                        "grace_until_ms": prev.get("grace_until_ms")
+                        or status_grace,
+                        "session_status_fingerprint": status_fingerprint,
+                        "session_status_activity_at_ms": status_activity,
+                        "session_status_grace_until_ms": status_grace,
+                        "last_activity_at_ms": prev.get(
+                            "last_activity_at_ms") or updated or None,
                         "probed_at": prev.get("probed_at") or 0}
+            else:
+                with self._status_lock:
+                    if self._session_status_evidence.pop(sid, None) is not None:
+                        prev = self._session_work.get(sid)
+                        if prev is not None:
+                            prev = {**prev,
+                                    "session_status_fingerprint": None,
+                                    "session_status_activity_at_ms": None,
+                                    "session_status_grace_until_ms": None}
+                            if prev.get("session_status_only"):
+                                prev.update(working=False, grace_until_ms=None)
+                            self._session_work[sid] = prev
             if changed or first_recent or status_working or reprobe:
                 suspects.append((updated, sid, row))
         # Chats that vanished (deleted/archived) stop counting as work.
@@ -2205,6 +2454,9 @@ class Backend:
                 del self._session_work[sid]
             for sid in [s for s in self._sessions_seen if s not in seen_ids]:
                 del self._sessions_seen[sid]
+            for sid in [s for s in self._session_status_evidence
+                        if s not in seen_ids]:
+                del self._session_status_evidence[sid]
         # Newest first, at most 3 history probes per poll per account:
         # a burst across many chats spreads over the next polls instead
         # of hammering the gateway (their fingerprints stay changed
@@ -2231,6 +2483,7 @@ class Backend:
             elif is_not_found(e) and sid:
                 with self._status_lock:
                     self._session_work.pop(sid, None)
+                    self._session_status_evidence.pop(sid, None)
             # Other failures keep the last known state; the next
             # sessions change (or working reprobe) retries.
             return
@@ -2242,20 +2495,74 @@ class Backend:
                             session_updated_ms=updated)
         with self._status_lock:
             previous = self._session_work.get(sid) or {}
+            # Repeated observation of unchanged evidence is not new
+            # activity: preserve its first-seen activity and grace,
+            # even if session_updated_ms is fresh again. Only a
+            # fingerprint change (seqs/content/activity stamps) or
+            # genuinely newer evidence extends either.
+            changed = state.get("evidence_fingerprint") != previous.get(
+                "evidence_fingerprint")
+            activity = state.get("evidence_activity_at_ms")
+            if not changed and previous.get("evidence_activity_at_ms"):
+                activity = previous["evidence_activity_at_ms"]
+                state["evidence_activity_at_ms"] = activity
+            elif state["working"] and activity is None:
+                # Timestamp-less evidence first seen/changed now:
+                # bounded from here, not refreshed by later polls.
+                activity = now_ms
+                state["evidence_activity_at_ms"] = activity
+            if state["working"] and activity is not None \
+                    and not _activity_fresh(activity, now_ms):
+                state["working"] = False
+                state["draft"] = False
+                state["unanswered"] = False
+                state["card_activity"] = None
+            previous_live = (
+                (previous.get("grace_until_ms") or 0) > now_ms
+                or _activity_fresh(
+                    previous.get("evidence_activity_at_ms"), now_ms)
+                or _activity_fresh(
+                    previous.get("session_status_activity_at_ms"), now_ms))
             if state["working"]:
-                state["grace_until_ms"] = now_ms + WORKING_GRACE_MS
-                if previous.get("working") and previous.get("since_ms"):
+                if changed or not previous.get("grace_until_ms"):
+                    grace = now_ms + WORKING_GRACE_MS
+                    if activity:
+                        grace = min(
+                            grace, activity + WORKING_ACTIVITY_FRESH_MS)
+                    state["grace_until_ms"] = grace
+                else:
+                    state["grace_until_ms"] = previous["grace_until_ms"]
+                if previous_live and previous.get("since_ms"):
                     state["since_ms"] = min(
                         previous["since_ms"], state["since_ms"] or now_ms)
             elif state["answered"]:
                 state["grace_until_ms"] = None
             else:
-                # Evidence slid out of the window without a final reply
-                # answering the user: keep the grace from when work was
-                # last actually seen, then let it expire.
+                # Evidence slid out of the window (or went stale)
+                # without a final reply answering the user: keep the
+                # grace from when work was last actually seen, then
+                # let it expire. Disappearance is not new activity.
                 state["grace_until_ms"] = previous.get("grace_until_ms")
-                if previous.get("since_ms"):
+                if previous.get("since_ms") and (
+                        state["grace_until_ms"] or 0) > now_ms:
                     state["since_ms"] = previous["since_ms"]
+            # Explicit session-status evidence survives the probe
+            # overwrite with its own first-seen stamps.
+            for key in ("session_status_fingerprint",
+                        "session_status_activity_at_ms",
+                        "session_status_grace_until_ms"):
+                if previous.get(key) is not None:
+                    state[key] = previous[key]
+            state["session_status_only"] = bool(
+                not state["working"]
+                and state.get("session_status_activity_at_ms"))
+            if state["session_status_only"] and _activity_fresh(
+                    state.get("session_status_activity_at_ms"), now_ms):
+                state["working"] = True
+                state["answered"] = False
+                if not state.get("since_ms"):
+                    state["since_ms"] = previous.get("since_ms") or updated \
+                        or state["session_status_activity_at_ms"]
             state["probed_at"] = self.clock()
             state["session_updated_ms"] = updated
             self._session_work[sid] = state
@@ -2272,10 +2579,59 @@ class Backend:
             return
         state = self.tracker.work_state()
         state["probed_at"] = self.clock()
-        state["grace_until_ms"] = (
-            _now_ms() + WORKING_GRACE_MS if state["working"] else None)
         with self._status_lock:
+            previous = self._session_work.get(self.tracker.session_id) or {}
+            if state["working"]:
+                # Switching away and back over unchanged evidence
+                # must not keep extending grace either.
+                if state.get("evidence_fingerprint") == previous.get(
+                        "evidence_fingerprint") \
+                        and previous.get("grace_until_ms"):
+                    state["grace_until_ms"] = previous["grace_until_ms"]
+                    if previous.get("evidence_activity_at_ms"):
+                        state["evidence_activity_at_ms"] = previous[
+                            "evidence_activity_at_ms"]
+                else:
+                    grace = _now_ms() + WORKING_GRACE_MS
+                    activity = state.get("evidence_activity_at_ms")
+                    if activity:
+                        grace = min(
+                            grace, activity + WORKING_ACTIVITY_FRESH_MS)
+                    state["grace_until_ms"] = grace
+            else:
+                state["grace_until_ms"] = None
+            for key in ("session_status_fingerprint",
+                        "session_status_activity_at_ms",
+                        "session_status_grace_until_ms"):
+                if previous.get(key) is not None:
+                    state[key] = previous[key]
+            state["session_status_only"] = bool(
+                not state["working"]
+                and state.get("session_status_activity_at_ms"))
             self._session_work[self.tracker.session_id] = state
+
+    def _restore_tracker_evidence(self, session_id):
+        """Reopening a chat is not new activity.
+
+        A timestamp-less draft primed on open would otherwise get a
+        fresh 45 minutes on every switch back; cap each unchanged
+        source at the activity recorded when the tracker left it.
+        """
+        with self._status_lock:
+            previous = dict(self._session_work.get(session_id) or {})
+        activity = previous.get("evidence_activity_at_ms")
+        fingerprint = previous.get("evidence_fingerprint")
+        if not activity or not isinstance(fingerprint, tuple):
+            return
+        try:
+            previous_by_source = dict(fingerprint)
+        except (TypeError, ValueError):
+            return
+        for source, seen in previous_by_source.items():
+            if self.tracker._evidence_fingerprints.get(source) == seen:
+                current = self.tracker._evidence_activity.get(source)
+                self.tracker._evidence_activity[source] = min(
+                    current or activity, activity)
 
     def chat_gone(self, session_id):
         with self._cache_lock:
@@ -2283,6 +2639,7 @@ class Backend:
         with self._status_lock:
             self._session_work.pop(session_id, None)
             self._sessions_seen.pop(session_id, None)
+            self._session_status_evidence.pop(session_id, None)
         if self.tracker.active and self.tracker.session_id == session_id:
             self.tracker.close()
         if self.load_state().get("session_id") == session_id:
@@ -2307,7 +2664,9 @@ class Backend:
         events = []
         self._after_local.events = events
         try:
-            result = getattr(self, "m_" + method)(params)
+            result = (self.account_usage(params)
+                      if method == "account_usage"
+                      else getattr(self, "m_" + method)(params))
         finally:
             self._after_local.events = None
         self.after = events
@@ -2593,16 +2952,83 @@ class Backend:
                     "vm_id": None, "identity": None, "identity_name": None,
                     "error": str(e)}
 
+    def account_usage(self, p):
+        """Coalesced account_usage: duplicates share one fetch.
+
+        Safe on a request thread: usage is a plain HTTPS read with
+        the account's cookies and needs no gateway, so it must not
+        queue behind this account's runtime poll/login work. The
+        owner runs m_account_usage (demo/fake overrides included);
+        concurrent duplicates wait for and share its row. A later
+        sequential call fetches again (the usage cache, not this
+        coalescing, is what makes repeats cheap).
+        """
+        # Backends built before this field existed (tests/demo
+        # subclasses bypassing __init__) still coalesce.
+        lock = getattr(self, "_usage_lock", None)
+        if lock is None:
+            lock = self._usage_lock = threading.Lock()
+            self._usage_inflight = None
+        with lock:
+            inflight = getattr(self, "_usage_inflight", None)
+            if inflight is not None:
+                done, box = inflight
+                owner = False
+            else:
+                done, box = threading.Event(), {}
+                self._usage_inflight = (done, box)
+                owner = True
+        if not owner:
+            done.wait()
+            if "error" in box:
+                raise box["error"]
+            result = box["result"]
+            if isinstance(result, dict):
+                result = {**result,
+                          "usage": dict(result["usage"])
+                          if isinstance(result.get("usage"), dict)
+                          else result.get("usage")}
+            return result
+        try:
+            result = self.m_account_usage(p)
+            box["result"] = result
+            return result
+        except BaseException as e:
+            box["error"] = e
+            raise
+        finally:
+            with lock:
+                if getattr(self, "_usage_inflight", None) is not None \
+                        and self._usage_inflight[0] is done:
+                    self._usage_inflight = None
+            done.set()
+
     def m_account_usage(self, p):
-        # Never raises: the app shows the error next to the account instead.
+        # Never raises: the app shows the error next to the account
+        # instead, and retries it. Failures also land concisely on
+        # stderr (tui.log) with the reason; never cookie values.
         row = {"account_id": self.account_id, "label": self.account_label,
                "usage": None, "error": None}
         try:
             cookies = load_cookies(self.config()["cookies_file"])
-            row["usage"] = usage_store.fetch_account_usage(
+            usage = usage_store.fetch_account_usage(
                 self.account_id, cookies, cli.CONFIG_DIR)
+            if isinstance(usage, dict) and usage.get("quota_known") is False:
+                # A payload with no quota state is not a successful
+                # "unknown" (and is not cached): surface it as an
+                # error so the app shows error+retry instead of a
+                # stuck quota badge.
+                raise usage_store.UsageUnavailable(
+                    "quota unknown in usage response")
+            row["usage"] = usage
         except Exception as e:
-            row["error"] = str(e)
+            row["error"] = str(e) or type(e).__name__
+            try:
+                print(f"muse-cli bridge: account_usage failed for "
+                      f"{self.account_id}: {row['error']}",
+                      file=sys.stderr, flush=True)
+            except Exception:
+                pass
         return row
 
     def m_login_profiles(self, p):
@@ -2661,6 +3087,7 @@ class Backend:
                         events = list(self._history_cache[sid]["events"])
                     self._snapshot_tracker_work()
                     self.tracker.open(sid, events)
+                    self._restore_tracker_evidence(sid)
                 self.next_poll = self.clock()
                 self.save_state(dict(cached["chat"]))
                 self._refresh_account_status()
@@ -2676,6 +3103,7 @@ class Backend:
         if not (self.tracker.active and self.tracker.session_id == sid):
             self._snapshot_tracker_work()
         self.tracker.open(sid, events)
+        self._restore_tracker_evidence(sid)
         self.next_poll = self.clock() + self.interval("idle_poll")
         self.save_state(dict(chat))
         self._refresh_account_status()
@@ -2809,6 +3237,7 @@ class Backend:
         chat = chat_of(sid, d.get("title") or title or "new conversation")
         self._snapshot_tracker_work()
         self.tracker.open(sid, events)
+        self._restore_tracker_evidence(sid)
         self.next_poll = self.clock() + self.interval("idle_poll")
         self.save_state(dict(chat))
         self._refresh_account_status()
@@ -3465,6 +3894,31 @@ class Supervisor:
             if owner:
                 params = {**params, "account_id": owner}
         account_id, runtime = self._runtime(params)
+        if method == "account_usage":
+            # Directly on this request thread, never on the account
+            # runtime queue: usage needs no gateway, so a slow poll,
+            # login or connect on that account must not leave quota
+            # stuck loading behind it. Per-backend coalescing in
+            # Backend.account_usage keeps duplicates from stampeding.
+            backend = runtime.backend
+            try:
+                result = backend.account_usage(params)
+            except BaseException as e:
+                if isinstance(e, KeyboardInterrupt):
+                    raise
+                # m_account_usage itself never raises; this keeps the
+                # never-raises contract for demo/fake overrides too.
+                error = str(e) or type(e).__name__
+                try:
+                    print(f"muse-cli bridge: account_usage failed for "
+                          f"{account_id}: {error}",
+                          file=sys.stderr, flush=True)
+                except Exception:
+                    pass
+                result = {"account_id": account_id,
+                          "label": backend.account_label,
+                          "usage": None, "error": error}
+            return result, []
         audio_start = method in ("dictation_start", "voice_call_start")
         if audio_start:
             with self._lock:

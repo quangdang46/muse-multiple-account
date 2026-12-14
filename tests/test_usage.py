@@ -4,6 +4,7 @@ import io
 import json
 import os
 import tempfile
+import time
 import unittest
 from contextlib import redirect_stdout
 from unittest.mock import patch
@@ -184,6 +185,64 @@ class UsageTest(unittest.TestCase):
         self.assertIn("409", str(ctx.exception))
         self.assertEqual(calls, [STALE, usage.DEFAULT_ACTION_ID, NEW_ID])
         self.assertNotEqual(self.cached_id(path), STALE)
+
+    def test_quota_unknown_is_not_cached(self):
+        calls = []
+        unknown = ('1:{"success":true,"subscription":{"tier":'
+                   '{"name":"Muse Free","tierCode":"HATCH_FREE"}}}\n')
+
+        def http(method, url, headers, body, timeout):
+            calls.append(url)
+            return 200, unknown
+
+        first = self.fetch(http, cache=True)
+        self.assertFalse(first["quota_known"])
+        self.assertIsNone(usage.cached_usage("a1", self.dir))
+        second = self.fetch(http, cache=True)
+        self.assertFalse(second["quota_known"])
+        self.assertEqual(len(calls), 2)   # retry really refetches
+
+    def test_overall_deadline_bounds_post_and_times_out(self):
+        seen = []
+
+        def http(method, url, headers, body, timeout):
+            seen.append(timeout)
+            time.sleep(timeout)   # a hung request honouring its timeout
+            return 409, "Conflict"
+
+        start = time.monotonic()
+        with self.assertRaises(usage.UsageUnavailable) as ctx:
+            usage.fetch_account_usage("a1", COOKIES, self.dir, http=http,
+                                      cache=False, timeout=0.2)
+        self.assertIn("timed out", str(ctx.exception))
+        self.assertLess(time.monotonic() - start, 1)
+        self.assertEqual(len(seen), 1)
+        self.assertLessEqual(seen[0], 0.2)
+
+    def test_discovery_timeouts_shrink_to_overall_deadline(self):
+        seen = []
+
+        def http(method, url, headers, body, timeout):
+            seen.append((method, url, timeout))
+            if headers.get("Next-Action"):
+                return 409, "Conflict"
+            if ".js" in url:
+                time.sleep(timeout)
+                return 200, "no action here"
+            return 200, '<script src="/_next/static/chunks/x1.js"></script>'
+
+        start = time.monotonic()
+        with self.assertRaises(usage.UsageUnavailable):
+            usage.fetch_account_usage("a1", COOKIES, self.dir, http=http,
+                                      cache=False, timeout=0.3)
+        self.assertLess(time.monotonic() - start, 1)
+        # POST, page and chunk timeouts all fit inside the deadline,
+        # and the chunk scan leaves a reserve instead of eating it.
+        self.assertTrue(all(timeout <= 0.3 for _m, _u, timeout in seen))
+        chunk_timeouts = [timeout for _m, url, timeout in seen
+                          if ".js" in url]
+        self.assertTrue(chunk_timeouts)
+        self.assertLess(chunk_timeouts[0], 0.3)
 
     def test_401_403_raise_auth_error(self):
         for status in (401, 403):

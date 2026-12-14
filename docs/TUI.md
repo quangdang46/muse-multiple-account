@@ -98,16 +98,22 @@ python -m muse_cli.bridge  (muse_cli/bridge.py)  ── owns the Gateway
   without `arecord` and `aplay` uses PortAudio (`libportaudio2`).
 - The status line in the footer row directly under the composer tracks
   the focused account (the orchestrator account in the Orchestrator tab):
-  label + `@alias`, a quota bar with percent used (green, yellow from
-  80%, red from 95%, `∞ unlimited`), realtime working/idle/approval
-  state, time until the quota resets, plan, other accounts' unread and
-  approvals, and the auto-approve policy `aa:off|safe|all`. It shares
-  the one footer line with the key hints — narrow terminals drop plan,
-  policy and reset first, keeping quota and working state — and costs no
-  transcript height. Clicking the quota opens the usage detail. Quota
-  refreshes every 5 minutes and shortly after a turn finishes
-  (throttled per account); a failed refresh keeps the last number,
-  marked `stale`.
+  just `@alias` (a short label when the account has no alias), a 4-cell
+  quota bar with percent used (green, yellow from 80%, red from 95%,
+  `∞ unlimited`), realtime working/idle/approval state with its real
+  elapsed time, time until the quota resets, plan, other accounts'
+  unread and approvals, and the auto-approve policy `aa:off|safe|all`.
+  It shares the one footer line with the key hints, and the hints yield
+  first: below ~130 footer cells their labels hide (phone icon only,
+  bare `Ctrl+K`/`F1` keys) and below ~100 the call and Tab hints hide
+  entirely; status segments then shorten before dropping, keeping
+  quota, activity and reset longest. It costs no transcript height.
+  Clicking a known quota opens the usage detail. Quota refreshes every
+  5 minutes and shortly after a turn finishes (throttled per account,
+  failures retry with backoff and log to `~/.config/muse-cli/tui.log`);
+  a failed refresh keeps the last number, marked `stale`, and an unknown
+  quota shows `quota ! Ctrl+U` — `Ctrl+U` (or clicking that segment)
+  force-retries the refresh at once, clearing the backoff.
 - Pending approvals open the picker automatically. A bar above the message
   box shows the first pending action and the number of requests when more
   than one is waiting. The picker shows the session ID when supplied, the

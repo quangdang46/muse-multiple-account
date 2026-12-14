@@ -80,6 +80,12 @@ chat / feed / goals / ideas / sessions / ...
   unanswered user message, so work in a chat other than the open one
   still lights the account row. Unread stays on `chat.unread_count`;
   per-session `unread_count` sums are not proven to be the same total.
+  Draft/card/unanswered evidence (and an explicit working-ish session
+  status) only counts while its changed activity is within 45 minutes:
+  re-observing identical evidence, or a fresh `updated_at_ms` from a
+  title/read change, does not refresh it, so abandoned work expires to
+  idle instead of spinning for hours. Fresh activity in a longer turn
+  still counts, with `working_since` at the turn's actual start.
 - Proactive pushes (Telegram drafts, background task updates) have a
   **self-referential `reply_to_message_id`**. A genuine assistant reply can
   leave it empty or quote a different message. That is how `send` tells a
@@ -581,4 +587,10 @@ discover the current one by scanning the page's JS chunks (following lazy
 `static/chunks/...` references up to 3 hops, `?dpl=` suffix except for
 `static/immutable/chunks/...`) for
 `createServerReference)("<hash>",...,"fetchSubscriptionAction")`, and
-remember whichever id worked. Results are cached 5 minutes per account.
+remember whichever id worked. Results are cached 5 minutes per account,
+except a payload with no quota state (`quota_known: false`): that is an
+error, not a successful "unknown", and is never cached, so a retry really
+refetches. One fetch is bounded by a 45-second overall deadline including
+discovery (HTTP timeouts shrink to the time remaining), and the bridge
+serves `account_usage` on the request thread — coalescing duplicates per
+account — rather than queueing it behind that account's gateway work.

@@ -89,6 +89,40 @@ describe("App", () => {
     expect(before).toBeLessThanOrEqual(3)
   })
 
+  test("status line fits at 100 cols with hints yielded; failed quota retries on click and Ctrl+U", async () => {
+    const origError = console.error
+    console.error = () => {}
+    try {
+      const { setup: s, frame, store, fake } = await mount(100, 36, {
+        chromeImport: false,
+        usage: { personal: { usage: { plan: "Plus", percent_used: null, quota_known: false }, error: null } },
+      })
+      const f = await frame((x) => x.includes("quota ! Ctrl+U"))
+      const footer = f.split("\n").find((l) => l.includes("quota !"))!
+      // Compact status, no hint labels crowding it.
+      expect(footer).toContain("@per")
+      expect(footer).toContain("● idle")
+      expect(footer).toContain("Ctrl+K")
+      expect(footer).not.toContain("Call Muse")
+      expect(footer).not.toContain("Palette")
+      expect(footer).not.toContain("Help")
+      const usageCount = () => fake.sent.filter((r: any) =>
+        r.method === "account_usage" && r.params.account_id === "personal").length
+      const before = usageCount()
+      // Clicking the failed quota retries instead of opening detail.
+      const lines = f.split("\n")
+      const y = lines.findIndex((l) => l.includes("quota !"))
+      await s.mockMouse.click(lines[y]!.indexOf("quota !") + 1, y)
+      await frame(() => usageCount() > before && store.get().overlay === null)
+      // Ctrl+U force-retries too.
+      const before2 = usageCount()
+      s.mockInput.pressKey("u", { ctrl: true })
+      await frame(() => usageCount() > before2)
+    } finally {
+      console.error = origError
+    }
+  })
+
   test("account usage badges show percent and unlimited", async () => {
     const { frame } = await mount(144)
     const f = await frame((x) => x.includes("Accounts") && x.includes("28%") && x.includes("∞"))
@@ -1128,7 +1162,7 @@ describe("App", () => {
 
   test("Ctrl+T starts a voice call, and Ctrl+T again hangs up", async () => {
     const { setup: s, frame, store, fake } = await mount()
-    await frame((x) => x.includes("Call Muse"))
+    await frame((x) => x.includes("Ctrl+K") && store.get().voiceCall === "idle")
     s.mockInput.pressKey("t", { ctrl: true })
     await frame((x) => x.includes("On call"))
     expect(store.get().voiceCall).toBe("active")
@@ -1146,14 +1180,14 @@ describe("App", () => {
     await s.renderOnce()
     expect(store.get().voiceCall).toBe("ending")
     expect(s.captureCharFrame()).not.toContain("Hang up")
-    await frame((x) => x.includes("Call Muse"))
+    await frame((x) => x.includes("Ctrl+K") && store.get().voiceCall === "idle")
     expect(store.get().voiceCall).toBe("idle")
     expect(fake.sent.filter((r) => r.method === "voice_call_stop")).toHaveLength(1)
   })
 
   test("a call that can't start says why", async () => {
     const { setup: s, frame, store } = await mount(120, 36, { voiceCallFails: true })
-    await frame((x) => x.includes("Call Muse"))
+    await frame((x) => x.includes("Ctrl+K") && store.get().voiceCall === "idle")
     s.mockInput.pressKey("t", { ctrl: true })
     await frame((x) => x.includes("No microphone recorder found"))
     expect(store.get().voiceCall).toBe("idle")
@@ -1161,17 +1195,17 @@ describe("App", () => {
 
   test("a rejected hang-up returns the call to idle", async () => {
     const { setup: s, frame, store } = await mount(120, 36, { voiceStopStale: true })
-    await frame((x) => x.includes("Call Muse"))
+    await frame((x) => x.includes("Ctrl+K") && store.get().voiceCall === "idle")
     s.mockInput.pressKey("t", { ctrl: true })
     await frame((x) => x.includes("On call"))
     s.mockInput.pressKey("t", { ctrl: true })
-    await frame((x) => x.includes("Call Muse"))
+    await frame((x) => x.includes("Ctrl+K") && store.get().voiceCall === "idle")
     expect(store.get().voiceCall).toBe("idle")
   })
 
   test("a call failure reported as an event shows a toast", async () => {
     const { setup: s, frame, store, fake } = await mount()
-    await frame((x) => x.includes("Call Muse"))
+    await frame((x) => x.includes("Ctrl+K") && store.get().voiceCall === "idle")
     s.mockInput.pressKey("t", { ctrl: true })
     await frame((x) => x.includes("On call"))
     const attempt = fake.sent.find((r) => r.method === "voice_call_start")!.params.attempt_id
@@ -1182,7 +1216,7 @@ describe("App", () => {
 
   test("a call failure that lost its login asks to sign in", async () => {
     const { setup: s, frame, store, fake } = await mount()
-    await frame((x) => x.includes("Call Muse"))
+    await frame((x) => x.includes("Ctrl+K") && store.get().voiceCall === "idle")
     s.mockInput.pressKey("t", { ctrl: true })
     await frame((x) => x.includes("On call"))
     const attempt = fake.sent.find((r) => r.method === "voice_call_start")!.params.attempt_id
@@ -1192,26 +1226,28 @@ describe("App", () => {
     expect(store.get().voiceCall).toBe("idle")
   })
 
-  test("clicking Call Muse starts a call, and clicking Hang up ends it", async () => {
+  test("clicking On call ends a call started with Ctrl+T", async () => {
     const { setup: s, frame, store, fake } = await mount()
     const at = (f: string, text: string) => {
       const lines = f.split("\n")
       const y = lines.findIndex((l) => l.includes(text))
       return [lines[y]!.indexOf(text) + 1, y] as const
     }
-    const idle = await frame((x) => x.includes("Call Muse"))
-    await s.mockMouse.click(...at(idle, "Call Muse"))
+    // The aligned footer is under 100 cells, so the call hint yields
+    // to the status line; Ctrl+T (and the palette) start the call.
+    await frame((x) => x.includes("Ctrl+K") && store.get().voiceCall === "idle")
+    s.mockInput.pressKey("t", { ctrl: true })
     const active = await frame((x) => x.includes("On call"))
     expect(fake.sent.filter((r) => r.method === "voice_call_start")).toHaveLength(1)
-    await s.mockMouse.click(...at(active, "Hang up"))
-    await frame((x) => x.includes("Call Muse"))
+    await s.mockMouse.click(...at(active, "On call"))
+    await frame((x) => x.includes("Ctrl+K") && store.get().voiceCall === "idle")
     expect(store.get().voiceCall).toBe("idle")
     expect(fake.sent.filter((r) => r.method === "voice_call_stop")).toHaveLength(1)
   })
 
   test("the palette offers Call Muse, then Hang up during a call", async () => {
     const { setup: s, frame, store, fake } = await mount()
-    await frame((x) => x.includes("Call Muse"))
+    await frame((x) => x.includes("Ctrl+K") && store.get().voiceCall === "idle")
     s.mockInput.pressKey("k", { ctrl: true })
     await frame((x) => x.includes("Command palette"))
     await s.mockInput.typeText("call muse")
@@ -1224,7 +1260,7 @@ describe("App", () => {
     await s.mockInput.typeText("hang up")
     await frame((x) => x.includes("Hang up") && store.get().overlay?.kind === "palette")
     s.mockInput.pressEnter()
-    await frame((x) => x.includes("Call Muse"))
+    await frame((x) => x.includes("Ctrl+K") && store.get().voiceCall === "idle")
     expect(store.get().voiceCall).toBe("idle")
   })
 })

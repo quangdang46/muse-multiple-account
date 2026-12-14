@@ -29,8 +29,14 @@ CACHE_TTL = 5 * 60          # seconds a usage result is reused per account
 CHUNK_BATCH = 8             # chunk downloads in parallel during discovery
 MAX_LAZY_HOPS = 3           # lazy chunk references followed from the page
 MAX_SCANNED_CHUNKS = 240
-DISCOVERY_TIMEOUT = 60      # seconds, whole discovery scan
-HTTP_TIMEOUT = 20
+DISCOVERY_TIMEOUT = 30      # seconds, whole discovery scan (within the
+                            # overall deadline below, less a reserve for
+                            # the final action POST)
+HTTP_TIMEOUT = 15
+USAGE_DEADLINE = 45         # seconds, whole fetch_account_usage call
+                            # including candidate POSTs and discovery;
+                            # every HTTP timeout shrinks to the time
+                            # remaining, so quota cannot load forever
 
 _cache = {}                 # (config_dir, account_id) -> (at, usage)
 _cache_lock = threading.Lock()
@@ -64,7 +70,9 @@ def cached_usage(account_id, config_dir):
     """Fresh cached usage for an account, or None; never fetches."""
     with _cache_lock:
         hit = _cache.get((config_dir, account_id))
-    if hit and time.time() - hit[0] < CACHE_TTL:
+    if hit and time.time() - hit[0] < CACHE_TTL \
+            and not (isinstance(hit[1], dict)
+                     and hit[1].get("quota_known") is False):
         return hit[1]
     return None
 
@@ -203,6 +211,23 @@ def _lazy_chunk_urls(js, dpl_suffix):
     return out
 
 
+def _usage_timed_out():
+    return UsageUnavailable("Muse usage request timed out")
+
+
+def _http_timeout(deadline, cap=HTTP_TIMEOUT):
+    """HTTP timeout shrunk to the overall deadline's remainder."""
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise _usage_timed_out()
+    return min(cap, remaining)
+
+
+def _check_deadline(deadline):
+    if deadline is not None and time.monotonic() > deadline:
+        raise _usage_timed_out()
+
+
 def _scan_chunks(http, urls, visited, lazy_out, dpl_suffix, deadline):
     queue = []
     for url in urls:
@@ -242,11 +267,22 @@ def _scan_chunks(http, urls, visited, lazy_out, dpl_suffix, deadline):
     return None
 
 
-def _discover_uncached(http, cookies, deadline):
+def _discover_uncached(http, cookies, deadline, hard_deadline=None):
+    # deadline bounds the scan itself; hard_deadline is the overall
+    # fetch deadline, past which this is a timeout, not a miss.
+    _check_deadline(hard_deadline)
     timeout = min(HTTP_TIMEOUT, deadline - time.monotonic())
+    if hard_deadline is not None:
+        timeout = min(timeout, hard_deadline - time.monotonic())
     if timeout <= 0:
+        _check_deadline(hard_deadline)
         return None
-    status, html = http("GET", USAGE_URL, _headers(cookies), None, timeout)
+    try:
+        status, html = http("GET", USAGE_URL, _headers(cookies), None, timeout)
+    except Exception:
+        _check_deadline(hard_deadline)
+        raise
+    _check_deadline(hard_deadline)
     if status in (401, 403):
         raise AuthError("Muse API unauthorized")
     if status != 200:
@@ -272,14 +308,23 @@ def _discover_uncached(http, cookies, deadline):
             break
         next_lazy = [] if hop < MAX_LAZY_HOPS else None
         hit = _scan_chunks(http, frontier, visited, next_lazy, dpl_suffix, deadline)
+        _check_deadline(hard_deadline)
         if hit:
             return hit
         frontier = next_lazy or []
     return None
 
 
-def _discover(http, cookies):
-    """Singleflight: concurrent accounts share one chunk scan."""
+def _discover(http, cookies, deadline=None):
+    """Singleflight: concurrent accounts share one chunk scan.
+
+    Bounded by the caller's overall deadline: a waiter whose own
+    deadline passes raises a timeout instead of waiting out the
+    owner's scan, and the scan itself leaves a reserve for the
+    final action POST.
+    """
+    if deadline is None:
+        deadline = time.monotonic() + USAGE_DEADLINE
     global _inflight_discovery
     with _discovery_lock:
         if _inflight_discovery is not None:
@@ -290,13 +335,23 @@ def _discover(http, cookies):
             _inflight_discovery = (done, box)
             owner = True
     if not owner:
-        done.wait(DISCOVERY_TIMEOUT + HTTP_TIMEOUT)
+        remaining = deadline - time.monotonic()
+        if remaining <= 0 or not done.wait(remaining):
+            raise _usage_timed_out()
         if "error" in box:
             raise box["error"]
+        _check_deadline(deadline)
         return box.get("action_id")
     try:
+        now = time.monotonic()
+        remaining = deadline - now
+        if remaining <= 0:
+            raise _usage_timed_out()
+        reserve = min(5, remaining / 5)
+        scan_deadline = min(now + DISCOVERY_TIMEOUT, deadline - reserve)
         box["action_id"] = _discover_uncached(
-            http, cookies, time.monotonic() + DISCOVERY_TIMEOUT)
+            http, cookies, scan_deadline, hard_deadline=deadline)
+        _check_deadline(deadline)
         return box["action_id"]
     except BaseException as e:
         box["error"] = e
@@ -307,7 +362,7 @@ def _discover(http, cookies):
         done.set()
 
 
-def _read_usage(http, cookies, config_dir):
+def _read_usage(http, cookies, config_dir, deadline):
     candidates = []
     for action_id in (_current_action_id(config_dir), DEFAULT_ACTION_ID):
         if action_id not in candidates:
@@ -317,8 +372,15 @@ def _read_usage(http, cookies, config_dir):
     while index < len(candidates):
         action_id = candidates[index]
         index += 1
-        status, text = http("POST", USAGE_URL, _headers(cookies, action_id),
-                            ACTION_BODY, HTTP_TIMEOUT)
+        timeout = _http_timeout(deadline)
+        try:
+            status, text = http("POST", USAGE_URL,
+                                _headers(cookies, action_id),
+                                ACTION_BODY, timeout)
+        except Exception:
+            _check_deadline(deadline)
+            raise
+        _check_deadline(deadline)
         if status in (401, 403):
             raise AuthError("Muse API unauthorized")
         payload = parse_action_result(text) if status == 200 else None
@@ -330,7 +392,7 @@ def _read_usage(http, cookies, config_dir):
         _forget_action_id(config_dir, action_id)
         last_status, last_ok = status, status == 200
         if index == len(candidates):
-            discovered = _discover(http, cookies)
+            discovered = _discover(http, cookies, deadline)
             if discovered and discovered not in candidates:
                 candidates.append(discovered)
     if last_status and not last_ok:
@@ -338,19 +400,29 @@ def _read_usage(http, cookies, config_dir):
     raise UsageUnavailable("Muse usage response was not readable")
 
 
-def fetch_account_usage(account_id, cookies, config_dir, http=None, cache=True):
+def fetch_account_usage(account_id, cookies, config_dir, http=None,
+                        cache=True, timeout=None):
     """Plan usage for one account; AuthError if the login was refused.
 
-    `cookies` is the account's cookie header string. `http` is injectable
-    for tests: http(method, url, headers, body, timeout) -> (status, text).
+    Bounded by USAGE_DEADLINE seconds overall (candidate POSTs plus
+    action-id discovery included): HTTP timeouts shrink to the time
+    remaining and expiry raises UsageUnavailable("... timed out").
+    `cookies` is the account's cookie header string. `http` is
+    injectable for tests: http(method, url, headers, body, timeout)
+    -> (status, text). A quota-unknown payload is never cached, so
+    a retry really refetches instead of replaying "unknown".
     """
     key = (config_dir, account_id)
     if cache:
         hit = cached_usage(account_id, config_dir)
         if hit is not None:
             return hit
-    usage = _read_usage(http or _default_http, cookies, config_dir)
-    if cache:
+    deadline = time.monotonic() + (
+        USAGE_DEADLINE if timeout is None else timeout)
+    usage = _read_usage(http or _default_http, cookies, config_dir, deadline)
+    _check_deadline(deadline)
+    if cache and not (isinstance(usage, dict)
+                      and usage.get("quota_known") is False):
         with _cache_lock:
             _cache[key] = (time.time(), usage)
     return usage
