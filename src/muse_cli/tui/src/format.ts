@@ -265,12 +265,95 @@ export function usageSummary(usage?: AccountUsage | null): string {
   return parts.join(" · ")
 }
 
+/** Turn a raw backend/gateway error into one readable line with the
+ *  next step. Raw payloads (JSON bodies, stack-ish text) never reach
+ *  the card: a gateway 400 reads as "phiên đăng nhập có thể đã hết
+ *  hiệu lực — mở profile đăng nhập lại rồi Rescan", not a blob.
+ *  `context` = "connection" (offline/auth) or "usage". */
+export function humanizeError(
+  raw: string | null | undefined,
+  context: "connection" | "usage" = "connection",
+  code?: string | null, status?: number | null,
+): string {
+  let text = (raw ?? "").trim()
+  const original = text
+  let http = typeof status === "number" && status > 0 ? status : undefined
+  let errCode = (code ?? "").trim()
+  // Pull message/code/status out of a JSON payload instead of showing it.
+  const jsonStart = text.indexOf("{")
+  if (jsonStart >= 0) {
+    try {
+      const body = JSON.parse(text.slice(jsonStart))
+      const err = (body && typeof body === "object" && "error" in body) ? body.error : body
+      if (err && typeof err === "object") {
+        if (typeof err.message === "string" && err.message.trim()) text = err.message.trim()
+        if (!errCode && typeof err.code === "string") errCode = err.code
+        if (!http && typeof err.status === "number") http = err.status
+      }
+    } catch { /* not JSON: fall through to pattern matching */ }
+  }
+  if (!http) {
+    const m = original.match(/\b(?:gateway|http|status|error)?\s*[:#]?\s*(400|401|403|404|408|409|429|500|502|503|504)\b/i)
+      ?? text.match(/\b(400|401|403|404|408|409|429|500|502|503|504)\b/)
+    if (m) http = Number(m[1])
+  }
+  const low = `${original} ${text} ${errCode}`.toLowerCase()
+  const usage = context === "usage"
+  const relogin = "mở profile để đăng nhập lại rồi Rescan"
+  if (/no cookies|no login|not connected|signed[ _-]?out|unauthenticated|unauthorized|invalid.*(cookie|session|token)|session.*(expired|invalid)|login.*expired|auth/.test(low) || http === 401 || http === 403) {
+    return usage
+      ? `Không đọc được usage: phiên đăng nhập hết hiệu lực — ${relogin}`
+      : `Phiên đăng nhập hết hiệu lực${http ? ` (${http})` : ""} — ${relogin}`
+  }
+  if (http === 400) {
+    return usage
+      ? `Không đọc được usage: gateway từ chối yêu cầu (400), phiên đăng nhập có thể đã hết hiệu lực — ${relogin}`
+      : `Gateway từ chối yêu cầu (400) — phiên đăng nhập có thể đã hết hiệu lực; ${relogin}`
+  }
+  if (http === 429 || /rate.?limit|too many/.test(low)) {
+    return usage
+      ? "Không đọc được usage: bị giới hạn tần suất (429) — chờ một lát rồi Ctrl+U thử lại"
+      : "Bị giới hạn tần suất (429) — chờ một lát, app sẽ tự thử lại"
+  }
+  if ((http && http >= 500) || /gateway|upstream|bad gateway|service unavailable/.test(low)) {
+    return usage
+      ? `Không đọc được usage: máy chủ/gateway lỗi${http ? ` (${http})` : ""} — Ctrl+U thử lại sau`
+      : `Máy chủ/gateway đang lỗi${http ? ` (${http})` : ""} — app sẽ tự thử lại; nếu kéo dài, ${relogin}`
+  }
+  if (/timed? ?out|timeout|econnreset|econnrefused|enotfound|network|offline|fetch failed|socket|dns/.test(low)) {
+    return usage
+      ? "Không đọc được usage: lỗi mạng/timeout — kiểm tra kết nối rồi Ctrl+U thử lại"
+      : "Lỗi mạng/timeout khi kết nối — kiểm tra mạng; app sẽ tự thử lại"
+  }
+  if (!text) {
+    return usage
+      ? "Usage chưa khả dụng — Ctrl+U để thử lại, hoặc mở profile đăng nhập lại rồi Rescan"
+      : `Không kết nối được — ${relogin}`
+  }
+  // Short, human backend message: keep it, capped. Anything long or
+  // payload-shaped collapses to the generic line.
+  const clean = text.replace(/\s+/g, " ").trim()
+  if (clean.length <= 140 && !/[{}<>]/.test(clean)) {
+    return usage ? `Không đọc được usage: ${clean}` : clean
+  }
+  return usage
+    ? `Usage chưa khả dụng${http ? ` (${http})` : ""} — Ctrl+U thử lại, hoặc ${relogin}`
+    : `Không kết nối được${http ? ` (${http})` : ""} — ${relogin}`
+}
+
+/** Human usage-error line for an account row ("" when none). */
+export function accountUsageError(account: Account): string {
+  if (!account.usage_error && !account.usage_error_code && !account.usage_error_status) return ""
+  return humanizeError(account.usage_error, "usage",
+    account.usage_error_code, account.usage_error_status)
+}
+
 /** Markdown body for the per-account usage detail overlay. */
 export function usageDetail(account: Account): string {
   const u = account.usage
   if (!u) {
     return account.usage_error
-      ? `Usage is unavailable for **${account.label}** right now.\n\n${account.usage_error}`
+      ? `Usage is unavailable for **${account.label}** right now.\n\n${accountUsageError(account)}`
       : `Usage for **${account.label}** hasn't loaded yet.`
   }
   const lines: string[] = []
@@ -287,7 +370,7 @@ export function usageDetail(account: Account): string {
   else if (u.extra_tokens_balance !== null && u.extra_tokens_balance !== undefined) {
     lines.push(`**Extra tokens:** ${u.extra_tokens_balance.toLocaleString()}${u.extra_tokens_total ? ` of ${u.extra_tokens_total.toLocaleString()}` : ""} left`)
   }
-  if (account.usage_error) lines.push(`\n_Last refresh failed: ${account.usage_error}_`)
+  if (account.usage_error) lines.push(`\n_Last refresh failed: ${accountUsageError(account)}_`)
   return lines.join("\n\n") || `No usage details for **${account.label}**.`
 }
 

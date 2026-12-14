@@ -290,6 +290,8 @@ muse-cli status --all                             # status of every account, in 
 muse-cli accounts check                           # probe every account's sign-in (warns when a login cookie expires within 7 days)
 muse-cli accounts refresh work                    # re-read work's login from its dedicated browser profile, no window
 muse-cli accounts auto-approve work safe          # opt-in: auto-approve read-only permission cards (off|safe|all; money/delete/send/destructive always ask)
+muse-cli accounts auto-approve --all all          # set EVERY account + the global default in one command (only when you ask; nothing turns on by itself)
+muse-cli accounts auto-approve --global all       # global default: unset + newly imported accounts inherit it (explicit per-account off stays off; `accounts auto-approve work default` clears work back to inheriting). `accounts list`/`doctor`/`status --all` show each account's effective policy, its own setting (null = unset), source and the global default
 muse-cli doctor                                   # diagnose accounts/logins/browser/Bun as JSON (--no-probe: offline)
 muse mcp                                      # MCP server over stdio for coding agents (--demo: fake accounts; docs/MCP.md)
 muse orchestrate goal add --title T --objective O --orchestrator personal  # one account directs the others (docs/ORCHESTRATOR.md)
@@ -383,7 +385,15 @@ dependencies, which takes a few seconds once per release.
   (profiles holding the same account are deduped, known accounts get
   their cookies refreshed, nothing is deleted; `MUSE_CLI_AUTO_IMPORT=0`
   turns the startup scan off, and `muse-cli accounts sync-chrome` runs it
-  on demand). Manual sign-in (`accounts add --browser dedicated` /
+  on demand). Import probes the gateway, not just the session: a login
+  whose session verifies but whose gateway refuses (HTTP 400 — a stale
+  VM/token pairing after re-signing-in or a handoff) is reported with
+  the failing step and not marked imported, and re-signing-in in an
+  account's own profile updates that account even if its VM changed.
+  A gateway 400 at connect time clears the token cache and any stale
+  `vm_id` pin, rediscovers the VM, and retries once (the bridge also
+  re-reads the account's source Chrome profile once when the saved
+  cookie is stale) before reporting the account offline. Manual sign-in (`accounts add --browser dedicated` /
   `--browser default`) remains as a fallback. Each account
   keeps its own login, token cache, chats and last-open chat under
   `~/.config/muse-cli/accounts/<id>/` (the original login stays as the

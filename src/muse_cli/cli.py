@@ -56,7 +56,7 @@ def load_config(account=None):
     """
     import secrets
     requested = account or selected_account_id()
-    acct, _registry = account_store.get_account(CONFIG_DIR, requested)
+    acct, registry = account_store.get_account(CONFIG_DIR, requested)
     paths = account_store.account_paths(CONFIG_DIR, acct)
     cfg = {}
     if os.path.exists(paths["config_file"]):
@@ -68,6 +68,7 @@ def load_config(account=None):
     if "vm_id" not in cfg and os.environ.get("MUSE_VM_ID") \
             and (requested == acct["id"] or acct["id"] == "default"):
         cfg["vm_id"] = os.environ["MUSE_VM_ID"]
+        cfg["vm_id_pinned"] = True
     if "node_id" not in cfg:
         if os.environ.get("MUSE_NODE_ID") and acct["id"] == "default":
             cfg["node_id"] = os.environ["MUSE_NODE_ID"]
@@ -79,10 +80,92 @@ def load_config(account=None):
         with open(paths["config_file"], "w") as fh:
             json.dump(cfg, fh, indent=2)
     cfg.update(paths)
+    # Effective policy: the account's own, else the global default a
+    # newly imported account inherits. Source/set/default ride along so
+    # account rows can say where the policy came from.
+    default = registry.get("auto_approve_default") or "off"
+    policy, source = account_store.effective_auto_approve(acct, default)
     cfg.update({"account_id": acct["id"], "account_label": acct["label"],
                 "config_dir": CONFIG_DIR,
-                "auto_approve": acct.get("auto_approve") or "off"})
+                "auto_approve": policy,
+                "auto_approve_set": acct.get("auto_approve"),
+                "auto_approve_source": source,
+                "auto_approve_default": default})
     return cfg
+
+def _gateway_refused_message(cfg, status, vm_id=None):
+    """Human diagnosis for a refused gateway upgrade (400/401/403).
+
+    Distinguishes a missing/expired cookie from the case the user
+    actually hit: cookie still valid (expiry in 2027), session probe
+    fine, but the gateway refuses — a stale VM/token pairing or a VM
+    that is not ready after a handoff. Never a raw payload.
+    """
+    account_id = cfg.get("account_id", "default")
+    expires = account_store.cookie_expires_at(cfg.get("cookies_file") or "")
+    if expires and expires <= time.time():
+        return (f"muse.ai login for account '{account_id}' has expired; "
+                "sign in again in its Chrome profile, then rescan/import "
+                "that profile (login picker) or run "
+                f"`muse-cli accounts refresh {account_id}`.")
+    return (
+        f"Muse's gateway refused the connection for account "
+        f"'{account_id}' (HTTP {status}) even though the saved login "
+        "still looks valid. The session/token pairing is stale or the "
+        "account's VM is not ready yet. Next: rescan/import its Chrome "
+        "profile in the login picker, or open that profile and sign in "
+        f"again; `muse-cli accounts refresh {account_id}` re-reads the "
+        "profile login. If it persists, the VM may still be starting — "
+        "retry in a few minutes.")
+
+
+def _clear_vm_pin(cfg):
+    """Drop a stale vm_id pin from cfg and the account's config.json."""
+    cfg.pop("vm_id", None)
+    cfg.pop("vm_id_pinned", None)
+    path = cfg.get("config_file")
+    if not path or not os.path.exists(path):
+        return
+    try:
+        with open(path) as fh:
+            saved = json.load(fh)
+        if isinstance(saved, dict) and "vm_id" in saved:
+            saved.pop("vm_id", None)
+            with open(path, "w") as fh:
+                json.dump(saved, fh, indent=2)
+    except (OSError, ValueError):
+        pass
+
+
+def _fresh_gateway(cfg, cookies):
+    """Session rediscovery + fresh tokens + gateway, no caches.
+
+    The VM is always rediscovered from the cookie's own session
+    (unless MUSE_VM_ID pinned it): a vm_id left in config.json from a
+    previous login pairs the new cookie with the old account's VM and
+    the gateway answers HTTP 400.
+    """
+    info = fetch_session_info(cookies)
+    vm_id = info.get("vm_id") if isinstance(info, dict) else None
+    if cfg.get("vm_id_pinned") and cfg.get("vm_id"):
+        vm_id = cfg["vm_id"]
+    elif cfg.get("vm_id") and vm_id and cfg["vm_id"] != vm_id:
+        print(f"muse-cli: account '{cfg.get('account_id')}' login now "
+              "belongs to a different VM; dropping the stale vm_id pin",
+              file=sys.stderr)
+        _clear_vm_pin(cfg)
+    if not vm_id:
+        raise GatewayError(-1, {"error": "muse.ai did not return a "
+                                         "vm_id for this login"})
+    access_token = fetch_access_token(cookies)
+    hatch_token = fetch_hatch_token(cookies, access_token, vm_id)
+    gw = Gateway(cookies, vm_id=vm_id, access_token=access_token,
+                 hatch_token=hatch_token)
+    _save_tokens(cookies, {"vm_id": vm_id, "access_token": access_token,
+                           "hatch_token": hatch_token},
+                 cfg.get("tokens_file"))
+    return gw
+
 
 def connect(cfg):
     if not os.path.exists(cfg["cookies_file"]):
@@ -96,10 +179,17 @@ def connect(cfg):
     if not cookies.strip():
         raise AuthError(f"cookies file {cfg['cookies_file']} is empty; run "
                         f"`muse-cli accounts login {cfg.get('account_id', 'default')}`")
+    if "hatch_sess=" not in cookies:
+        raise AuthError(
+            f"saved login for account '{cfg.get('account_id', 'default')}' "
+            "has no hatch_sess cookie; sign in again in its Chrome "
+            "profile, then rescan/import that profile.")
     # Three HTTPS round trips (session, auth/check, hatch/token) are most of a
     # connect, about 2.3 s of 2.8 s, and their answers outlive one command.
-    # A stale cached token is refused fast (403 on the WebSocket upgrade).
-    # A timeout or a server outage won't be fixed by fetching fresh tokens.
+    # A stale cached token is refused fast (400/403 on the WebSocket
+    # upgrade): drop it and fall through to fresh tokens + VM
+    # rediscovery instead of reporting offline. A timeout or a server
+    # outage won't be fixed by fetching fresh tokens.
     cached = _cached_tokens(cookies, cfg.get("tokens_file"))
     if cached and cfg.get("vm_id") in (None, cached["vm_id"]):
         try:
@@ -116,29 +206,35 @@ def connect(cfg):
         except Exception:
             pass
         _drop_tokens(cfg.get("tokens_file"))
-    try:
-        vm_id = cfg.get("vm_id") or fetch_session_info(cookies)["vm_id"]
-        access_token = fetch_access_token(cookies)
-        hatch_token = fetch_hatch_token(cookies, access_token, vm_id)
-    except AuthError:
-        _note_account(cfg, "signed_out")
-        raise
-    except Exception:
-        # Network/gateway trouble is not a sign-out (connector rule).
-        _note_account(cfg, "unknown")
-        raise
-    try:
-        gw = Gateway(cookies, vm_id=vm_id, access_token=access_token, hatch_token=hatch_token)
-    except AuthError:
-        _note_account(cfg, "signed_out")
-        raise
-    except Exception:
-        _note_account(cfg, "unknown")
-        raise
-    _save_tokens(cookies, {"vm_id": vm_id, "access_token": access_token, "hatch_token": hatch_token},
-                 cfg.get("tokens_file"))
-    _note_account(cfg, "signed_in", vm_id)
-    return gw
+    last_error = None
+    for attempt in range(2):
+        try:
+            gw = _fresh_gateway(cfg, cookies)
+        except AuthError:
+            _note_account(cfg, "signed_out")
+            raise
+        except GatewayError as e:
+            last_error = e
+            if e.status in (400, 401, 403) and attempt == 0:
+                # One recovery pass: clear every cache that can pair
+                # this cookie with a stale VM/token, then rediscover.
+                _drop_tokens(cfg.get("tokens_file"))
+                if not cfg.get("vm_id_pinned"):
+                    _clear_vm_pin(cfg)
+                continue
+            _note_account(cfg, "unknown")
+            if e.status in (400, 401, 403):
+                raise GatewayError(e.status, {"error":
+                    _gateway_refused_message(cfg, e.status)}) from None
+            raise
+        except Exception:
+            # Network/gateway trouble is not a sign-out (connector rule).
+            _note_account(cfg, "unknown")
+            raise
+        _note_account(cfg, "signed_in", gw.vm_id)
+        return gw
+    _note_account(cfg, "unknown")
+    raise last_error
 
 
 def _note_account(cfg, status, vm_id=None):
@@ -554,13 +650,16 @@ def cmd_auth_profiles(_args):
     out(browsers.login_profiles())
 
 
-def _account_row(acct, active_id):
-    return account_store.public_account(CONFIG_DIR, acct, active_id)
+def _account_row(acct, active_id, default=None):
+    return account_store.public_account(CONFIG_DIR, acct, active_id,
+                                        default=default)
 
 
 def cmd_accounts_list(_args):
-    accounts, active = account_store.list_accounts(CONFIG_DIR)
-    out([_account_row(a, active) for a in accounts])
+    registry = account_store.load_registry(CONFIG_DIR)
+    out([_account_row(a, registry["active_account"],
+                      registry["auto_approve_default"])
+         for a in registry["accounts"]])
 
 
 def cmd_accounts_add(args):
@@ -647,6 +746,10 @@ def _check_account(acct):
            "identity_name": acct.get("identity_name"),
            "has_cookies": public["has_cookies"],
            "cookie_expires_at": public["cookie_expires_at"],
+           "auto_approve": public["auto_approve"],
+           "auto_approve_set": public["auto_approve_set"],
+           "auto_approve_source": public["auto_approve_source"],
+           "auto_approve_default": public["auto_approve_default"],
            "last_used_at": acct.get("last_used_at"),
            "last_checked_at": acct.get("last_checked_at"),
            "error": None}
@@ -699,8 +802,13 @@ def cmd_accounts_check(args):
 
 
 def _usage_row(acct):
+    public = _account_row(acct, acct["id"])
     row = {"id": acct["id"], "label": acct["label"],
-           "status": acct.get("status") or "unknown", "usage": None, "error": None}
+           "status": acct.get("status") or "unknown", "usage": None, "error": None,
+           "auto_approve": public["auto_approve"],
+           "auto_approve_set": public["auto_approve_set"],
+           "auto_approve_source": public["auto_approve_source"],
+           "auto_approve_default": public["auto_approve_default"]}
     cookies_file = account_store.account_paths(CONFIG_DIR, acct)["cookies_file"]
     if acct["id"] == "default" and COOKIES_FILE != os.path.join(CONFIG_DIR, "cookies.txt"):
         cookies_file = COOKIES_FILE
@@ -750,6 +858,51 @@ def cmd_accounts_rename(args):
 
 
 def cmd_accounts_auto_approve(args):
+    # --all sets every account plus the global default (the explicit
+    # "turn it on everywhere" command); --global sets only the default
+    # unset/new accounts inherit; a per-account policy of "default"
+    # clears that account back to inheriting it.
+    if getattr(args, "all_accounts", False):
+        policy = args.policy or args.id
+        if args.policy and args.id:
+            raise account_store.AccountError(
+                "--all takes only a policy, no account id")
+        if policy not in account_store.AUTO_APPROVE_POLICIES:
+            raise account_store.AccountError(
+                "--all policy must be one of "
+                + ", ".join(account_store.AUTO_APPROVE_POLICIES))
+        applied = account_store.set_auto_approve_all(CONFIG_DIR, policy)
+        registry = account_store.load_registry(CONFIG_DIR)
+        out({"auto_approve_default": policy,
+             "applied_account_ids": applied,
+             "accounts": [_account_row(a, registry["active_account"],
+                                       policy)
+                          for a in registry["accounts"]]})
+        return
+    if getattr(args, "global_default", False):
+        # `--global all` lands the policy in the id slot (id is the
+        # first positional); `--global` after it does the same.
+        policy = args.policy or args.id
+        if args.policy and args.id:
+            raise account_store.AccountError(
+                "--global takes only a policy, no account id")
+        if policy not in account_store.AUTO_APPROVE_POLICIES:
+            raise account_store.AccountError(
+                "--global policy must be one of "
+                + ", ".join(account_store.AUTO_APPROVE_POLICIES))
+        default = account_store.set_auto_approve_default(
+            CONFIG_DIR, policy)
+        registry = account_store.load_registry(CONFIG_DIR)
+        out({"auto_approve_default": default,
+             "accounts": [_account_row(a, registry["active_account"],
+                                       default)
+                          for a in registry["accounts"]]})
+        return
+    if not args.id or not args.policy:
+        raise account_store.AccountError(
+            "usage: accounts auto-approve <id> off|safe|all|default, or "
+            "accounts auto-approve --global off|safe|all, or "
+            "accounts auto-approve --all off|safe|all")
     acct = account_store.set_auto_approve(CONFIG_DIR, args.id, args.policy)
     out(_account_row(acct, account_store.list_accounts(CONFIG_DIR)[1]))
 
@@ -898,7 +1051,45 @@ def _session_identity(info):
 
 
 def _jar_header(jar):
-    return "; ".join(f"{c['name']}={c['value']}" for c in jar)
+    return "; ".join(f"{c['name']}={c['value']}"
+                     for c in account_store.dedupe_jar(jar))
+
+
+def _probe_gateway(jar, vm_id):
+    """Prove a login actually reaches its VM gateway, not just session.
+
+    /api/session succeeding is not enough: the failure users hit is a
+    valid-looking cookie whose gateway upgrade is refused (HTTP 400,
+    stale VM/token pairing or a VM not ready after handoff). Import
+    must learn that here, before reporting success. Raises with the
+    failing step named; cookie values never appear.
+    """
+    cookies = _jar_header(jar)
+    try:
+        access_token = fetch_access_token(cookies)
+    except Exception as e:
+        raise RuntimeError(f"auth/check probe failed: {e}") from None
+    try:
+        hatch_token = fetch_hatch_token(cookies, access_token, vm_id)
+    except Exception as e:
+        raise RuntimeError(f"hatch/token probe failed: {e}") from None
+    try:
+        gw = Gateway(cookies, vm_id=vm_id, access_token=access_token,
+                     hatch_token=hatch_token)
+    except GatewayError as e:
+        if e.status in (400, 401, 403):
+            raise RuntimeError(
+                f"gateway probe refused (HTTP {e.status}): the login "
+                "session is valid but its VM/token pairing was "
+                "refused — the VM may not be ready yet, or this "
+                "profile was signed in as a different account. "
+                "Sign in again in that profile and retry the import; "
+                "if it persists, retry in a few minutes.") from None
+        raise RuntimeError(f"gateway probe failed: {e}") from None
+    try:
+        gw.close()
+    except Exception:
+        pass
 
 
 def _login_source_meta(login):
@@ -1012,20 +1203,66 @@ def sync_chrome_accounts(dry_run=False):
                 account_store.mark_checked(CONFIG_DIR, acct["id"],
                                            status="signed_in", vm_id=vm_id)
 
+    # An account is also matched by its recorded source profile: when
+    # the user signs in again in that profile (possibly as an account
+    # whose VM changed after a handoff), that account slot gets the
+    # fresh login instead of a duplicate new account being created
+    # while the old row stays offline forever.
+    by_source = {(a.get("login_browser"), a.get("login_profile")): a
+                 for a in accounts
+                 if a.get("login_browser") and a.get("login_profile")}
+
+    def saved_sess(cookies_file):
+        try:
+            cookies = load_cookies(cookies_file)
+        except Exception:
+            return None
+        for part in cookies.split(";"):
+            name, _, value = part.strip().partition("=")
+            if name == "hatch_sess" and value:
+                return hashlib.sha256(value.encode()).hexdigest()
+        return None
+
     for login in by_vm.values():
         base = {**_login_source_meta(login), "vm_id": login["vm_id"],
                 "identity_name": login["identity_name"]}
-        acct = known.get(login["vm_id"])
+        acct = known.get(login["vm_id"]) or by_source.get(
+            (login["browser"], login["profile"]))
+        vm_changed = bool(acct is not None and acct.get("vm_id")
+                          and acct["vm_id"] != login["vm_id"])
         if acct is not None:
+            paths = account_store.account_paths(CONFIG_DIR, acct)
+            cookies_file = paths["cookies_file"]
+            if acct["id"] == "default" and COOKIES_FILE != os.path.join(
+                    CONFIG_DIR, "cookies.txt"):
+                cookies_file = COOKIES_FILE
             if not dry_run:
-                paths = account_store.account_paths(CONFIG_DIR, acct)
-                cookies_file = paths["cookies_file"]
-                if acct["id"] == "default" and COOKIES_FILE != os.path.join(
-                        CONFIG_DIR, "cookies.txt"):
-                    cookies_file = COOKIES_FILE
+                # Probe the gateway with the fresh jar before writing
+                # anything: a login whose session verifies but whose
+                # gateway refuses (HTTP 400) must not be reported as
+                # imported/signed_in, and the previous jar stays put.
+                # An unchanged cookie on a signed-in account needs no
+                # re-probe on every rescan.
+                fresh = next((c["value"] for c in
+                              account_store.dedupe_jar(login["jar"])
+                              if c["name"] == "hatch_sess"), None)
+                unchanged = fresh and saved_sess(cookies_file) == \
+                    hashlib.sha256(fresh.encode()).hexdigest() \
+                    and acct.get("status") == "signed_in" \
+                    and not vm_changed
+                if not unchanged:
+                    try:
+                        _probe_gateway(login["jar"], login["vm_id"])
+                    except Exception as e:
+                        summary["skipped"].append(
+                            {**base, "id": acct["id"],
+                             "label": acct["label"],
+                             "reason": f"import not applied: {e}"})
+                        continue
                 account_store.write_cookie_jar(cookies_file, login["jar"])
                 usage_store.clear_usage_cache(acct["id"])
                 _drop_tokens(paths["tokens_file"])
+                _clear_vm_pin({"config_file": paths["config_file"]})
                 account_store.mark_checked(
                     CONFIG_DIR, acct["id"], status="signed_in",
                     vm_id=login["vm_id"],
@@ -1035,7 +1272,9 @@ def sync_chrome_accounts(dry_run=False):
                 # the profile to sign in again.
                 _record_login_source(acct["id"], login)
             summary["updated"].append(
-                {**base, "id": acct["id"], "label": acct["label"]})
+                {**base, "id": acct["id"], "label": acct["label"],
+                 "gateway_ok": True, "vm_changed": vm_changed})
+            known[login["vm_id"]] = acct
             continue
         # A real profile display name ("Trading VN") beats the directory
         # ("Chrome Profile 3", which the account list truncates); the
@@ -1048,6 +1287,13 @@ def sync_chrome_accounts(dry_run=False):
         if dry_run:
             summary["imported"].append({**base, "id": None, "label": label})
             continue
+        try:
+            _probe_gateway(login["jar"], login["vm_id"])
+        except Exception as e:
+            summary["skipped"].append(
+                {**base, "label": label,
+                 "reason": f"import not applied: {e}"})
+            continue
         acct = account_store.add_account(CONFIG_DIR, label)
         paths = account_store.account_paths(CONFIG_DIR, acct)
         account_store.write_cookie_jar(paths["cookies_file"], login["jar"])
@@ -1059,7 +1305,8 @@ def sync_chrome_accounts(dry_run=False):
         _record_login_source(acct["id"], login)
         known[login["vm_id"]] = acct
         summary["imported"].append(
-            {**base, "id": acct["id"], "label": acct["label"]})
+            {**base, "id": acct["id"], "label": acct["label"],
+             "gateway_ok": True})
     return summary
 
 
@@ -1146,6 +1393,7 @@ def cmd_doctor(args):
                        f"{dedicated['error']}"})
     serious = [p for p in problems if p["severity"] == "error"]
     out({"ok": not serious, "accounts": rows, "bun": bun,
+         "auto_approve_default": account_store.auto_approve_default(CONFIG_DIR),
          "dedicated_browser": dedicated, "problems": problems})
     if serious:
         sys.exit(1)
@@ -1181,7 +1429,11 @@ def cmd_status(args):
         ident = gw.call_json("identity")
         out({"account_id": cfg["account_id"], "account_label": cfg["account_label"],
              "vm_id": gw.vm_id, "sessions": len(sess.get("sessions", [])),
-             "unread": unread, "identity": ident})
+             "unread": unread, "identity": ident,
+             "auto_approve": cfg.get("auto_approve") or "off",
+             "auto_approve_set": cfg.get("auto_approve_set"),
+             "auto_approve_source": cfg.get("auto_approve_source"),
+             "auto_approve_default": cfg.get("auto_approve_default")})
     finally:
         gw.close()
 
@@ -2922,11 +3174,24 @@ def build_parser():
     p = a.add_parser("rename", help="rename an account")
     p.add_argument("id"); p.add_argument("label"); p.set_defaults(fn=cmd_accounts_rename)
     p = a.add_parser("auto-approve",
-                     help="opt-in approval automation for an account: off "
-                          "(default), safe (read-only cards), all (everything "
-                          "except money/delete/send/credentials/destructive)")
-    p.add_argument("id")
-    p.add_argument("policy", choices=list(account_store.AUTO_APPROVE_POLICIES))
+                     help="opt-in approval automation: off, safe (read-only "
+                          "cards), all (everything except money/delete/send/"
+                          "credentials/destructive), or default (inherit the "
+                          "global default); --global sets that default for "
+                          "unset and newly imported accounts")
+    p.add_argument("id", nargs="?", default=None,
+                   help="account id (omit with --global)")
+    p.add_argument("policy", nargs="?", default=None,
+                   choices=[*account_store.AUTO_APPROVE_POLICIES, "default"])
+    p.add_argument("--global", dest="global_default", action="store_true",
+                   help="set the global default policy instead of one "
+                        "account's (accounts with their own policy, "
+                        "including an explicit off, are untouched)")
+    p.add_argument("--all", "--all-accounts", dest="all_accounts",
+                   action="store_true",
+                   help="set every account's policy and the global "
+                        "default at once (explicit opt-in for all "
+                        "current and future accounts)")
     p.set_defaults(fn=cmd_accounts_auto_approve)
     p = a.add_parser("remove", help="remove an account from the registry")
     p.add_argument("id")

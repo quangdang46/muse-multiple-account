@@ -251,12 +251,44 @@ class TokenCacheTest(unittest.TestCase):
 
     def test_pinned_vm_id_skips_a_cache_for_another_vm(self):
         self.connect(MagicMock())
-        cfg = dict(self.cfg, vm_id="other-vm")
+        cfg = dict(self.cfg, vm_id="other-vm", vm_id_pinned=True)
         with patch.object(cli, "Gateway", MagicMock()) as gateway:
             cli.connect(cfg)
-        self.assertEqual(len(self.fetches), 5)
+        self.assertEqual(len(self.fetches), 6)
         gateway.assert_called_with("hatch_sess=secret; datr=x", vm_id="other-vm",
                                    access_token="at", hatch_token="ht")
+
+
+    def test_stale_vm_pin_is_rediscovered_from_session(self):
+        # Cookie re-login/handoff: config.json still pins the old VM.
+        # The session's VM wins and the stale pin is dropped, instead
+        # of pairing the new cookie with the old VM (gateway 400).
+        cfg = dict(self.cfg, vm_id="old-vm", account_id="rg")
+        with patch.object(cli, "Gateway", MagicMock()) as gateway:
+            cli.connect(cfg)
+        gateway.assert_called_with("hatch_sess=secret; datr=x", vm_id="vm1",
+                                   access_token="at", hatch_token="ht")
+        self.assertNotIn("vm_id", cfg)
+
+    def test_gateway_400_recovers_once_with_fresh_tokens(self):
+        from muse_cli.gateway import GatewayError
+        refused = GatewayError(400, {"error": "refused"})
+        gateway = MagicMock(side_effect=[refused, MagicMock()])
+        gw = self.connect(gateway)
+        self.assertIsNotNone(gw)
+        self.assertEqual(gateway.call_count, 2)
+        # Session/access/hatch fetched twice: caches cleared between.
+        self.assertEqual(len(self.fetches), 6)
+
+    def test_gateway_400_persistent_is_human_and_clean(self):
+        from muse_cli.gateway import GatewayError
+        refused = GatewayError(400, {"error": "raw-secret-payload"})
+        with self.assertRaises(GatewayError) as cm:
+            self.connect(MagicMock(side_effect=[refused, refused]))
+        message = cm.exception.payload["error"]
+        self.assertIn("HTTP 400", message)
+        self.assertIn("rescan/import", message)
+        self.assertNotIn("raw-secret-payload", message)
 
 
 @unittest.skipIf(os.name == "nt", "a closed pipe is not a BrokenPipeError on Windows")

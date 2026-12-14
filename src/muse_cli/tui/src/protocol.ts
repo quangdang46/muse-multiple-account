@@ -73,11 +73,29 @@ export type Account = {
   activity_label?: string
   pending_approvals?: number
   active?: boolean
-  auto_approve?: "off" | "safe" | "all"
+  /** Per-account policy; "inherit" (or absent) takes the global default. */
+  auto_approve?: "off" | "safe" | "all" | "inherit" | string | null
+  auto_approve_policy?: "off" | "safe" | "all" | string | null
+  /** The account's own setting (null = unset, inherits the default). */
+  auto_approve_set?: "off" | "safe" | "all" | string | null
+  /** "account" (own setting) | "global_default" (inherited). */
+  auto_approve_source?: string | null
+  auto_approve_effective?: "off" | "safe" | "all" | string | null
+  /** Global default, when the bridge sends it on the row (any name). */
+  auto_approve_default?: "off" | "safe" | "all" | string | null
+  auto_approve_global?: "off" | "safe" | "all" | string | null
+  global_auto_approve?: "off" | "safe" | "all" | string | null
+  default_auto_approve?: "off" | "safe" | "all" | string | null
   /** Short @mention alias ("wrk"); absent on older bridges — derive one. */
   alias?: string | null
   usage?: AccountUsage | null
   usage_error?: string | null
+  /** Backend error detail for offline/usage, when it sends structured fields. */
+  connection_error?: string | null
+  error_code?: string | null
+  error_status?: number | null
+  usage_error_code?: string | null
+  usage_error_status?: number | null
 }
 
 /** One account a Chrome-profile scan imported or refreshed (bridge shape). */
@@ -215,8 +233,18 @@ export type ApprovalDetail = { label: string; value: string }
 export type Approval = {
   account_id?: string
   account_label?: string
-  /** Why auto-approve did not decide this card (never-list, policy off…). */
+  /** Why auto-approve did not decide this card (never-list, policy off…).
+   *  Any of these names may carry it, depending on bridge build. */
+  auto_approve_reason?: string | null
   auto_approve_blocked_reason?: string | null
+  auto_approve_blocked_code?: string | null
+  auto_approve_blocked?: string | { code?: string | null; reason?: string | null } | null
+  auto_approve_policy?: "off" | "safe" | "all" | string | null
+  auto_approve_source?: string | null
+  auto_approve_default?: "off" | "safe" | "all" | string | null
+  auto_approve_code?: string | null
+  auto_approve_risk?: string | null
+  risk?: string | null
   /** Needs-You code ("n1") when the bridge assigns one to approvals too. */
   code?: string | null
   id: string
@@ -326,7 +354,11 @@ export type OrchInboxItem = {
   title?: string | null
   /** Long-form detail for the Needs-You detail view; `text` is the summary. */
   detail?: string | null
+  auto_approve_reason?: string | null
   auto_approve_blocked_reason?: string | null
+  auto_approve_blocked_code?: string | null
+  auto_approve_policy?: "off" | "safe" | "all" | string | null
+  auto_approve_risk?: string | null
   goal_id?: string | null
   task_id?: string | null
   account_id?: string | null
@@ -341,6 +373,11 @@ export type OrchestratorBoard = {
   orchestrator_session_id?: string | null
   /** account_id → @alias, when aliases live on the board not the rows. */
   account_aliases?: Record<string, string> | null
+  /** Global auto-approve default, when the bridge sends one. */
+  auto_approve_default?: "off" | "safe" | "all" | string | null
+  auto_approve_global?: "off" | "safe" | "all" | string | null
+  global_auto_approve?: "off" | "safe" | "all" | string | null
+  default_auto_approve?: "off" | "safe" | "all" | string | null
   goals: OrchGoal[]
   tasks: OrchTask[]
   inbox: OrchInboxItem[]
@@ -490,7 +527,7 @@ export type Events = {
   thinking: { account_id?: string; session_id: string | null; since_ms: number }
   idle: { account_id?: string; session_id: string | null; replied: boolean }
   unread: { account_id?: string; [key: string]: unknown }
-  approvals: { account_id?: string; pending: Approval[] }
+  approvals: { account_id?: string; pending: Approval[]; auto_approve_default?: string | null; auto_approve_global?: string | null; global_auto_approve?: string | null }
   /** Authoritative per-account working/status snapshot from the bridge. */
   account_status: {
     account_id: string
@@ -506,7 +543,7 @@ export type Events = {
     unread?: number
     status_seq?: number
   }
-  auto_approved: { account_id?: string; id: string; action?: string; title?: string; risk?: string; policy?: string }
+  auto_approved: { account_id?: string; id: string; action?: string; title?: string; risk?: string; policy?: string; revision?: number | null; auto_approve_reason?: string | null; reason?: string | null }
   dictation: { account_id?: string; recording_id: string } & (
     | { state: "installing" }
     | { state: "recording" }
@@ -519,20 +556,23 @@ export type Events = {
     | { state: "error"; message: string; kind?: "auth" }
   )
   log: { account_id?: string; level: string; text: string }
-  accounts_updated: { accounts?: Account[]; active_account_id?: string; summary?: ChromeSyncSummary }
+  accounts_updated: { accounts?: Account[]; active_account_id?: string; summary?: ChromeSyncSummary; auto_approve_default?: string | null; auto_approve_global?: string | null; global_auto_approve?: string | null }
   exit: { code: number | null; reason: string }
 }
 
 type A = { account_id?: string }
 
 export type Methods = {
-  connect: [A, { account_id?: string; account_label?: string; vm_id?: string; chat: Chat; identity?: any; accounts?: Account[]; active_account_id?: string; auth_error?: string; connection_error?: string; version?: string; bridge_path?: string }]
-  accounts: [{}, { accounts: Account[]; active_account_id: string }]
+  connect: [A, { account_id?: string; account_label?: string; vm_id?: string; chat: Chat; identity?: any; accounts?: Account[]; active_account_id?: string; auth_error?: string; connection_error?: string; version?: string; bridge_path?: string; auto_approve_default?: string | null; auto_approve_global?: string | null; global_auto_approve?: string | null }]
+  accounts: [{}, { accounts: Account[]; active_account_id: string; auto_approve_default?: string | null; auto_approve_global?: string | null; global_auto_approve?: string | null }]
   account_check: [A, { id: string; label: string; status: string; vm_id?: string | null; identity?: any; error?: string | null; accounts?: Account[]; active_account_id?: string }]
   account_add: [{ label: string }, { account: Account; accounts: Account[]; active_account_id: string }]
   account_rename: [{ account_id: string; label: string }, { accounts: Account[]; active_account_id: string }]
   account_remove: [{ account_id: string; purge?: boolean }, { accounts: Account[]; active_account_id: string }]
-  account_auto_approve: [{ account_id: string; policy: "off" | "safe" | "all" }, { accounts: Account[]; active_account_id: string }]
+  account_auto_approve: [
+    { account_id?: string; policy: "off" | "safe" | "all" | "default"; global?: boolean; all_accounts?: boolean; scope?: string },
+    { accounts: Account[]; active_account_id: string; auto_approve_default?: string | null; auto_approve_global?: string | null; global_auto_approve?: string | null; applied_account_ids?: string[] },
+  ]
   account_usage: [A, { account_id: string; label: string; usage: AccountUsage | null; error: string | null }]
   accounts_sync_chrome: [{}, { accounts: Account[]; active_account_id?: string; summary: ChromeSyncSummary }]
   login_profiles: [A, { profiles: LoginProfile[] }]
@@ -562,12 +602,12 @@ export type Methods = {
   files: [A & { limit?: number }, { files: ChatFile[] }]
   download: [A & { path: string; dir?: string }, { rows: { path: string; file?: string; bytes?: number; error?: string; skipped?: string }[] }]
   image_preview: [A & { path: string }, { data: string; mime: string; bytes: number }]
-  orchestrate_board: [{}, { board: OrchestratorBoard; accounts: Account[] }]
+  orchestrate_board: [{}, { board: OrchestratorBoard; accounts: Account[]; auto_approve_default?: string | null; auto_approve_global?: string | null; global_auto_approve?: string | null }]
   orchestrate_action: [OrchActionParams, { ok: boolean; board: OrchestratorBoard }]
-  orchestrate_chat: [{}, { board: OrchestratorBoard; accounts: Account[]; chat: OrchChat }]
+  orchestrate_chat: [{}, { board: OrchestratorBoard; accounts: Account[]; chat: OrchChat; auto_approve_default?: string | null; auto_approve_global?: string | null; global_auto_approve?: string | null }]
   orchestrate_chat_send: [{ text: string }, { ok: boolean; baseline: number; session_id: string | null; account_id: string | null; board: OrchestratorBoard }]
   orchestrate_detail: [{ kind: "goal" | "task" | "worker"; id: string }, { board: OrchestratorBoard; accounts: Account[]; detail: OrchDetail }]
-  approvals: [A, { pending: Approval[] }]
+  approvals: [A, { pending: Approval[]; auto_approve_default?: string | null; auto_approve_global?: string | null; global_auto_approve?: string | null }]
   approval_decide: [A & { id: string; decision: string; revision?: number | null; scope?: string | null }, { ok: boolean }]
   dictation_start: [A & { recording_id: string }, { starting: boolean }]
   dictation_stop: [A & { recording_id: string; cancel?: boolean }, { stopping: boolean }]

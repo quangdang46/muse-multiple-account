@@ -515,7 +515,7 @@ export function App() {
       if (row.kind === "task") return ctl.openOrchDetail("task", row.task.id), true
       if (row.kind === "worker") return ctl.openOrchDetail("worker", row.account.id), true
       if (row.kind === "approval")
-        return store.set({ orchNeedsDetail: { kind: "approval", id: row.approval.id, account_id: row.approval.account_id } }), true
+        return void ctl.openNeedsApproval(row.approval), true
       return store.set({ orchNeedsDetail: { kind: "inbox", id: row.item.id, account_id: row.item.account_id ?? undefined } }), true
     }
     if (name === "p" && row.kind === "goal") return orchEnter(ctl, row), true
@@ -630,7 +630,9 @@ export function App() {
       return
     }
     if (name === "f1") return done(), ctl.setOverlay({ kind: "help" })
-    if (name === "f2" && s.approvals.length) return done(), ctl.setOverlay({ kind: "approvals" })
+    // F2 refreshes first: the backend re-judges auto-approve for every
+    // account with a card before the picker shows anything manual.
+    if (name === "f2" && s.approvals.length) return done(), void ctl.openApprovals()
     // The orchestrator composer and its inline detail forms own the
     // keyboard (Tab/Esc/slash menu/fields); globals above still apply.
     // The Needs-You reply box owns it too (Esc there backs out).

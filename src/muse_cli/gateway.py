@@ -50,6 +50,17 @@ with open(os.path.join(_HERE, "routes.json")) as fh:
 
 SERVICE_IDS = {"daemon": 0, "sentinel": 1, "vault": 2, "authd": 3, "ssh_access": 4, "yolk": 5}
 DEFAULT_TIMEOUT = 30
+# One Noise transport message holds at most 65535 plaintext bytes
+# (noiseprotocol raises NoiseInvalidMessage past that). A request bigger
+# than that -- a pasted screenshot's base64 easily is -- is split across
+# NoiseTransportFrames sharing a chunk_id, the same framing the server
+# uses for big replies (see _read_frame); the peer joins the payloads
+# before parsing the ServiceRequest. The 64-byte reserve covers the
+# frame's protobuf overhead (chunk_id/index/total tags and varints plus
+# the payload length prefix) at any chunk count, so every serialized
+# frame stays under the limit.
+NOISE_MAX_PLAINTEXT = 65535
+_TRANSPORT_CHUNK_BYTES = NOISE_MAX_PLAINTEXT - 64
 HATCH_APP_ID = "hatch-web"
 
 
@@ -354,12 +365,23 @@ class Gateway:
     # -- low-level framing -------------------------------------------------
     def _send_envelope(self, service_id, frame_bytes):
         outer = ServiceRequest(service=service_id, payload=frame_bytes)
+        payload = outer.SerializeToString()
         chunk_id = struct.unpack("<q", os.urandom(8))[0]
-        fr = NoiseTransportFrame(chunk_id=chunk_id, chunk_index=0, total_chunks=1,
-                                 payload=outer.SerializeToString())
+        parts = [payload[i:i + _TRANSPORT_CHUNK_BYTES]
+                 for i in range(0, len(payload), _TRANSPORT_CHUNK_BYTES)] or [b""]
+        frames = [NoiseTransportFrame(chunk_id=chunk_id, chunk_index=i,
+                                      total_chunks=len(parts), payload=part)
+                  .SerializeToString()
+                  for i, part in enumerate(parts)]
+        # The whole message goes out under one lock hold: chunks of two
+        # requests never interleave on the wire, and Noise encrypt state
+        # stays serialized. A failure part-way is a dead wire like any
+        # other send failure -- callers already treat a chat.stream send
+        # as ambiguous and check history before resending.
         with self._send_lock:
             try:
-                self.ws.send_bytes(bytes(self.noise.encrypt(fr.SerializeToString())))
+                for fr in frames:
+                    self.ws.send_bytes(bytes(self.noise.encrypt(fr)))
             except CurlError:
                 self.dead = True
                 raise TransientError() from None

@@ -1,7 +1,12 @@
 import { ATTACH_MAX_COUNT, attachmentFromBytes, imagePathFromPaste, mimeFromName, type Attachment } from "./attach"
+import {
+  accountAutoApprove, approvalAutoApproveReason, autoApproveStatusSummary,
+  autoApproveStatusText, autoApprovedToastText, globalAutoApprovePolicy,
+  isAutoApprovedLog, type AutoApprovePolicy,
+} from "./auto-approve"
 import { Bridge, BridgeError } from "./bridge"
 import { readClipboardImage } from "./clipboard"
-import { accountUsagePercent, sortTasks, usageDetail } from "./format"
+import { accountUsageError, accountUsagePercent, sortTasks, usageDetail } from "./format"
 import {
   accountAlias, accountLoginProfile, loginProfileView, mentionCandidates, parseAliasArg, parseGoalArg,
   parseNeedsReply, type Mention,
@@ -21,6 +26,9 @@ export function sameApprovalOption(a: ApprovalOption, b: ApprovalOption) {
 
 function sameApproval(a: Approval, b: Approval) {
   return a.id === b.id && a.revision === b.revision && a.session_id === b.session_id &&
+    a.auto_approve_reason === b.auto_approve_reason &&
+    a.auto_approve_blocked_reason === b.auto_approve_blocked_reason &&
+    a.auto_approve_policy === b.auto_approve_policy &&
     a.title === b.title && a.action === b.action && a.summary === b.summary && a.expires_at_ms === b.expires_at_ms &&
     a.details.length === b.details.length &&
     a.details.every((d, i) => d.label === b.details[i]?.label && d.value === b.details[i]?.value) &&
@@ -176,6 +184,17 @@ export class Controller {
    *  while the bridge was still creating the account. Tests shrink this. */
   accountTimeoutMs = 120_000
   onQuit: () => void = () => {}
+  /** Approval keys decided this run (auto or manual) with when, so a
+   *  stale pending list cannot resurrect the card. Mirrored into the
+   *  store for needs-you inbox filtering. */
+  private decidedAt = new Map<string, number>()
+  /** In-flight approvals refresh, shared by F2 / needs-you / auto-open. */
+  private approvalsRefresh: Promise<boolean> | null = null
+  /** Coalesced auto-approved toast: bursts update one toast with a count. */
+  private autoToast: { id: number; count: number; at: number; accountId: string } | null = null
+  private toastTimers = new Map<number, ReturnType<typeof setTimeout>>()
+  /** Last auto-approved log line toasted without a structured event. */
+  private lastAutoLog = { text: "", at: 0 }
 
   /** Every request is scoped to the focused account unless told otherwise. */
   request<M extends keyof Methods>(method: M, params?: Methods[M][0], timeoutMs?: number): Promise<Methods[M][1]> {
@@ -197,7 +216,23 @@ export class Controller {
     }))
   }
 
-  private setAccounts(accounts: Account[] | undefined, activeId?: string) {
+  /** Learn the global auto-approve default from any payload that
+   *  carries one (accounts/connect/board responses, account rows,
+   *  events). Absent field keeps the last known value. */
+  noteAutoApproveGlobal(source: unknown) {
+    const policy = globalAutoApprovePolicy(source) ??
+      (Array.isArray(source)
+        ? source.map((a) => globalAutoApprovePolicy(a)).find(Boolean)
+        : undefined)
+    if (policy && policy !== this.s.autoApproveGlobal)
+      this.store.set({ autoApproveGlobal: policy })
+    return policy
+  }
+
+  private setAccounts(accounts: Account[] | undefined, activeId?: string, source?: unknown) {
+    // Row defaults first, payload top-level last: it is the fresher word.
+    this.noteAutoApproveGlobal(accounts)
+    this.noteAutoApproveGlobal(source)
     if (!accounts?.length) return
     this.store.set((s) => ({
       accounts: accounts.map((a) => {
@@ -534,17 +569,29 @@ export class Controller {
         if (changed && this.s.phase === "ready") this.refreshSessions()
       }),
       b.on("approvals", (d) => {
+        this.noteAutoApproveGlobal(d)
         const pending = Array.isArray(d.pending) ? d.pending : []
         const accountId = d.account_id ?? this.s.activeAccountId
-        const before = this.s.approvals.filter((a) => (a.account_id ?? this.s.activeAccountId) === accountId).length
-        this.patchApprovals(accountId, pending.length)
+        const beforeRows = this.s.approvals.filter((a) => (a.account_id ?? this.s.activeAccountId) === accountId)
+        const live = pending.filter((a) => !this.isDecided(accountId, a.id))
+        this.patchApprovals(accountId, live.length)
         // Approvals aggregate across accounts; only the focused account
-        // pops the picker, background ones badge + toast.
+        // pops the picker, background ones badge + toast with the reason
+        // auto-approve did not decide it.
         this.applyApprovals(pending, accountId, this.isFocused(accountId))
-        if (!this.isFocused(accountId) && pending.length > before) {
-          this.toast(`${this.accountLabel(accountId)} needs approval`, "info")
+        if (!this.isFocused(accountId) && live.length > beforeRows.length) {
+          const first = live.find((a) => !beforeRows.some((x) => x.id === a.id)) ?? live[0]
+          const reason = first
+            ? approvalAutoApproveReason(
+                { ...first, account_id: accountId, account_label: this.accountLabel(accountId) },
+                this.accountRow(accountId), this.s.autoApproveGlobal)
+            : ""
+          this.toast(
+            `${this.accountLabel(accountId)} needs approval (F2)${reason ? ` — Không tự duyệt: ${reason}` : ""}`,
+            "info")
         }
       }),
+      b.on("auto_approved", (d) => this.onAutoApproved(d)),
       b.on("account_status", (d) => this.applyAccountStatus(d)),
       b.on("voice_call", (d) => this.onVoiceCall(d)),
       b.on("log", (d) => {
@@ -552,6 +599,18 @@ export class Controller {
         // Connect prompt; row.has_cookies can be stale/unknown when this
         // arrives, so suppress by message, not by row state.
         if (/no cookies at /i.test(d.text)) return
+        // The bridge emits auto_approved + a log line per auto-decision.
+        // The structured event owns the toast (and removes the card);
+        // the log twin must not toast a second time. A log with no
+        // event (older bridge) still toasts, deduped.
+        if (isAutoApprovedLog(d.text)) {
+          const now = Date.now()
+          if (this.autoToast && now - this.autoToast.at < 5_000) return
+          if (d.text === this.lastAutoLog.text && now - this.lastAutoLog.at < 5_000) return
+          this.lastAutoLog = { text: d.text, at: now }
+          this.toast(`✓ ${d.text}`, "success")
+          return
+        }
         this.toast(
           this.isFocused(d.account_id) ? d.text : `${this.accountLabel(d.account_id)}: ${d.text}`,
           d.level === "error" ? "error" : "info")
@@ -560,8 +619,8 @@ export class Controller {
         // Background auto-import finished in the bridge. Refresh the list;
         // when our own sync request is in flight its response toasts, so
         // don't double-report the same import.
-        if (d.accounts?.length) this.setAccounts(d.accounts)
-        else void this.refreshAccounts()
+        if (d.accounts?.length) this.setAccounts(d.accounts, undefined, d)
+        else { this.noteAutoApproveGlobal(d); void this.refreshAccounts() }
         const sum = d.summary
         if (!this.syncPromise && sum && (chromeSyncCount(sum.imported) > 0 || chromeSyncCount(sum.updated) > 0)) {
           this.toast(chromeSyncText(sum), "success")
@@ -616,14 +675,34 @@ export class Controller {
     if (Object.keys(patch).length) this.store.set(patch)
   }
 
-  toast(text: string, level: Toast["level"] = "info") {
+  toast(text: string, level: Toast["level"] = "info"): number {
     // A never-connected account's "no cookies … run accounts login" error
     // can arrive via log events, connection details, or request failures;
     // its Connect/Rescan notice already covers it, so never toast it.
-    if (/no cookies|accounts login/i.test(text)) return
+    if (/no cookies|accounts login/i.test(text)) return -1
     const id = this.toastId++
     this.store.set((s) => ({ toasts: [...s.toasts.slice(-3), { id, text, level, at: Date.now() }] }))
-    setTimeout(() => this.store.set((s) => ({ toasts: s.toasts.filter((t) => t.id !== id) })), level === "error" ? 6000 : 3500)
+    this.armToastTimer(id, level)
+    return id
+  }
+
+  private armToastTimer(id: number, level: Toast["level"]) {
+    clearTimeout(this.toastTimers.get(id))
+    this.toastTimers.set(id, setTimeout(() => {
+      this.toastTimers.delete(id)
+      if (this.autoToast?.id === id) this.autoToast = null
+      this.store.set((s) => ({ toasts: s.toasts.filter((t) => t.id !== id) }))
+    }, level === "error" ? 6000 : 4500))
+  }
+
+  /** Rewrite a live toast in place (auto-approve bursts) and re-arm it. */
+  private updateToast(id: number, text: string, level: Toast["level"] = "success") {
+    if (!this.s.toasts.some((t) => t.id === id)) return this.toast(text, level)
+    this.store.set((s) => ({
+      toasts: s.toasts.map((t) => (t.id === id ? { ...t, text, level, at: Date.now() } : t)),
+    }))
+    this.armToastTimer(id, level)
+    return id
   }
 
   async boot(accountId?: string) {
@@ -633,7 +712,7 @@ export class Controller {
         { account_id: accountId ?? (this.s.activeAccountId || undefined) }, 90_000)
       this.noteBuild(res)
       const active = res.active_account_id ?? res.account_id ?? accountId ?? this.s.activeAccountId
-      this.setAccounts(res.accounts, active)
+      this.setAccounts(res.accounts, active, res)
       this.store.set({
         activeAccountId: active, vmId: res.vm_id ?? "", identity: res.identity ?? null,
         phaseDetail: "Opening your chat",
@@ -666,7 +745,7 @@ export class Controller {
   async refreshAccounts() {
     try {
       const res = await this.bridge.request("accounts", {}, this.accountTimeoutMs)
-      this.setAccounts(res.accounts)
+      this.setAccounts(res.accounts, undefined, res)
     } catch {
       // Badges are best-effort; events keep them current.
     }
@@ -743,7 +822,7 @@ export class Controller {
     }
     await this.refreshUsage([id])
     const after = this.s.accounts.find((a) => a.id === id)
-    if (after?.usage_error) this.toast(`Quota refresh failed: ${after.usage_error}`, "error")
+    if (after?.usage_error) this.toast(accountUsageError(after), "error")
     else this.toast("Quota updated", "success")
   }
 
@@ -861,26 +940,45 @@ export class Controller {
     return `@${accountAlias(a, this.s.orchestrator.data)} ${a.label}`
   }
 
-  /** Parse `/auto-approve [policy] [account]` in either order. The policy
-   *  is only the first or last token, never stripped from inside a label,
-   *  so labels containing off/safe/all ("All Trading") still resolve; a
-   *  split whose remainder names a real account wins. */
-  parseAutoApprove(arg: string): { policy?: "off" | "safe" | "all"; target?: Account; named?: string } {
+  /** Parse `/auto-approve [policy] [account|global|--all-accounts]`.
+   *  The policy is only the first or last token, never stripped from
+   *  inside a label, so labels containing off/safe/all ("All Trading")
+   *  still resolve; a split whose remainder names a real account wins.
+   *  `global` (also `all-accounts`/`everyone`) means every account —
+   *  unless an account is literally named that, which wins. No policy
+   *  (bare command, bare account, bare global) means "show status". */
+  parseAutoApprove(arg: string): {
+    policy?: AutoApprovePolicy; target?: Account; named?: string; global?: boolean; status?: boolean
+  } {
     const clean = arg.trim().replace(/\s+/g, " ")
     // The slash menu shows "[off|safe|all]" as a hint; typing it literally
     // means "no policy chosen yet", not an account named that.
     if (!clean || /^\[?<?off\|safe\|all>?\]?$/i.test(clean)) {
-      return { target: this.findAccount("") }
+      return { target: this.findAccount(""), status: true }
+    }
+    // `--all-accounts` (also `--all`/`--global`) anywhere in the line
+    // means every account: "/auto-approve all --all-accounts".
+    const flagParts = clean.split(" ")
+    const isAllFlag = (x: string) =>
+      ["--all-accounts", "--all_accounts", "--all", "--global"].includes(x.toLowerCase())
+    if (flagParts.some(isAllFlag)) {
+      const rest = flagParts.filter((x) => !isAllFlag(x)).join(" ")
+      const policy = ["off", "safe", "all"].includes(rest.toLowerCase())
+        ? rest.toLowerCase() as AutoApprovePolicy : undefined
+      return policy ? { policy, global: true } : { global: true, status: true }
     }
     const parts = clean.split(" ")
-    const asPolicy = (x: string) => {
+    const asPolicy = (x: string): AutoApprovePolicy | undefined => {
       const p = x.toLowerCase().replace(/[.,]$/, "")
       return p === "off" || p === "safe" || p === "all" ? p : undefined
     }
+    const isGlobal = (x: string) =>
+      ["global", "all-accounts", "all_accounts", "--all-accounts", "everyone", "*"].includes(x.toLowerCase())
     if (parts.length === 1) {
       const policy = asPolicy(parts[0]!)
       if (policy) return { policy, target: this.findAccount("") }
-      return { target: this.findAccount(clean), named: clean }
+      if (isGlobal(parts[0]!) && !this.findAccount(clean)) return { global: true, status: true }
+      return { target: this.findAccount(clean), named: clean, status: true }
     }
     const first = asPolicy(parts[0]!)
     const last = asPolicy(parts[parts.length - 1]!)
@@ -888,30 +986,60 @@ export class Controller {
     const lastRest = parts.slice(0, -1).join(" ")
     if (first && this.findAccount(firstRest)) return { policy: first, target: this.findAccount(firstRest) }
     if (last && this.findAccount(lastRest)) return { policy: last, target: this.findAccount(lastRest) }
+    if (first && isGlobal(firstRest)) return { policy: first, global: true }
+    if (last && isGlobal(lastRest)) return { policy: last, global: true }
     if (first) return { policy: first, named: firstRest }
     if (last) return { policy: last, named: lastRest }
-    return { target: this.findAccount(clean), named: clean }
+    return { target: this.findAccount(clean), named: clean, status: true }
+  }
+
+  /** `/auto-approve` with no policy: every account's effective policy
+   *  (off marked), the global default when the bridge sends one, and
+   *  how to enable it per account or for everyone. A detail overlay,
+   *  not just a toast, so a fleet of accounts stays readable. */
+  showAutoApproveStatus() {
+    const accounts = this.s.accounts
+    const global = this.s.autoApproveGlobal
+    this.toast(autoApproveStatusSummary(accounts, global, this.s.activeAccountId),
+      accounts.some((a) => accountAutoApprove(a, global).policy === "off") ? "info" : "success")
+    this.setOverlay({
+      kind: "detail", title: "Auto-approve",
+      subtitle: global ? `global default aa:${global}` : "per-account policy (aa: badge on every row)",
+      body: autoApproveStatusText(accounts, global, this.s.activeAccountId),
+    })
   }
 
   /** Run /auto-approve, refreshing the account list once before giving up:
    *  at boot or right after a switch/import the rows may not be loaded yet,
    *  which used to toast "No account…" at a user with plenty of accounts. */
   async autoApproveSlash(arg: string) {
-    let { policy, target, named } = this.parseAutoApprove(arg)
-    if (!target) {
+    let parsed = this.parseAutoApprove(arg)
+    if (!parsed.target && !parsed.global) {
       await this.refreshAccounts()
-      ;({ policy, target, named } = this.parseAutoApprove(arg))
+      parsed = this.parseAutoApprove(arg)
+    }
+    const { policy, target, named, global, status } = parsed
+    if (global) {
+      if (!this.s.accounts.length) await this.refreshAccounts()
+      if (!this.s.accounts.length) {
+        this.toast("No Muse accounts yet — sign in at muse.ai in a Chrome profile, then /rescan to import it", "error")
+        return
+      }
+      if (policy) void this.setAutoApproveAll(policy)
+      else this.showAutoApproveStatus()
+      return
     }
     if (!target) {
       if (!this.s.accounts.length) {
         this.toast("No Muse accounts yet — sign in at muse.ai in a Chrome profile, then /rescan to import it", "error")
       } else {
-        this.toast(`No account "${named ?? arg.trim()}". Accounts: ${this.s.accounts.map((a, i) => `${i + 1} ${a.label}`).join(" · ")}`, "error")
+        this.toast(`No account "${named ?? arg.trim()}". Accounts: ${this.s.accounts.map((a, i) =>
+          `${i + 1} ${a.label} (${accountAutoApprove(a, this.s.autoApproveGlobal).badge})`).join(" · ")} · hoặc /auto-approve all --all-accounts cho mọi account`, "error")
       }
       return
     }
-    if (policy) void this.setAutoApprove(target.id, policy)
-    else this.toast(`Auto-approve for ${target.label}: ${target.auto_approve ?? "off"} — /auto-approve off|safe|all`)
+    if (policy && !status) void this.setAutoApprove(target.id, policy)
+    else this.showAutoApproveStatus()
   }
 
   promptRenameAccount(accountId: string) {
@@ -939,19 +1067,87 @@ export class Controller {
   }
 
   /** Opt-in approval automation for one account: off | safe | all.
-   *  Money/delete/send/credential/destructive cards always ask. */
-  async setAutoApprove(accountId: string, policy: "off" | "safe" | "all") {
+   *  Money/delete/send/credential/destructive cards always ask.
+   *  Returns whether the bridge accepted it. */
+  async setAutoApprove(accountId: string, policy: AutoApprovePolicy,
+                       opts: { quiet?: boolean } = {}): Promise<boolean> {
     const label = this.accountLabel(accountId)
     try {
       const res = await this.bridge.request("account_auto_approve",
         { account_id: accountId, policy }, this.accountTimeoutMs)
-      this.setAccounts(res.accounts, res.active_account_id)
-      this.toast(policy === "off"
-        ? `Auto-approve off for ${label}`
-        : `Auto-approve ${policy} for ${label} — money, delete, send and destructive actions still ask`, "success")
+      this.setAccounts(res.accounts, res.active_account_id, res)
+      if (!opts.quiet) {
+        this.toast(policy === "off"
+          ? `Auto-approve off for ${label} (aa:off ⚠ — mọi card sẽ hỏi F2)`
+          : `Auto-approve ${policy} for ${label} (aa:${policy}) — money, delete, send and destructive actions still ask`,
+          policy === "off" ? "info" : "success")
+        // Cards already waiting get re-judged by the backend; refresh
+        // so an eligible card clears instead of sitting in the picker.
+        void this.refreshApprovalsFor([accountId])
+      }
+      return true
     } catch (e) {
-      this.toast(`Auto-approve for ${label} failed — ${errText(e)}`, "error")
+      if (!opts.quiet) this.toast(`Auto-approve for ${label} failed — ${errText(e)}`, "error")
+      return false
     }
+  }
+
+  /** `/auto-approve global <policy>`: set the backend global default
+   *  (unset and newly imported accounts inherit it) AND bring every
+   *  current account to that policy, so "global all" really means no
+   *  account still asks — an explicit per-account off would otherwise
+   *  silently survive a default change. Older bridges without the
+   *  global form fall back to the per-account loop alone. Reports
+   *  once, not once per account. */
+  async setAutoApproveAll(policy: AutoApprovePolicy): Promise<boolean> {
+    if (!this.s.accounts.length) await this.refreshAccounts()
+    const accounts = [...this.s.accounts]
+    if (!accounts.length) {
+      this.toast("No Muse accounts yet — /rescan to import one first", "error")
+      return false
+    }
+    let globalSet = false
+    try {
+      const res = await this.bridge.request("account_auto_approve",
+        { global: true, all_accounts: true, scope: "global", policy }, this.accountTimeoutMs)
+      this.setAccounts(res.accounts, res.active_account_id, res)
+      globalSet = true
+    } catch {
+      // Older bridge: no global default to set; the loop below is it.
+    }
+    const targets = this.s.accounts.filter((a) =>
+      accountAutoApprove(a, this.s.autoApproveGlobal).policy !== policy)
+    let results = await Promise.all(
+      targets.map((a) => this.setAutoApprove(a.id, policy, { quiet: true })))
+    await this.refreshAccounts()
+    // An account imported while the fleet was being set (auto-sync)
+    // joins the global policy too, instead of landing aa:off.
+    const newcomers = this.s.accounts.filter((a) =>
+      accountAutoApprove(a, this.s.autoApproveGlobal).policy !== policy)
+    if (newcomers.length) {
+      const extra = await Promise.all(
+        newcomers.map((a) => this.setAutoApprove(a.id, policy, { quiet: true })))
+      targets.push(...newcomers)
+      results = [...results, ...extra]
+      await this.refreshAccounts()
+    }
+    const failed = targets.filter((_, i) => !results[i])
+    const total = this.s.accounts.length
+    const stillOff = this.s.accounts.filter((a) =>
+      accountAutoApprove(a, this.s.autoApproveGlobal).policy === "off")
+    if (!failed.length) {
+      this.toast(policy === "off"
+        ? `Auto-approve off for all ${total} account${total === 1 ? "" : "s"} (aa:off ⚠${globalSet ? ", global default aa:off" : ""})`
+        : `Auto-approve ${policy} for all ${total} account${total === 1 ? "" : "s"} (aa:${policy}${globalSet ? `, global default aa:${policy}` : ""}) — money, delete, send and destructive actions still ask`,
+        policy === "off" ? "info" : "success")
+      void this.refreshApprovalsFor(this.s.accounts.map((a) => a.id))
+    } else {
+      this.toast(
+        `Auto-approve ${policy} failed for: ${failed.map((a) => a.label).join(", ")}` +
+        `${stillOff.length ? ` — vẫn aa:off ⚠: ${stillOff.map((a) => a.label).join(", ")}` : ""}`,
+        "error")
+    }
+    return failed.length === 0
   }
 
   async cycleAutoApprove(accountId: string) {
@@ -963,7 +1159,7 @@ export class Controller {
       this.toast("That account is no longer in the list — /accounts to pick one", "error")
       return
     }
-    const cur = row.auto_approve ?? "off"
+    const cur = accountAutoApprove(row, this.s.autoApproveGlobal).policy
     const next = cur === "off" ? "safe" : cur === "safe" ? "all" : "off"
     void this.setAutoApprove(accountId, next)
   }
@@ -1775,9 +1971,66 @@ export class Controller {
     void this.request("dictation_stop", { recording_id: id, cancel: true }, 15_000).catch(() => {})
   }
 
+  private approvalKey(accountId: string | undefined, id: string) {
+    return `${accountId ?? this.s.activeAccountId}:${id}`
+  }
+
+  isDecided(accountId: string | undefined, id: string): boolean {
+    return this.decidedAt.has(this.approvalKey(accountId, id)) ||
+      this.s.decidedApprovals.includes(this.approvalKey(accountId, id))
+  }
+
+  /** Remember a decided card (auto or manual) so a stale pending list
+   *  or needs-you inbox item cannot resurrect it. Ten minutes, like
+   *  the backend's own decided memory. */
+  private markDecided(accountId: string | undefined, id: string) {
+    const now = Date.now()
+    for (const [key, at] of this.decidedAt) if (now - at > 600_000) this.decidedAt.delete(key)
+    this.decidedAt.set(this.approvalKey(accountId, id), now)
+    const keys = [...this.decidedAt.keys()]
+    this.store.set((st) => ({
+      decidedApprovals: keys,
+      approvals: st.approvals.filter((a) =>
+        this.approvalKey(a.account_id, a.id) !== this.approvalKey(accountId, id)),
+      ...(st.overlay?.kind === "approvals" &&
+          st.approvals.every((a) =>
+            this.approvalKey(a.account_id, a.id) === this.approvalKey(accountId, id))
+        ? { overlay: null } : {}),
+    }))
+    const acct = accountId ?? this.s.activeAccountId
+    this.patchApprovals(acct,
+      this.s.approvals.filter((a) => (a.account_id ?? this.s.activeAccountId) === acct).length)
+  }
+
+  /** Backend auto-decided a card: drop it everywhere at once and toast
+   *  once per burst (count grows in place), never once per card. */
+  onAutoApproved(d: Events["auto_approved"]) {
+    const accountId = d.account_id ?? this.s.activeAccountId
+    const already = this.isDecided(accountId, d.id)
+    this.markDecided(accountId, d.id)
+    if (already) return // duplicate event: no second toast
+    const now = Date.now()
+    const label = this.accountLabel(accountId)
+    if (this.autoToast && now - this.autoToast.at < 4_000 &&
+        this.s.toasts.some((t) => t.id === this.autoToast!.id)) {
+      this.autoToast = { ...this.autoToast, count: this.autoToast.count + 1, at: now }
+      this.updateToast(this.autoToast.id,
+        autoApprovedToastText(d, label, this.autoToast.count), "success")
+    } else {
+      const id = this.toast(autoApprovedToastText(d, label), "success")
+      this.autoToast = { id, count: 1, at: now, accountId }
+    }
+  }
+
   private applyApprovals(pending: Approval[], accountId = this.s.activeAccountId, autoOpen = false) {
     const label = this.accountLabel(accountId)
-    const tagged = pending.map((a) => ({ ...a, account_id: accountId, account_label: label }))
+    const tagged = pending
+      .filter((a) => !this.isDecided(accountId, a.id))
+      .map((a) => ({ ...a, account_id: accountId, account_label: label }))
+    const previousIds = new Set(this.s.approvals
+      .filter((a) => (a.account_id ?? this.s.activeAccountId) === accountId)
+      .map((a) => a.id))
+    const fresh = tagged.filter((a) => !previousIds.has(a.id) && !approvalExpired(a))
     this.store.set((s) => {
       const others = s.approvals.filter((a) => (a.account_id ?? s.activeAccountId) !== accountId)
       const previous = new Map(s.approvals.map((a) => [`${a.account_id ?? ""}:${a.id}`, a]))
@@ -1790,22 +2043,94 @@ export class Controller {
       const approvals = [...others, ...mine]
       const next: Partial<State> = { approvals }
       if (s.overlay?.kind === "approvals" && approvals.length === 0) next.overlay = null
-      else if (autoOpen && !s.overlay && mine.some((a) => !previous.has(`${accountId}:${a.id}`))) {
-        next.overlay = { kind: "approvals" }
-      }
       return next
     })
+    // A brand-new card for the focused account pops the picker — but
+    // only after a refresh lets the backend re-judge auto-approve, so
+    // a card it can decide itself is never presented for a manual F2.
+    // (The approvals event already comes from the backend's filtered
+    // list; the refresh covers policy changes / stale rows racing it.)
+    if (autoOpen && fresh.length && !this.s.overlay) void this.openApprovals()
+    return fresh
+  }
+
+  /** Refresh pending approvals for the given accounts (default: every
+   *  account with a waiting card, plus the focused one). Each
+   *  `approvals` request makes the backend re-run auto-approve for
+   *  that account and return only cards still needing the user.
+   *  Resolves true when every refresh landed; failures keep the last
+   *  known cards (manual review is never blocked) and toast once. */
+  refreshApprovalsFor(accountIds?: string[]): Promise<boolean> {
+    if (this.approvalsRefresh) return this.approvalsRefresh
+    const ids = [...new Set(accountIds?.length ? accountIds : [
+      this.s.activeAccountId,
+      ...this.s.approvals.map((a) => a.account_id ?? this.s.activeAccountId),
+      ...this.s.accounts.filter((a) => (a.pending_approvals ?? a.approvals ?? 0) > 0).map((a) => a.id),
+    ])].filter(Boolean)
+    this.store.set({ approvalsRefreshing: true })
+    this.approvalsRefresh = (async () => {
+      let ok = true
+      await Promise.all(ids.map(async (accountId) => {
+        try {
+          const res = await this.bridge.request("approvals", { account_id: accountId })
+          this.noteAutoApproveGlobal(res)
+          const pending = (Array.isArray(res.pending) ? res.pending : [])
+            .filter((a) => !this.isDecided(accountId, a.id))
+          this.patchApprovals(accountId, pending.length)
+          this.applyApprovals(pending, accountId)
+        } catch (e) {
+          ok = false
+          this.toast(
+            `Could not refresh approvals for ${this.accountLabel(accountId)}: ${errText(e)} — showing last known cards`,
+            "error")
+        }
+      }))
+      return ok
+    })().finally(() => {
+      this.approvalsRefresh = null
+      this.store.set({ approvalsRefreshing: false })
+    })
+    return this.approvalsRefresh
   }
 
   async refreshApprovals() {
-    try {
-      const res = await this.request("approvals", {})
-      const pending = Array.isArray(res.pending) ? res.pending : []
-      this.patchApprovals(this.s.activeAccountId, pending.length)
-      this.applyApprovals(pending, this.s.activeAccountId)
-    } catch (e) {
-      this.toast(`Could not refresh approvals: ${errText(e)}`, "error")
+    await this.refreshApprovalsFor()
+  }
+
+  /** F2 / ApprovalBar / palette: refresh first (backend re-judges
+   *  auto-approve for every account with a card), then open the picker
+   *  only if something still needs the user. If the refresh cleared
+   *  everything, say so instead of opening an empty picker. A failed
+   *  refresh still opens with the last known cards + their reasons. */
+  async openApprovals(): Promise<boolean> {
+    const had = this.s.approvals.length
+    await this.refreshApprovalsFor()
+    if (this.s.approvals.length) {
+      this.setOverlay({ kind: "approvals" })
+      return true
     }
+    if (had) {
+      this.toast("Không còn approval nào chờ — auto-approve đã tự duyệt hoặc card đã hết hạn", "success")
+    }
+    return false
+  }
+
+  /** Needs-you detail for an approval: same refresh-first rule as F2,
+   *  scoped to that card's account. Gone after refresh = it was
+   *  auto-approved; do not open a detail for a decided card. */
+  async openNeedsApproval(approval: Approval): Promise<boolean> {
+    const accountId = approval.account_id ?? this.s.activeAccountId
+    await this.refreshApprovalsFor([accountId])
+    const live = this.s.approvals.find((a) =>
+      a.id === approval.id && (a.account_id ?? this.s.activeAccountId) === accountId)
+    if (!live) {
+      this.toast("Card này đã được tự duyệt / xử lý — không còn trong Needs You", "success")
+      return false
+    }
+    this.store.set({
+      orchNeedsDetail: { kind: "approval", id: live.id, account_id: live.account_id },
+    })
+    return true
   }
 
   async decideApproval(a: Approval, option: ApprovalOption) {
@@ -1824,11 +2149,7 @@ export class Controller {
         id: a.id, decision: option.kind, revision: a.revision,
         ...(option.scope ? { scope: option.scope } : {}),
       })
-      this.store.set((s) => ({ approvals: s.approvals.filter((x) => x !== a) }))
-      if (a.account_id) {
-        const left = this.s.approvals.filter((x) => x.account_id === a.account_id).length
-        this.patchApprovals(a.account_id, left)
-      }
+      this.markDecided(a.account_id, a.id)
       this.toast(option.kind.startsWith("allow") ? "Approved" : "Denied", "success")
     } catch (e) {
       if (e instanceof BridgeError && e.kind === "not_found") this.toast("That approval is no longer waiting.", "info")
@@ -2012,7 +2333,12 @@ export class Controller {
     this.store.set({ view, focus: view === "chat" ? "composer" : "list", overlay: null })
     // The board is fleet-wide and cheap; entering the tab always refetches
     // (the view then polls while it stays open).
-    if (view === "orchestrator") { void this.loadOrchestrator(); void this.loadOrchChat() }
+    if (view === "orchestrator") {
+      void this.loadOrchestrator(); void this.loadOrchChat()
+      // Needs-you must not present a card auto-approve can decide:
+      // entering the tab re-judges every waiting card first.
+      if (this.s.approvals.length) void this.refreshApprovalsFor()
+    }
     else if (view !== "chat") this.loadView(view)
   }
 
@@ -2029,7 +2355,8 @@ export class Controller {
       this.store.set({ orchestrator: { ...cur, status: "loading" } })
       try {
         const res = await this.bridge.request("orchestrate_board", {})
-        this.setAccounts(res.accounts)
+        this.noteAutoApproveGlobal(res.board)
+        this.setAccounts(res.accounts, undefined, res)
         this.store.set({ orchestrator: { status: "ready", data: res.board, at: Date.now() } })
       } catch (e) {
         this.store.set({ orchestrator: { ...cur, status: "error", error: errText(e) } })
@@ -2060,17 +2387,28 @@ export class Controller {
     }
   }
 
-  /** Approve/deny from Needs-You: the user is pressing the key, so the
-   *  never-list still shows here — it just never auto-approves. Uses
+  /** Approve/deny from Needs-You. Refresh first so the backend gets
+   *  its auto-approve chance before a manual decision (and a card it
+   *  just auto-decided is never decided twice); if the card survives
+   *  the refresh, the user's keypress decides the live snapshot with
    *  allow_once/deny exactly like the approvals picker. */
   async orchDecide(a: Approval, allow: boolean) {
-    const option = a.options.find((o) => o.kind === (allow ? "allow_once" : "deny"))
-    if (!option) {
-      this.toast("That approval needs the full review — press F2.", "info")
-      this.setOverlay({ kind: "approvals" })
+    const accountId = a.account_id ?? this.s.activeAccountId
+    await this.refreshApprovalsFor([accountId])
+    const live = this.s.approvals.find((x) =>
+      x.id === a.id && (x.account_id ?? this.s.activeAccountId) === accountId)
+    if (!live) {
+      this.toast("Card này đã được tự duyệt / xử lý — không cần quyết định nữa", "success")
+      void this.loadOrchestrator()
       return
     }
-    await this.decideApproval(a, option)
+    const option = live.options.find((o) => o.kind === (allow ? "allow_once" : "deny"))
+    if (!option) {
+      this.toast("That approval needs the full review — press F2.", "info")
+      void this.openApprovals()
+      return
+    }
+    await this.decideApproval(live, option)
     void this.loadOrchestrator()
   }
 
@@ -2121,7 +2459,8 @@ export class Controller {
       if (!cur.data) this.store.set({ orchChat: { ...cur, status: "loading" } })
       try {
         const res = await this.bridge.request("orchestrate_chat", {})
-        this.setAccounts(res.accounts)
+        this.noteAutoApproveGlobal(res.board)
+        this.setAccounts(res.accounts, undefined, res)
         const awaiting = this.s.orchAwaiting
         const replied = awaiting?.baseline != null && res.chat.messages.some((m) =>
           m.role === "assistant" && m.final && m.seq > awaiting.baseline!)
@@ -2189,7 +2528,8 @@ export class Controller {
     const board = this.s.orchestrator.data
     const covered = new Set(this.s.approvals.map((a) => a.id))
     const inbox = (board?.inbox ?? []).filter((i) =>
-      !i.resolved_at && !(i.approval_id && covered.has(i.approval_id)))
+      !i.resolved_at && !(i.approval_id && covered.has(i.approval_id)) &&
+      !(i.approval_id && this.isDecided(i.account_id ?? undefined, i.approval_id)))
     return mentionCandidates(this.s.accounts, board, this.s.approvals, inbox)
   }
 
@@ -2444,7 +2784,8 @@ export class Controller {
     try {
       const res = await this.bridge.request("orchestrate_detail", { kind: target.kind, id: target.id })
       if (this.s.orchDetail?.kind !== target.kind || this.s.orchDetail?.id !== target.id) return
-      this.setAccounts(res.accounts)
+      this.noteAutoApproveGlobal(res.board)
+      this.setAccounts(res.accounts, undefined, res)
       this.store.set({
         orchestrator: { status: "ready", data: res.board, at: Date.now() },
         orchDetailData: { status: "ready", data: res.detail, at: Date.now() },
@@ -2608,6 +2949,8 @@ export class Controller {
   }
 
   dispose() {
+    for (const t of this.toastTimers.values()) clearTimeout(t)
+    this.toastTimers.clear()
     this.stopOrchPoll()
     clearTimeout(this.dictationTimer)
     clearInterval(this.usageTimer)

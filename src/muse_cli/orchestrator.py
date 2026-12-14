@@ -2062,6 +2062,12 @@ def _approval_risk(row):
     return approval_risk(row)
 
 
+def _approval_options(row):
+    # Same lazy import: one-time/deny option spellings live in bridge.
+    from .bridge import allow_once_option, deny_option
+    return allow_once_option(row), deny_option(row)
+
+
 class Watchdog:
     """Wakes the orchestrator on worker events; executes via policy."""
 
@@ -2192,7 +2198,12 @@ class Watchdog:
             replied = False
             if pending > 0:
                 account = task["account_id"]
+                fetch_failed = False
                 if account not in approvals_cache:
+                    # Dispatching `approvals` runs the card through
+                    # publish_approvals/auto-approve first: what comes
+                    # back is only what still needs a human, annotated
+                    # with why auto-approve did not decide it.
                     try:
                         got = self._dispatch("approvals",
                                              {"account_id": account})
@@ -2200,6 +2211,7 @@ class Watchdog:
                             (got or {}).get("pending") or []
                     except Exception as e:
                         approvals_cache[account] = []
+                        fetch_failed = True
                         report["errors"].append(
                             f"approvals for {account}: {e}")
                 reduced = []
@@ -2210,11 +2222,25 @@ class Watchdog:
                         "id": approval.get("id")
                         or approval.get("approval_id"),
                         "title": approval.get("title"),
-                        "risk": _approval_risk(approval)})
+                        "risk": _approval_risk(approval),
+                        "auto_approve_policy": approval.get(
+                            "auto_approve_policy"),
+                        "auto_approve_blocked_code": approval.get(
+                            "auto_approve_blocked_code"),
+                        "auto_approve_blocked_reason": approval.get(
+                            "auto_approve_blocked_reason")
+                        or approval.get("auto_approve_reason")})
                 fresh = [a for a in reduced
                          if not self._seen_recently(
                              ("approval", task["id"], a["id"]))]
-                if fresh or not reduced:
+                # An empty list after a successful read means
+                # auto-approve (or the user) already decided the card
+                # the stale pending count pointed at: no event, no
+                # needs-you. Only a failed read still wakes the
+                # orchestrator, once per idle window.
+                if fresh or (fetch_failed and not reduced
+                             and not self._seen_recently(
+                                 ("approval", task["id"], None))):
                     if not reduced:
                         self._mark_seen(("approval", task["id"], None))
                     for approval in fresh:
@@ -2418,6 +2444,12 @@ class Watchdog:
                              not approval.get("session_id")
                              or t["session_id"]
                              == approval.get("session_id"))), None)
+                    # The reason auto-approve left this card manual
+                    # rides on the needs-you item, so the user sees
+                    # why it is theirs to decide.
+                    reason = approval.get(
+                        "auto_approve_blocked_reason") \
+                        or approval.get("auto_approve_reason")
                     item = board.add_inbox(
                         "approval",
                         "Approval needs your decision: "
@@ -2425,20 +2457,21 @@ class Watchdog:
                         goal_id=task["goal_id"] if task else None,
                         task_id=task["id"] if task else None,
                         account_id=account,
-                        approval_id=action["approval_id"])
+                        approval_id=action["approval_id"],
+                        detail=reason,
+                        summary=reason)
                     return blocked(
                         f"never-list approval handed to user "
-                        f"({item['id']})")
-                options = approval.get("options") or []
+                        f"({item['id']})"
+                        + (f": {reason}" if reason else ""))
+                allow_option, deny = _approval_options(approval)
                 if action["decision"] == "approve":
-                    option = next((o for o in options
-                                   if o.get("kind") == "allow_once"), None)
+                    option = allow_option
                     if option is None:
                         return blocked(
-                            "no allow_once option; refusing allow_always")
+                            "no allow-once option; refusing allow_always")
                 else:
-                    option = next((o for o in options if o.get("kind")
-                                   in ("deny", "reject")), None)
+                    option = deny
                     if option is None:
                         return blocked("no deny/reject option offered")
                 params = {"account_id": account,

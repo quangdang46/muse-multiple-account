@@ -23,6 +23,7 @@ export function StatusLine(props: { budget: number }) {
   const accounts = useS((s) => s.accounts)
   const activeAccountId = useS((s) => s.activeAccountId)
   const board = useS((s) => s.orchestrator.data)
+  const autoApproveGlobal = useS((s) => s.autoApproveGlobal)
   const orchAccountId = useS((s) => s.orchChat.data?.account_id)
   const accountId = view === "orchestrator"
     ? board?.orchestrator_account ?? orchAccountId ?? activeAccountId
@@ -34,7 +35,7 @@ export function StatusLine(props: { budget: number }) {
   const tick = useTick(working ? 120 : 30_000, true)
   if (!account || props.budget < 12) return null
   const segs = fitStatusSegments(
-    statusSegments(account, accounts, board, Date.now(), tick), props.budget)
+    statusSegments(account, accounts, board, Date.now(), tick, autoApproveGlobal), props.budget)
   if (!segs.length) return null
   return (
     <box flexDirection="row" flexShrink={0} overflow="hidden">
@@ -44,7 +45,7 @@ export function StatusLine(props: { budget: number }) {
           flexShrink={0}
           onMouseDown={s.key === "quota"
             ? () => void (s.quotaState === "known" ? ctl.showUsage(account.id) : ctl.retryUsage(account.id))
-            : undefined}
+            : s.key === "auto-approve" ? () => ctl.showAutoApproveStatus() : undefined}
         >
           <text fg={LEVEL_COLOR[s.level]} selectable={false} wrapMode="none">
             {`${i ? " · " : ""}${s.text}`}

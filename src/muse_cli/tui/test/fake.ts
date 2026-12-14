@@ -62,7 +62,7 @@ export function fakeData() {
 
 export function createFakeTransport(opts: FakeOptions = {}): Transport & { sent: any[]; emitEvent: (event: string, data: unknown) => void; setApprovals: (rows: any[], accountId?: string) => void } {
   const accounts: any[] = [
-    { id: "personal", label: "Personal", alias: "per", auto_approve: "off", status: "signed_in", connection: "online", has_cookies: true,
+    { id: "personal", label: "Personal", alias: "per", auto_approve: "off", auto_approve_set: "off", auto_approve_source: "account", auto_approve_default: "off", status: "signed_in", connection: "online", has_cookies: true,
       identity_name: "Test Muse", login_browser: "chrome", login_profile: "Default",
       login_profile_name: "Personal", login_email: "personal@example.com", vm_id: "vm-personal", unread: 2, approvals: 0, pending_approvals: 0,
       thinking: false, working: false, working_since: null, last_activity_at: now - 2 * min,
@@ -70,7 +70,7 @@ export function createFakeTransport(opts: FakeOptions = {}): Transport & { sent:
       last_used_at: new Date(now - 5 * min).toISOString(),
       last_checked_at: Math.floor((now - 12 * min) / 1000),
       cookie_expires_at: Math.floor(now / 1000) + 3 * 24 * 3600, usage_percent: 28 },
-    { id: "work", label: "Work", alias: "wrk", auto_approve: "all", status: "signed_in", connection: "online", has_cookies: true,
+    { id: "work", label: "Work", alias: "wrk", auto_approve: "all", auto_approve_set: "all", auto_approve_source: "account", auto_approve_default: "off", status: "signed_in", connection: "online", has_cookies: true,
       identity_name: "Work Muse", login_browser: "brave", login_profile: "Profile 1",
       login_profile_name: "Work", login_email: "work@example.com", vm_id: "vm-work", unread: 1, approvals: 1, pending_approvals: 1,
       thinking: true, working: true, working_since: now - 5 * min, last_activity_at: now - min,
@@ -294,6 +294,7 @@ export function createFakeTransport(opts: FakeOptions = {}): Transport & { sent:
   let orchPropSeq = 1
   const orchChatCopy = () => JSON.parse(JSON.stringify(orchChat))
   let accountId = "personal"
+  let autoApproveDefault = "off"
   const data = () => byAccount[accountId] ?? byAccount.personal!
   const activeByAccount: Record<string, string | null> = { personal: null, work: null }
   let active: string | null = null
@@ -351,7 +352,7 @@ export function createFakeTransport(opts: FakeOptions = {}): Transport & { sent:
           version: "0.0.0-test", bridge_path: "/fake/bridge.py",
           accounts: accounts.map((a) => ({ ...a, active: a.id === acct })), active_account_id: acct }
       case "accounts":
-        return { accounts, active_account_id: accountId }
+        return { accounts, active_account_id: accountId, auto_approve_default: autoApproveDefault }
       case "account_add": {
         const id = String(params.label).toLowerCase().replace(/[^a-z0-9]+/g, "-")
         if (!byAccount[id]) {
@@ -384,11 +385,38 @@ export function createFakeTransport(opts: FakeOptions = {}): Transport & { sent:
         return { accounts, active_account_id: accountId }
       }
       case "account_auto_approve": {
+        // Mirror the bridge: {global:true} sets the default unset
+        // accounts inherit; {policy:"default"} clears one account.
+        if (params.global || params.scope === "global" || !params.account_id) {
+          if (!["off", "safe", "all"].includes(params.policy)) throw { kind: "bad_request", message: "bad policy" }
+          autoApproveDefault = params.policy
+          const applied: string[] = []
+          for (const row of accounts) {
+            row.auto_approve_default = autoApproveDefault
+            if (row.auto_approve_set == null) {
+              row.auto_approve = autoApproveDefault
+              row.auto_approve_source = "global_default"
+              applied.push(row.id)
+            }
+          }
+          return { accounts, active_account_id: accountId,
+            auto_approve_default: autoApproveDefault, applied_account_ids: applied }
+        }
         const row = accounts.find((a) => a.id === params.account_id)
         if (!row) throw { kind: "bad_request", message: `unknown account '${params.account_id}'` }
+        if (params.policy === "default") {
+          row.auto_approve_set = null
+          row.auto_approve_source = "global_default"
+          row.auto_approve = autoApproveDefault
+          row.auto_approve_default = autoApproveDefault
+          return { accounts, active_account_id: accountId, auto_approve_default: autoApproveDefault }
+        }
         if (!["off", "safe", "all"].includes(params.policy)) throw { kind: "bad_request", message: "bad policy" }
         row.auto_approve = params.policy
-        return { accounts, active_account_id: accountId }
+        row.auto_approve_set = params.policy
+        row.auto_approve_source = "account"
+        row.auto_approve_default = autoApproveDefault
+        return { accounts, active_account_id: accountId, auto_approve_default: autoApproveDefault }
       }
       case "account_remove": {
         const i = accounts.findIndex((a) => a.id === params.account_id)

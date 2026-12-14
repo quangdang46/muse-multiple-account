@@ -1,3 +1,4 @@
+import { accountAutoApprove, type AutoApprovePolicy } from "./auto-approve"
 import { fuzzyScore } from "./format"
 import type { Account } from "./protocol"
 
@@ -18,7 +19,7 @@ export const SLASH = [
   { cmd: "/accounts", args: "", desc: "Accounts overview" },
   { cmd: "/rename-account", args: "[name|number]", desc: "Rename an account" },
   { cmd: "/remove-account", args: "[name|number]", desc: "Remove an account" },
-  { cmd: "/auto-approve", args: "[off|safe|all] [account]", desc: "Auto-approve permissions" },
+  { cmd: "/auto-approve", args: "[off|safe|all] [account|global]", desc: "Auto-approve: no arg = every account's aa: policy" },
   { cmd: "/login", args: "", desc: "Pick a browser profile to sign in / import" },
   { cmd: "/alias", args: "@old new", desc: "Rename an account @alias" },
   { cmd: "/rescan", args: "", desc: "Auto-import accounts from Chrome profiles" },
@@ -108,70 +109,149 @@ function policySuggestions(
   accounts: Account[],
   activeAccountId: string,
   insert: (policy: Policy) => string,
+  global?: AutoApprovePolicy | null,
+  targetLabel?: string,
 ): SlashSuggestion[] {
   const focused = accounts.find((a) => a.id === activeAccountId)
+  const current = focused ? accountAutoApprove(focused, global) : null
   return POLICIES
     .filter((p) => !query || p.policy.startsWith(query.toLowerCase()))
     .map((p) => ({
       key: `policy:${p.policy}`,
       label: p.policy,
-      desc: focused && (focused.auto_approve ?? "off") === p.policy
-        ? `${p.desc} · current for ${focused.label}`
-        : p.desc,
+      desc: [
+        p.desc,
+        targetLabel ? `for ${targetLabel}` : focused ? `for ${focused.label} (now ${current!.badge}${current!.policy === "off" ? " ⚠" : ""})` : "",
+        current?.policy === p.policy && !targetLabel ? "current" : "",
+        global ? `global default aa:${global}` : "",
+      ].filter(Boolean).join(" · "),
       insert: insert(p.policy),
     }))
 }
 
-function autoApproveSuggestions(restRaw: string, accounts: Account[], activeAccountId: string): SlashSuggestion[] {
+/** "aa:off ⚠" / "aa:all" for an account suggestion row. */
+function policyDesc(account: Account, global?: AutoApprovePolicy | null): string {
+  const p = accountAutoApprove(account, global)
+  return p.policy === "off" ? `${p.badge} ⚠ luôn hỏi` : p.label
+}
+
+function globalSuggestion(
+  accounts: Account[],
+  global: AutoApprovePolicy | null | undefined,
+  insert: string,
+): SlashSuggestion {
+  const off = accounts.filter((a) => accountAutoApprove(a, global).policy === "off")
+  return {
+    key: "global",
+    label: "global",
+    desc: `mọi account (${accounts.length})${off.length ? ` · ⚠ aa:off: ${off.map((a) => a.label).join(", ")}` : ""}` +
+      `${global ? ` · global default aa:${global}` : ""}`,
+    insert,
+  }
+}
+
+/** "--all-accounts" row: the exact fleet command, off accounts named. */
+function allAccountsSuggestion(
+  accounts: Account[], global: AutoApprovePolicy | null | undefined, insert: string,
+): SlashSuggestion {
+  const off = accounts.filter((a) => accountAutoApprove(a, global).policy === "off")
+  return {
+    key: "--all-accounts",
+    label: "--all-accounts",
+    desc: `áp dụng cho mọi account (${accounts.length})` +
+      `${off.length ? ` · ⚠ aa:off: ${off.map((a) => a.label).join(", ")}` : ""}` +
+      `${global ? ` · global default aa:${global}` : ""}`,
+    insert,
+  }
+}
+
+function autoApproveSuggestions(
+  restRaw: string, accounts: Account[], activeAccountId: string,
+  global?: AutoApprovePolicy | null,
+): SlashSuggestion[] {
   const trailing = /\s$/.test(restRaw)
   const rest = norm(restRaw)
-  const byPolicy = (policy: Policy, query: string) =>
-    accountSuggestions(query, accounts, activeAccountId,
+  const isGlobalWord = (x: string) =>
+    ["global", "all-accounts", "everyone"].includes(x.toLowerCase())
+  const byPolicy = (policy: Policy, query: string) => isGlobalWord(query) ? [] : [
+    ...(!query || "--all-accounts".startsWith(query.toLowerCase()) || query.startsWith("-")
+      ? [allAccountsSuggestion(accounts, global, `/auto-approve ${policy} --all-accounts`)] : []),
+    ...(!query || "global".startsWith(query.toLowerCase())
+      ? [globalSuggestion(accounts, global, `/auto-approve ${policy} global`)] : []),
+    ...accountSuggestions(query, accounts, activeAccountId,
       (value) => `/auto-approve ${policy} ${value}`,
-      (a) => `auto-approve ${a.auto_approve ?? "off"}`)
+      (a) => policyDesc(a, global)),
+  ]
   const byAccount = (account: Account, query: string) =>
     policySuggestions(query, accounts, activeAccountId,
-      (policy) => `/auto-approve ${accountValue(account, accounts)} ${policy}`)
+      (policy) => `/auto-approve ${accountValue(account, accounts)} ${policy}`,
+      global, `${account.label} (now ${policyDesc(account, global)})`)
+  const byGlobal = (query: string) => isPolicy(query) ? [] :
+    policySuggestions(query, accounts, activeAccountId,
+      (policy) => `/auto-approve global ${policy}`, global, "mọi account")
+  const byAllFlag = (query: string) => isPolicy(query) ? [] :
+    policySuggestions(query, accounts, activeAccountId,
+      (policy) => `/auto-approve ${policy} --all-accounts`, global, "mọi account (--all-accounts)")
 
-  if (!rest) return policySuggestions("", accounts, activeAccountId, (p) => `/auto-approve ${p}`)
+  if (!rest) {
+    // Policies for the focused account first (Enter/arrows as before),
+    // then global, then each account with its aa: badge — nobody has
+    // to guess which account is still aa:off.
+    return [
+      ...policySuggestions("", accounts, activeAccountId, (p) => `/auto-approve ${p}`, global),
+      allAccountsSuggestion(accounts, global, "/auto-approve all --all-accounts"),
+      globalSuggestion(accounts, global, "/auto-approve global "),
+      ...accountSuggestions("", accounts, activeAccountId,
+        (value) => `/auto-approve ${value} `, (a) => policyDesc(a, global)),
+    ]
+  }
 
   if (trailing) {
     if (isPolicy(rest)) return byPolicy(rest.toLowerCase() as Policy, "")
+    if (rest.toLowerCase() === "--all-accounts") return byAllFlag("")
+    if (isGlobalWord(rest)) return byGlobal("")
     const account = exactAccount(rest, accounts)
     if (account) return byAccount(account, "")
     const parts = rest.split(" ")
     // "/auto-approve all Personal " / "/auto-approve Personal all " are complete.
-    if (isPolicy(parts[0]!) && exactAccount(parts.slice(1).join(" "), accounts)) return []
-    if (isPolicy(parts[parts.length - 1]!) && exactAccount(parts.slice(0, -1).join(" "), accounts)) return []
+    if (isPolicy(parts[0]!) && (exactAccount(parts.slice(1).join(" "), accounts) || isGlobalWord(parts.slice(1).join(" ")) || parts.slice(1).join(" ").toLowerCase() === "--all-accounts")) return []
+    if (isPolicy(parts[parts.length - 1]!) && (exactAccount(parts.slice(0, -1).join(" "), accounts) || isGlobalWord(parts.slice(0, -1).join(" ")) || parts.slice(0, -1).join(" ").toLowerCase() === "--all-accounts")) return []
     // A half-typed label ("All " on the way to "All Trading") still completes.
-    return [
-      ...accountSuggestions(rest, accounts, activeAccountId,
-        (value) => `/auto-approve ${value} `,
-        (a) => `auto-approve ${a.auto_approve ?? "off"}`),
-    ]
+    return accountSuggestions(rest, accounts, activeAccountId,
+      (value) => `/auto-approve ${value} `, (a) => policyDesc(a, global))
   }
 
   if (isPolicy(rest)) return [] // complete for the focused account; Enter runs it
+  if (rest.toLowerCase() === "--all-accounts") return byAllFlag("")
+  if (isGlobalWord(rest)) return byGlobal("")
   const account = exactAccount(rest, accounts)
   if (account) return byAccount(account, "")
 
   const parts = rest.split(" ")
   if (parts.length > 1) {
+    if (isPolicy(parts[0]!) && parts.slice(1).join(" ").toLowerCase() === "--all-accounts") return []
+    if (parts[0]!.toLowerCase() === "--all-accounts" && isPolicy(parts[1]!)) return []
     if (isPolicy(parts[0]!)) return byPolicy(parts[0]!.toLowerCase() as Policy, parts.slice(1).join(" "))
+    if (parts[0]!.toLowerCase() === "--all-accounts") return byAllFlag(parts.slice(1).join(" "))
+    if (isGlobalWord(parts[0]!)) return byGlobal(parts.slice(1).join(" "))
+    if (isPolicy(parts[0]!) && parts.slice(1).join(" ").toLowerCase() === "--all-accounts") return []
+    if (parts[0]!.toLowerCase() === "--all-accounts" && isPolicy(parts[1]!)) return []
     const prefix = exactAccount(parts.slice(0, -1).join(" "), accounts)
     if (prefix && isPolicy(parts[parts.length - 1]!)) return []
     if (prefix) return byAccount(prefix, parts[parts.length - 1]!)
     return accountSuggestions(rest, accounts, activeAccountId,
-      (value) => `/auto-approve ${value} `,
-      (a) => `auto-approve ${a.auto_approve ?? "off"}`)
+      (value) => `/auto-approve ${value} `, (a) => policyDesc(a, global))
   }
 
-  // One partial token could be a policy or an account name; offer both.
+  // One partial token could be a policy, "global", or an account name.
   return [
-    ...policySuggestions(rest, accounts, activeAccountId, (p) => `/auto-approve ${p}`),
+    ...policySuggestions(rest, accounts, activeAccountId, (p) => `/auto-approve ${p}`, global),
+    ...("--all-accounts".startsWith(rest.toLowerCase()) || rest.startsWith("-")
+      ? [allAccountsSuggestion(accounts, global, "/auto-approve all --all-accounts")] : []),
+    ...("global".startsWith(rest.toLowerCase())
+      ? [globalSuggestion(accounts, global, "/auto-approve global ")] : []),
     ...accountSuggestions(rest, accounts, activeAccountId,
-      (value) => `/auto-approve ${value} `,
-      (a) => `auto-approve ${a.auto_approve ?? "off"}`),
+      (value) => `/auto-approve ${value} `, (a) => policyDesc(a, global)),
   ]
 }
 
@@ -201,7 +281,10 @@ function attachSuggestions(restRaw: string): SlashSuggestion[] {
 
 /** Suggestions for the composer text: commands first, then each command's
  *  arguments, so nobody has to remember policies or account names. */
-export function slashSuggestions(text: string, accounts: Account[], activeAccountId: string): SlashSuggestion[] {
+export function slashSuggestions(
+  text: string, accounts: Account[], activeAccountId: string,
+  global?: AutoApprovePolicy | null,
+): SlashSuggestion[] {
   if (!text.startsWith("/") || text.includes("\n")) return []
 
   if (/^\/\S*$/.test(text)) {
@@ -225,9 +308,10 @@ export function slashSuggestions(text: string, accounts: Account[], activeAccoun
   const cmd = m[1]!.toLowerCase()
   const rest = m[2]!
 
-  if (cmd === "auto-approve") return autoApproveSuggestions(rest, accounts, activeAccountId)
+  if (cmd === "auto-approve") return autoApproveSuggestions(rest, accounts, activeAccountId, global)
   if (cmd === "account" || cmd === "remove-account" || cmd === "rename-account") {
-    return accountSuggestions(norm(rest), accounts, activeAccountId, (value) => `/${cmd} ${value}`)
+    return accountSuggestions(norm(rest), accounts, activeAccountId,
+      (value) => `/${cmd} ${value}`, (a) => policyDesc(a, global))
   }
   if (cmd === "attach") return attachSuggestions(rest)
   return []
