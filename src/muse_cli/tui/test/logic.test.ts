@@ -289,6 +289,15 @@ describe("Controller", () => {
     expect(statusSegments(mk(86), [], null, now).find((x) => x.key === "quota")!.level).toBe("warn")
     expect(statusSegments(mk(97), [], null, now).find((x) => x.key === "quota")!.level).toBe("crit")
     expect(line(mk(null))).toContain("∞ unlimited")
+    // Not loaded / unknown quota is not unlimited.
+    expect(line({ ...base })).toContain("quota …")
+    expect(line({ ...base })).not.toContain("unlimited")
+    expect(line({ ...base, usage_error: "boom" })).toContain("quota ?")
+    expect(line(mk(null, { quota_known: false }))).toContain("quota …")
+    // Ancient working_since never renders days.
+    const ancient = { ...mk(28), working: true, working_since: now - 3 * 86400_000 }
+    expect(line(ancient)).toContain("working 2h+")
+    expect(line(ancient)).not.toContain("3d")
     // Stale: failed refresh keeps the old number, marked stale.
     const stale = { ...mk(42), usage_error: "boom" }
     expect(usageStale(stale, now)).toBe(true)

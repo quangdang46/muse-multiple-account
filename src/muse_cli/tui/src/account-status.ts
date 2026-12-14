@@ -52,8 +52,10 @@ export function workingDuration(sinceMs: number | null | undefined, now = Date.n
   const m = Math.floor(s / 60)
   if (m < 60) return `${m}m`
   const h = Math.floor(m / 60)
-  if (h < 24) return `${h}h${String(m % 60).padStart(2, "0")}m`
-  return `${Math.floor(h / 24)}d${h % 24}h`
+  // Cap: evidence older than 2h is expired bridge-side, so a longer
+  // elapsed is stale data, not a 3-day turn — never display it.
+  if (h >= 2) return "2h+"
+  return `${h}h${String(m % 60).padStart(2, "0")}m`
 }
 
 const BASE_LABEL: Record<AccountActivity, string> = {

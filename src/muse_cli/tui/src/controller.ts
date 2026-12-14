@@ -156,6 +156,7 @@ export class Controller {
    *  refresh timers, so send/reply triggers cannot hammer usage. */
   private usageAttemptAt = new Map<string, number>()
   private usageRefreshTimers = new Map<string, ReturnType<typeof setTimeout>>()
+  private usageFailures = new Map<string, number>()
   /** Minimum gap between account_usage attempts per account. Tests shrink it. */
   usageMinIntervalMs = 20_000
   private syncPromise: Promise<{ sum: ChromeSyncSummary | null; error?: string }> | null = null
@@ -678,8 +679,20 @@ export class Controller {
         this.patchAccount(id, res.usage
           ? { usage: res.usage, usage_error: res.error ?? null }
           : { usage_error: res.error ?? "usage unavailable" })
+        // Unknown quota (error or payload without usage state) retries
+        // with backoff instead of sitting at "quota ?" until the 5m tick.
+        if (!res.usage || res.error || res.usage.quota_known === false) {
+          const fails = (this.usageFailures.get(id) ?? 0) + 1
+          this.usageFailures.set(id, fails)
+          this.scheduleUsageRefresh(id, Math.min(30_000 * 2 ** (fails - 1), 240_000))
+        } else {
+          this.usageFailures.delete(id)
+        }
       } catch (e) {
         this.patchAccount(id, { usage_error: errText(e) })
+        const fails = (this.usageFailures.get(id) ?? 0) + 1
+        this.usageFailures.set(id, fails)
+        this.scheduleUsageRefresh(id, Math.min(30_000 * 2 ** (fails - 1), 240_000))
       } finally {
         this.usagePending.delete(id)
       }

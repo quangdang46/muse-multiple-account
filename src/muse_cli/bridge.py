@@ -870,15 +870,19 @@ def scan_events(events, now_ms=None, session_updated_ms=None):
                 draft_seq, draft_at = seq, at_ms
     session_updated_ms = _valid_ms(session_updated_ms, now_ms)
     fresh = lambda at: bool(at) and now_ms - at <= WORKING_UNANSWERED_MAX_MS
+    # Evidence with no timestamp only counts when the session itself
+    # was touched recently; a known-old timestamp is never rescued by
+    # a fresh session update (title/read changes update it too), and
+    # timestamp-less ancient history must not spin forever.
     draft = draft_seq > last_final_seq and draft_seq >= 0 and (
-        fresh(draft_at) or fresh(session_updated_ms) or draft_at is None)
+        fresh(draft_at) or (draft_at is None and fresh(session_updated_ms)))
     card_activity = _card_activity(latest_card)
     card_fresh = bool(card_activity) and (
-        fresh(latest_card_at) or fresh(session_updated_ms)
-        or latest_card_at is None)
+        fresh(latest_card_at)
+        or (latest_card_at is None and fresh(session_updated_ms)))
     unanswered = last_user_seq > last_final_seq and last_user_seq >= 0 and (
-        fresh(last_user_at) or fresh(session_updated_ms)
-        or last_user_at is None)
+        fresh(last_user_at)
+        or (last_user_at is None and fresh(session_updated_ms)))
     # A final reply after the user message answers it, even when the
     # user message itself slid out of this window (last_user_seq -1).
     answered = last_final_seq > last_user_seq
@@ -895,7 +899,7 @@ def scan_events(events, now_ms=None, session_updated_ms=None):
         stamps.append(last_user_at)
     return {
         "working": working,
-        "since_ms": min(stamps) if stamps else None,
+        "since_ms": max(min(stamps), now_ms - WORKING_UNANSWERED_MAX_MS) if stamps else None,
         "card": latest_card, "card_seq": latest_card_seq,
         "card_at_ms": latest_card_at, "card_activity": card_activity,
         "card_is_latest": latest_card_seq >= latest_seq and latest_card_seq >= 0,
@@ -1062,6 +1066,7 @@ class Tracker:
         self.latest_card = None
         self.latest_card_seq = -1
         self.latest_card_at_ms = None
+        self.latest_card_observed_ms = None
         self.latest_seq = -1
         self.last_activity_at_ms = None
         # Unanswered-user tracking: newest user seq vs newest final
@@ -1093,6 +1098,7 @@ class Tracker:
             self.latest_card = dict(m["card"])
             self.latest_card_seq = seq
             self.latest_card_at_ms = at_ms
+            self.latest_card_observed_ms = now_ms if observed else None
         return at_ms
 
     def _note_draft(self, at_ms):
@@ -1138,7 +1144,9 @@ class Tracker:
         if self.sending or self.last_user_seq > self.open_floor:
             return True
         at = self.last_user_at_ms
-        return at is None or (now_ms or _now_ms()) - at <= WORKING_UNANSWERED_MAX_MS
+        # No timestamp + already the tail at open = unknown age; do
+        # not spin forever on ancient history.
+        return at is not None and (now_ms or _now_ms()) - at <= WORKING_UNANSWERED_MAX_MS
 
     def prime(self, events, newest=True):
         """Mark events the app already has. newest=False for an older page."""
@@ -1179,13 +1187,28 @@ class Tracker:
             stamps.append(self.latest_card_at_ms)
         if self.unanswered() and self.last_user_at_ms:
             stamps.append(self.last_user_at_ms)
-        return min(stamps) if stamps else None
+        return max(min(stamps), _now_ms() - WORKING_UNANSWERED_MAX_MS) if stamps else None
 
     def work_state(self, now_ms=None):
         """This chat's working snapshot, in scan_events() shape."""
         card_activity = _card_activity(self.latest_card)
-        working = bool(self.sending or self.pending or self.drafts
-                       or card_activity or self.unanswered(now_ms))
+        now = now_ms or _now_ms()
+        # A draft/card observed long ago with no newer activity is
+        # abandoned work, not a multi-day turn.
+        draft_fresh = bool(self.pending or self.drafts) and (
+            self.draft_since_ms is None
+            or now - max(self.draft_since_ms,
+                         self.last_activity_at_ms or 0) <= WORKING_UNANSWERED_MAX_MS)
+        card_fresh = bool(card_activity) and (
+            (self.latest_card_at_ms is not None
+             and now - self.latest_card_at_ms <= WORKING_UNANSWERED_MAX_MS)
+            # No timestamp but arrived after open: observed live.
+            or (getattr(self, "latest_card_observed_ms", None) is not None
+                and now - self.latest_card_observed_ms <= WORKING_UNANSWERED_MAX_MS))
+        if card_activity and not card_fresh:
+            card_activity = None
+        working = bool(self.sending or draft_fresh
+                       or card_fresh or self.unanswered(now_ms))
         if working and not card_activity:
             card_activity = _card_activity(
                 self.latest_card,
@@ -1495,8 +1518,12 @@ class Backend:
                 stamps = [s["since_ms"] for s in working_states
                           if s.get("since_ms")]
                 since = min(stamps) if stamps else None
-                self._working_since_ms = (
-                    since or self._working_since_ms or now_ms)
+                # Stable once set: a moving clamp would change the
+                # snapshot on every poll and re-emit forever.
+                if not self._working_since_ms:
+                    self._working_since_ms = max(
+                        since or now_ms,
+                        now_ms - WORKING_UNANSWERED_MAX_MS)
                 working_since = self._working_since_ms
             else:
                 self._working_since_ms = None
@@ -2524,7 +2551,10 @@ class Backend:
         status = self._account_status()
         row.update({
             "id": self.account_id, "label": self.account_label,
-            "usage_percent": cached.get("percent_used") if cached else None,
+            # Absent (not null) when unknown: null is the unlimited
+            # signal, and a missing cache must not read as unlimited.
+            **({"usage_percent": cached.get("percent_used")}
+               if cached and cached.get("quota_known", True) else {}),
             "status": {"online": "signed_in", "auth_needed": "signed_out"}.get(
                 state, row.get("status") or "unknown"),
             "connection": status["connection"],
