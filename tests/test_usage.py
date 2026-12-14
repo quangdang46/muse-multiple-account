@@ -92,6 +92,11 @@ class UsageTest(unittest.TestCase):
         self.assertTrue(u["is_paid"])
         self.assertEqual(u["period_label"], "Unlimited plan")
         self.assertTrue(u["checked_at"].endswith("Z"))
+        self.assertTrue(u["quota_known"])
+        # No usage object at all: unknown, not unlimited.
+        empty = usage.map_usage({"subscription": {"tier": {"name": "X"}}})
+        self.assertFalse(empty["quota_known"])
+        self.assertIsNone(empty["percent_used"])
 
     def test_metered_parses_all_fields(self):
         u = self.fetch(rsc_http(RSC_METERED))

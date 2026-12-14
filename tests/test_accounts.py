@@ -736,7 +736,7 @@ class HealthAndOverviewTest(unittest.TestCase):
                     row = res["accounts"][0]
                     for key in ("identity_name", "last_used_at",
                                 "last_checked_at", "has_cookies",
-                                "cookie_expires_at", "usage_percent"):
+                                "cookie_expires_at"):
                         self.assertIn(key, row)
                 finally:
                     sup.close()

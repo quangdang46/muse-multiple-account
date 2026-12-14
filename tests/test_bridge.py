@@ -823,7 +823,7 @@ class AccountStatusTest(unittest.TestCase):
 
     def test_approval_outranks_working_and_publish_dedupes(self):
         b, gw, clock, events = make()
-        gw.events = [ev(1, status=None, text="half")]
+        gw.events = [ev(1, status=None, text="half", at=int(time.time() * 1000))]
         b.dispatch("connect", {})
         b.dispatch("open", {"session_id": None})
         events.clear()
@@ -1130,6 +1130,23 @@ class AccountStatusTest(unittest.TestCase):
         state = bridge.scan_events(
             [ev(1, role="user", at=now_ms - 3 * 3600_000)], now_ms=now_ms)
         self.assertFalse(state["working"])
+        # 3-day-old evidence is not rescued by a fresh session update,
+        # and timestamp-less ancient history does not spin forever.
+        old = now_ms - 3 * 86400_000
+        state = bridge.scan_events(
+            [ev(1, role="user", at=old)], now_ms=now_ms,
+            session_updated_ms=now_ms)
+        self.assertFalse(state["working"])
+        state = bridge.scan_events(
+            [ev(1, role="user"), ev(2, status=None, text="")],
+            now_ms=now_ms, session_updated_ms=old)
+        self.assertFalse(state["working"])
+        # Fresh evidence works, since clamped to the 2h cap.
+        state = bridge.scan_events(
+            [ev(1, role="user", at=old),
+             ev(2, status=None, text="", at=now_ms)], now_ms=now_ms)
+        self.assertTrue(state["working"])
+        self.assertGreaterEqual(state["since_ms"], now_ms - 2 * 3600_000)
 
 
 class SwitchCacheTest(unittest.TestCase):

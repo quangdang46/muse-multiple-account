@@ -10,6 +10,8 @@ export type AccountUsage = {
   is_paid?: boolean | null
   state?: string | null
   percent_used?: number | null
+  /** False when the payload carried no usage state: percent is unknown, not unlimited. */
+  quota_known?: boolean
   /** Epoch seconds when the quota period resets. */
   resets_at?: number | null
   quota_status?: string | null

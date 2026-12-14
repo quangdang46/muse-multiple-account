@@ -238,15 +238,17 @@ export function sortTasks<T extends { enabled?: boolean; next_run?: string | nul
 
 /** "28%" for a quota badge, "∞" when unlimited, "" when unknown. */
 export function usageBadge(usage?: AccountUsage | null): string {
-  if (!usage) return ""
-  if (usage.percent_used === null || usage.percent_used === undefined) return "∞"
+  if (!usage || usage.quota_known === false) return ""
+  if (usage.percent_used === null) return "∞"
+  if (usage.percent_used === undefined) return ""
   return `${Math.round(usage.percent_used)}%`
 }
 
 export function usageLevel(usage?: AccountUsage | null): "ok" | "warn" | "crit" | "unlimited" | "unknown" {
-  if (!usage) return "unknown"
+  if (!usage || usage.quota_known === false) return "unknown"
   const pct = usage.percent_used
-  if (pct === null || pct === undefined) return "unlimited"
+  if (pct === null) return "unlimited"
+  if (pct === undefined) return "unknown"
   if (pct >= 95) return "crit"
   if (pct >= 80) return "warn"
   return "ok"
@@ -257,8 +259,8 @@ export function usageSummary(usage?: AccountUsage | null): string {
   if (!usage) return ""
   const parts: string[] = []
   if (usage.plan) parts.push(usage.plan)
-  if (usage.percent_used === null || usage.percent_used === undefined) parts.push("unlimited")
-  else if (usage.period_label) parts.push(`${Math.round(usage.percent_used)}% ${usage.period_label}`)
+  if (usage.percent_used === null && usage.quota_known !== false) parts.push("unlimited")
+  else if (usage.period_label && typeof usage.percent_used === "number") parts.push(`${Math.round(usage.percent_used)}% ${usage.period_label}`)
   if (usage.resets_at) parts.push(`resets ${dayLabel(usage.resets_at * 1000)}`)
   return parts.join(" · ")
 }
@@ -273,7 +275,8 @@ export function usageDetail(account: Account): string {
   }
   const lines: string[] = []
   if (u.plan) lines.push(`**Plan:** ${u.plan}${u.is_paid === false ? " (free)" : ""}`)
-  if (u.percent_used === null || u.percent_used === undefined) lines.push("**Quota:** unlimited")
+  if (u.percent_used === null && u.quota_known !== false) lines.push("**Quota:** unlimited")
+  else if (u.percent_used === null || u.percent_used === undefined) lines.push("**Quota:** unknown (not loaded yet)")
   else lines.push(`**Quota used:** ${Math.round(u.percent_used)}%${u.period_label ? ` (${u.period_label})` : ""}`)
   if (u.quota_status) lines.push(`**Status:** ${u.quota_status}`)
   if (u.resets_at) {
@@ -292,6 +295,7 @@ export function usageDetail(account: Account): string {
 export function accountUsagePercent(account: Account): number | null | undefined {
   // percent_used null means unlimited — `??` would erase that into
   // the flat field, so presence wins over nullishness here.
+  if (account.usage && account.usage.quota_known === false) return undefined
   if (account.usage && account.usage.percent_used !== undefined) return account.usage.percent_used
   return account.usage_percent
 }

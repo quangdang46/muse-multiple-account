@@ -164,8 +164,13 @@ def map_usage(payload):
         "plan_code": tier.get("tierCode"),
         "is_paid": bool(tier.get("isPaid")),
         "state": usage.get("state"),
-        # null means unlimited, not unknown
+        # null means unlimited only when the payload actually carries
+        # usage state; a missing/empty usage object is unknown, and
+        # quota_known says which one this is.
         "percent_used": _number(usage.get("percentUsed")),
+        "quota_known": bool(usage) and (
+            "percentUsed" in usage or bool(usage.get("state"))
+            or bool(usage.get("quotaStatus"))),
         "resets_at": _number(usage.get("resetsAt")),
         "quota_status": usage.get("quotaStatus"),
         "period_label": sub.get("statusSubtitle") or payload.get("statusSubtitle"),
