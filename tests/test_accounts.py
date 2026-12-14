@@ -103,6 +103,44 @@ class RegistryTest(unittest.TestCase):
             with self.assertRaisesRegex(accounts.AccountError, "known: default"):
                 accounts.get_account(tmp, "nope")
 
+    def test_login_source_metadata_roundtrip_and_rename_keeps_it(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            accounts.add_account(tmp, "Trading")
+            accounts.update_account(
+                tmp, "trading", login_browser="chrome",
+                login_profile="Profile 3", login_profile_name="Trading VN",
+                login_email="t@example.com")
+            acct, _ = accounts.get_account(tmp, "trading")
+            self.assertEqual(
+                (acct["login_browser"], acct["login_profile"],
+                 acct["login_profile_name"], acct["login_email"]),
+                ("chrome", "Profile 3", "Trading VN", "t@example.com"))
+            row = accounts.public_account(tmp, acct, "trading")
+            self.assertEqual(
+                (row["login_browser"], row["login_profile"],
+                 row["login_profile_name"], row["login_email"]),
+                ("chrome", "Profile 3", "Trading VN", "t@example.com"))
+            # Renaming the account alias must not lose where its login
+            # lives; blank updates must not erase it either.
+            accounts.rename_account(tmp, "trading", "Trading 2")
+            accounts.update_account(tmp, "trading", login_profile_name=" ",
+                                    login_email=None)
+            acct, _ = accounts.get_account(tmp, "trading")
+            self.assertEqual(acct["label"], "Trading 2")
+            self.assertEqual(
+                (acct["login_profile_name"], acct["login_email"]),
+                ("Trading VN", "t@example.com"))
+            # Garbage in the registry file normalizes to None.
+            with open(os.path.join(tmp, "accounts.json")) as fh:
+                registry = json.load(fh)
+            registry["accounts"][1]["login_profile_name"] = 42
+            registry["accounts"][1]["login_email"] = "  "
+            with open(os.path.join(tmp, "accounts.json"), "w") as fh:
+                json.dump(registry, fh)
+            acct, _ = accounts.get_account(tmp, "trading")
+            self.assertIsNone(acct["login_profile_name"])
+            self.assertIsNone(acct["login_email"])
+
     def test_import_connector_copies_only_muse_cookies(self):
         with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryDirectory() as src:
             os.makedirs(os.path.join(src, "accounts", "work"))
@@ -641,12 +679,29 @@ class SupervisorTest(unittest.TestCase):
         finally:
             sup.close()
 
-    def test_demo_has_three_accounts_and_work_approval(self):
+    def test_demo_has_four_accounts_and_work_approval(self):
         with patch.dict(os.environ, {"MUSE_CLI_DEMO_SPEED": "20"}):
             sup = bridge.make_backend(True, lambda n, d: None)
         try:
             rows = sup.dispatch("accounts", {})["accounts"]
-            self.assertEqual([r["id"] for r in rows], ["personal", "work", "research"])
+            self.assertEqual([r["id"] for r in rows],
+                             ["personal", "work", "research", "trading"])
+            # The offline demo account names its source profile + email
+            # so the UI can say exactly where to sign in again.
+            deadline = time.monotonic() + 5
+            trading = next(r for r in rows if r["id"] == "trading")
+            while trading["connection"] != "auth_needed" \
+                    and time.monotonic() < deadline:
+                time.sleep(0.02)
+                trading = next(
+                    r for r in sup.dispatch("accounts", {})["accounts"]
+                    if r["id"] == "trading")
+            self.assertEqual(
+                (trading["connection"], trading["status"],
+                 trading["login_browser"], trading["login_profile"],
+                 trading["login_profile_name"], trading["login_email"]),
+                ("auth_needed", "signed_out", "chrome", "Profile 3",
+                 "Trading VN", "trading@demo.example"))
             res = sup.dispatch("connect", {"account_id": "work"})
             self.assertEqual(res["vm_id"], "demo-vm-work")
             self.assertEqual(res["identity"]["name"], "Muse Work")
@@ -659,11 +714,12 @@ class SupervisorTest(unittest.TestCase):
                               {"account_id": "work"})["profiles"]],
                 [("chrome", "Default", "signed_in"),
                  ("chrome", "Profile 1", "signed_in"),
+                 ("chrome", "Profile 3", "signed_out"),
                  ("firefox", "research.default-release", "signed_out"),
                  ("brave", "Profile 2", "signed_out"),
                  ("edge", "Default", "unknown")])
             usage = {aid: sup.dispatch("account_usage", {"account_id": aid})
-                     for aid in ("personal", "work", "research")}
+                     for aid in ("personal", "work", "research", "trading")}
             self.assertEqual(usage["personal"]["usage"]["percent_used"], 28)
             self.assertIsNone(usage["work"]["usage"]["percent_used"])
             self.assertEqual(usage["work"]["usage"]["state"], "UNLIMITED")
@@ -844,6 +900,7 @@ class HealthAndOverviewTest(unittest.TestCase):
             res = sup.dispatch("account_remove", {"account_id": "work"})
             self.assertEqual(res["active_account_id"], "personal")
             sup.dispatch("account_remove", {"account_id": "research"})
+            sup.dispatch("account_remove", {"account_id": "trading"})
             with self.assertRaisesRegex(bridge.BadRequest, "last account"):
                 sup.dispatch("account_remove", {"account_id": "personal"})
         finally:
@@ -974,8 +1031,12 @@ class HealthAndOverviewTest(unittest.TestCase):
 class SyncChromeTest(unittest.TestCase):
     """Auto-import: Chrome profiles already signed in become accounts."""
 
-    def login(self, profile, value, expires=4102444800, browser="chrome"):
-        return {"browser": browser, "profile": profile, "expires": expires,
+    def login(self, profile, value, expires=4102444800, browser="chrome",
+              profile_name=None):
+        return {"browser": browser,
+                "browser_label": browser.title(), "profile": profile,
+                "profile_name": profile_name or profile,
+                "expires": expires,
                 "jar": [{"name": "hatch_sess", "value": value,
                          "domain": ".muse.ai", "path": "/", "secure": True,
                          "expires": expires}]}
@@ -1002,13 +1063,17 @@ class SyncChromeTest(unittest.TestCase):
             accounts.mark_checked(tmp, "work", status="signed_in",
                                   vm_id="vm-work")
             found = {"logins": [
-                        self.login("Profile 4", "new-work", expires=4102444800),
+                        self.login("Profile 4", "new-work", expires=4102444800,
+                                   profile_name="Work VN"),
                         self.login("Profile 7", "trading-old", expires=4000000000),
-                        self.login("Profile 8", "trading-new", expires=4200000000),
+                        self.login("Profile 8", "trading-new", expires=4200000000,
+                                   profile_name="Trading VN"),
                         self.login("Profile 9", "dead")],
                      "skipped": [{"browser": "chrome", "profile": "Profile 2",
+                                  "profile_name": "Old VN",
                                   "reason": "muse.ai login has expired"}]}
-            sessions = {"new-work": {"vm_id": "vm-work"},
+            sessions = {"new-work": {"vm_id": "vm-work",
+                                     "email": "w@example.com"},
                         "trading-old": {"vm_id": "vm-trading"},
                         "trading-new": {"vm_id": "vm-trading",
                                         "user": {"name": "Trading Muse",
@@ -1041,6 +1106,33 @@ class SyncChromeTest(unittest.TestCase):
             self.assertEqual((trading["status"], trading["vm_id"],
                               trading["identity_name"]),
                              ("signed_in", "vm-trading", "Trading Muse"))
+            # Summary rows name the source profile + email, and the
+            # registry records them for the imported account and for
+            # the pre-existing account matched by vm alike.
+            imported = summary["imported"][0]
+            self.assertEqual(
+                (imported["browser_label"], imported["profile_name"],
+                 imported["email"]),
+                ("Chrome", "Trading VN", "t@example.com"))
+            updated = summary["updated"][0]
+            self.assertEqual(
+                (updated["browser_label"], updated["profile_name"],
+                 updated["email"]),
+                ("Chrome", "Work VN", "w@example.com"))
+            skipped_old = next(r for r in summary["skipped"]
+                               if r["profile"] == "Profile 2")
+            self.assertEqual(
+                (skipped_old["browser_label"], skipped_old["profile_name"],
+                 skipped_old["email"]), ("Chrome", "Old VN", None))
+            self.assertEqual(
+                (trading["login_browser"], trading["login_profile"],
+                 trading["login_profile_name"], trading["login_email"]),
+                ("chrome", "Profile 8", "Trading VN", "t@example.com"))
+            work_row = next(r for r in rows if r["id"] == "work")
+            self.assertEqual(
+                (work_row["login_browser"], work_row["login_profile"],
+                 work_row["login_profile_name"], work_row["login_email"]),
+                ("chrome", "Profile 4", "Work VN", "w@example.com"))
             # A second sync updates both, imports nothing, deletes nothing.
             again = self.sync(tmp, found, sessions)
             self.assertEqual(again["imported"], [])
@@ -1072,14 +1164,34 @@ class SyncChromeTest(unittest.TestCase):
             self.assertEqual(summary["imported"][0]["label"],
                              "Chrome Profile 4")
 
+    def test_label_falls_back_to_real_profile_name(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            found = {"logins": [self.login("Profile 3", "solo",
+                                           profile_name="Trading VN")],
+                     "skipped": []}
+            summary = self.sync(tmp, found, {"solo": {"vm_id": "vm-solo"}})
+            self.assertEqual(summary["imported"][0]["label"], "Trading VN")
+            acct, _ = accounts.get_account(tmp, "trading-vn")
+            self.assertEqual(
+                (acct["login_profile"], acct["login_profile_name"],
+                 acct["login_email"]),
+                ("Profile 3", "Trading VN", None))
+
     def test_dry_run_writes_nothing(self):
         with tempfile.TemporaryDirectory() as tmp:
-            found = {"logins": [self.login("Profile 4", "solo")],
+            found = {"logins": [self.login("Profile 4", "solo",
+                                           profile_name="Solo VN")],
                      "skipped": []}
-            summary = self.sync(tmp, found, {"solo": {"vm_id": "vm-solo"}},
-                                dry_run=True)
+            summary = self.sync(
+                tmp, found,
+                {"solo": {"vm_id": "vm-solo", "email": "s@example.com"}},
+                dry_run=True)
             self.assertTrue(summary["dry_run"])
             self.assertEqual(summary["imported"][0]["id"], None)
+            self.assertEqual(
+                (summary["imported"][0]["profile_name"],
+                 summary["imported"][0]["email"]),
+                ("Solo VN", "s@example.com"))
             self.assertFalse(os.path.exists(os.path.join(tmp, "accounts.json")))
             self.assertFalse(os.path.exists(os.path.join(tmp, "accounts")))
 
@@ -1188,7 +1300,13 @@ class LoginPickerSupervisorTest(unittest.TestCase):
             accounts.mark_checked(tmp, "work", status="signed_in",
                                   vm_id="vm-work")
             accounts.update_account(tmp, "work", login_browser="chrome",
-                                    login_profile="Profile 1")
+                                    login_profile="Profile 1",
+                                    login_email="w@example.com")
+            # Registered before source metadata existed: matched by vm
+            # on rescan, which must backfill where its login lives.
+            accounts.add_account(tmp, "Trading")
+            accounts.mark_checked(tmp, "trading", status="signed_in",
+                                  vm_id="vm-trading")
             events = []
             rows = [self.profile(),
                     self.profile("chrome", "Profile 7", "Trading"),
@@ -1207,21 +1325,50 @@ class LoginPickerSupervisorTest(unittest.TestCase):
                                  return_value=(self.jar(), "chrome")) as read, \
                     patch.object(cli, "fetch_session_info",
                                  return_value={"vm_id": "vm-trading",
-                                               "name": "Trading"}):
+                                               "name": "Trading Muse",
+                                               "email": "t@example.com"}):
                 sup = self.supervisor(tmp, events)
                 try:
                     res = sup.dispatch("login_profiles_list", {})
                     by_id = {r["id"]: r for r in res["profiles"]}
-                    # Source match needs no decrypt/probe.
+                    # Source match needs no decrypt/probe, carries the
+                    # account alias + email, and backfills the display
+                    # name the registry was missing.
                     self.assertEqual(
                         (by_id["chrome:Profile 1"]["account_id"],
                          by_id["chrome:Profile 1"]["vm_id"],
-                         by_id["chrome:Profile 1"]["imported"]),
-                        ("work", "vm-work", True))
-                    # Unknown signed-in profile matched by vm probe.
-                    self.assertEqual(by_id["chrome:Profile 7"]["vm_id"],
-                                     "vm-trading")
-                    self.assertFalse(by_id["chrome:Profile 7"]["imported"])
+                         by_id["chrome:Profile 1"]["imported"],
+                         by_id["chrome:Profile 1"]["account_alias"],
+                         by_id["chrome:Profile 1"]["identity_email"]),
+                        ("work", "vm-work", True, "Work", "w@example.com"))
+                    work_acct, _ = accounts.get_account(tmp, "work")
+                    self.assertEqual(work_acct["login_profile_name"], "Work")
+                    # Signed-in profile matched by vm probe: alias +
+                    # email on the row, source metadata backfilled.
+                    trading_row = by_id["chrome:Profile 7"]
+                    self.assertEqual(
+                        (trading_row["vm_id"], trading_row["account_id"],
+                         trading_row["account_alias"],
+                         trading_row["identity_email"],
+                         trading_row["imported"]),
+                        ("vm-trading", "trading", "Trading",
+                         "t@example.com", True))
+                    trading_acct, _ = accounts.get_account(tmp, "trading")
+                    self.assertEqual(
+                        (trading_acct["login_browser"],
+                         trading_acct["login_profile"],
+                         trading_acct["login_profile_name"],
+                         trading_acct["login_email"],
+                         trading_acct["identity_name"]),
+                        ("chrome", "Profile 7", "Trading",
+                         "t@example.com", "Trading Muse"))
+                    # The public account row exposes the same metadata.
+                    accounts_row = accounts.public_account(
+                        tmp, trading_acct, "default")
+                    self.assertEqual(
+                        (accounts_row["login_profile_name"],
+                         accounts_row["login_email"]),
+                        ("Trading", "t@example.com"))
                     self.assertEqual(
                         by_id["firefox:plain.default"]["login_state"],
                         "signed_out")
@@ -1243,9 +1390,11 @@ class LoginPickerSupervisorTest(unittest.TestCase):
             events = []
             rows = [self.profile(),
                     self.profile("chrome", "Profile 7", "Trading")]
-            sessions = {"work-secret": {"vm_id": "vm-work", "name": "Work"},
+            sessions = {"work-secret": {"vm_id": "vm-work", "name": "Work",
+                                        "email": "w@example.com"},
                         "trading-secret": {"vm_id": "vm-trading",
-                                           "name": "Trading"}}
+                                           "name": "Trading",
+                                           "email": "t@example.com"}}
             def fetch(cookies):
                 for marker, info in sessions.items():
                     if marker in cookies:
@@ -1290,8 +1439,26 @@ class LoginPickerSupervisorTest(unittest.TestCase):
                     acct, _ = accounts.get_account(tmp, "trading")
                     self.assertEqual(
                         (acct["login_browser"], acct["login_profile"],
+                         acct["login_profile_name"], acct["login_email"],
                          acct["vm_id"]),
-                        ("chrome", "Profile 7", "vm-trading"))
+                        ("chrome", "Profile 7", "Trading",
+                         "t@example.com", "vm-trading"))
+                    work_acct, _ = accounts.get_account(tmp, "work")
+                    self.assertEqual(
+                        (work_acct["login_profile_name"],
+                         work_acct["login_email"]),
+                        ("Work", "w@example.com"))
+                    self.assertEqual(
+                        (imported["profile"]["identity_email"],
+                         imported["profile"]["account_alias"],
+                         imported["summary"]["imported"][0]["profile_name"],
+                         imported["summary"]["imported"][0]["email"]),
+                        ("t@example.com", "Trading", "Trading",
+                         "t@example.com"))
+                    self.assertEqual(
+                        (imported["account"]["login_profile_name"],
+                         imported["account"]["login_email"]),
+                        ("Trading", "t@example.com"))
                     # Importing the same profile again updates, never
                     # registers a duplicate.
                     again = sup.dispatch(
@@ -1448,9 +1615,20 @@ class LoginPickerSupervisorTest(unittest.TestCase):
                 [(r["id"], r["login_state"], r["account_id"]) for r in rows],
                 [("chrome:Default", "signed_in", "personal"),
                  ("chrome:Profile 1", "signed_in", "work"),
-                 ("firefox:research.default-release", "signed_out", None),
+                 ("chrome:Profile 3", "signed_out", "trading"),
+                 ("firefox:research.default-release", "signed_out",
+                  "research"),
                  ("brave:Profile 2", "signed_out", None),
                  ("edge:Default", "unknown", None)])
+            trading_profile = next(r for r in rows
+                                   if r["id"] == "chrome:Profile 3")
+            self.assertEqual(
+                (trading_profile["browser_label"],
+                 trading_profile["profile_name"],
+                 trading_profile["identity_email"],
+                 trading_profile["account_alias"]),
+                ("Chrome", "Trading VN", "trading@demo.example",
+                 "Trading"))
             updated = sup.dispatch("login_profile_import",
                                    {"profile_id": "chrome:Default"})
             self.assertEqual((updated["action"],
@@ -1462,6 +1640,24 @@ class LoginPickerSupervisorTest(unittest.TestCase):
                  "profile": "research.default-release", "wait": True})
             self.assertEqual((opened["action"], opened["account"]["id"]),
                              ("updated", "research"))
+            # Signing in again in the offline account's source profile
+            # brings it back online.
+            opened = sup.dispatch(
+                "login_profile_open",
+                {"browser": "chrome", "profile": "Profile 3",
+                 "wait": True})
+            self.assertEqual((opened["action"], opened["account"]["id"],
+                              opened["profile"]["login_state"]),
+                             ("updated", "trading", "signed_in"))
+            deadline = time.monotonic() + 5
+            trading = opened["account"]
+            while trading["connection"] != "online" \
+                    and time.monotonic() < deadline:
+                time.sleep(0.02)
+                trading = next(
+                    r for r in sup.dispatch("accounts", {})["accounts"]
+                    if r["id"] == "trading")
+            self.assertEqual(trading["connection"], "online")
             with self.assertRaisesRegex(bridge.BadRequest, "macOS-only"):
                 sup.dispatch("login_profile_open",
                              {"browser": "edge", "profile": "Default"})

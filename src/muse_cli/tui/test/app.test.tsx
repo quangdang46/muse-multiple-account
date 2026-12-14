@@ -180,7 +180,7 @@ describe("App", () => {
     })
   })
 
-  test("sidebar renders an icon per account state, one line each", async () => {
+  test("sidebar renders an icon per account state; broken accounts get a source line", async () => {
     const { frame, store } = await mount(144, 44)
     await frame((x) => x.includes("Research"))
     const now = Date.now()
@@ -203,7 +203,11 @@ describe("App", () => {
     const line = (label: string) => side.find((l) => l.includes(label))!
     const labels = ["OfflineAcct", "SigninAcct", "ConnectingAcct", "ToolAcct", "BrowserAcct", "IdleAcct"]
     const indices = labels.map((label) => side.findIndex((l) => l.includes(label)))
-    expect(indices).toEqual(indices.map((_, i) => indices[0]! + i))
+    // One line each, except offline/sign-in accounts carry a source
+    // sub-line ("chưa rõ profile — Rescan" here: no login metadata).
+    expect(indices).toEqual([0, 2, 4, 5, 6, 7].map((n) => indices[0]! + n))
+    expect(side[indices[0]! + 1]).toContain("chưa rõ profile")
+    expect(side[indices[1]! + 1]).toContain("Rescan")
     expect(line("OfflineAcct")).toMatch(/✕\s+OfflineAcct/)
     expect(line("SigninAcct")).toMatch(/!\s+SigninAcct/)
     expect(line("ConnectingAcct")).toMatch(/◌\s+ConnectingAcct/)

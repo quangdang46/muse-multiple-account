@@ -901,6 +901,40 @@ def _jar_header(jar):
     return "; ".join(f"{c['name']}={c['value']}" for c in jar)
 
 
+def _login_source_meta(login):
+    """Display metadata for one detected login, for summary rows.
+
+    profile_name is the name the browser shows for the profile (the
+    directory when it recorded none), so a summary — and later the
+    account row — can tell the user exactly which profile to sign in
+    again instead of a truncated "Chrome Profile …".
+    """
+    browser = login.get("browser")
+    profile = login.get("profile")
+    return {"browser": browser,
+            "browser_label": login.get("browser_label")
+            or browsers.browser_label(browser),
+            "profile": profile,
+            "profile_name": login.get("profile_name") or profile,
+            "email": login.get("email")}
+
+
+def _record_login_source(account_id, login):
+    """Remember which browser profile an account came from.
+
+    A profile_name that is just the directory adds nothing over
+    login_profile and must not overwrite a real display name recorded
+    earlier, so only a distinct name is stored.
+    """
+    meta = _login_source_meta(login)
+    name = meta["profile_name"]
+    account_store.update_account(
+        CONFIG_DIR, account_id, login_browser=meta["browser"],
+        login_profile=meta["profile"],
+        login_profile_name=name if name and name != meta["profile"] else None,
+        login_email=meta["email"])
+
+
 def sync_chrome_accounts(dry_run=False):
     """Auto-import every browser profile's muse.ai login as an account.
 
@@ -912,14 +946,15 @@ def sync_chrome_accounts(dry_run=False):
     """
     found = browsers.read_all_logins()
     summary = {"imported": [], "updated": [],
-               "skipped": list(found.get("skipped") or [])}
+               "skipped": [{**_login_source_meta(row), **row}
+                           for row in found.get("skipped") or []]}
     if dry_run:
         summary["dry_run"] = True
 
     # Probe each detected login for the account it belongs to.
     probed = []
     for login in found.get("logins") or []:
-        row = {"browser": login["browser"], "profile": login["profile"]}
+        row = _login_source_meta(login)
         try:
             info = fetch_session_info(_jar_header(login["jar"]))
         except Exception as e:
@@ -943,15 +978,14 @@ def sync_chrome_accounts(dry_run=False):
         if current is None or rank > (current["expires"] or float("inf")):
             if current is not None:
                 summary["skipped"].append({
-                    "browser": current["browser"],
-                    "profile": current["profile"],
+                    **_login_source_meta(current),
                     "reason": "same muse.ai account as "
                               f"{login['browser']} ({login['profile']}); "
                               "kept the newer login"})
             by_vm[login["vm_id"]] = login
         else:
             summary["skipped"].append({
-                "browser": login["browser"], "profile": login["profile"],
+                **_login_source_meta(login),
                 "reason": "same muse.ai account as "
                           f"{current['browser']} ({current['profile']}); "
                           "kept the newer login"})
@@ -979,8 +1013,7 @@ def sync_chrome_accounts(dry_run=False):
                                            status="signed_in", vm_id=vm_id)
 
     for login in by_vm.values():
-        base = {"browser": login["browser"], "profile": login["profile"],
-                "vm_id": login["vm_id"],
+        base = {**_login_source_meta(login), "vm_id": login["vm_id"],
                 "identity_name": login["identity_name"]}
         acct = known.get(login["vm_id"])
         if acct is not None:
@@ -997,11 +1030,21 @@ def sync_chrome_accounts(dry_run=False):
                     CONFIG_DIR, acct["id"], status="signed_in",
                     vm_id=login["vm_id"],
                     identity_name=login["identity_name"])
+                # An account registered before source metadata existed
+                # (matched here by vm) gains it now, so its row can name
+                # the profile to sign in again.
+                _record_login_source(acct["id"], login)
             summary["updated"].append(
                 {**base, "id": acct["id"], "label": acct["label"]})
             continue
-        label = login["identity_name"] or login["email"] or \
-            f"{login['browser'].title()} {login['profile']}"
+        # A real profile display name ("Trading VN") beats the directory
+        # ("Chrome Profile 3", which the account list truncates); the
+        # directory form stays when the browser recorded no name.
+        profile_name = base["profile_name"]
+        label = login["identity_name"] or login["email"] or (
+            profile_name if profile_name
+            and profile_name != login["profile"]
+            else f"{base['browser_label']} {login['profile']}")
         if dry_run:
             summary["imported"].append({**base, "id": None, "label": label})
             continue
@@ -1013,6 +1056,7 @@ def sync_chrome_accounts(dry_run=False):
         account_store.mark_checked(CONFIG_DIR, acct["id"],
                                    status="signed_in", vm_id=login["vm_id"],
                                    identity_name=login["identity_name"])
+        _record_login_source(acct["id"], login)
         known[login["vm_id"]] = acct
         summary["imported"].append(
             {**base, "id": acct["id"], "label": acct["label"]})

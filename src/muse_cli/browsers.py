@@ -34,6 +34,11 @@ BROWSERS = {
     "chromium": ("Chromium", "Chromium Safe Storage", "Chromium"),
 }
 
+BROWSER_LABELS = {
+    "chrome": "Chrome", "chromium": "Chromium", "brave": "Brave",
+    "edge": "Edge", "arc": "Arc", "firefox": "Firefox",
+}
+
 KEYCHAIN_WAIT = 120   # seconds; macOS shows an Allow dialog the first time
 
 CHROMIUM_SQL = ("SELECT host_key, name, path, is_secure, expires_utc, value, encrypted_value "
@@ -295,15 +300,42 @@ def _read_chromium(browser, key_for, decrypt, profile=None):
                              ", ".join(sorted({f"{n} {p}" for n, p, _ in stores})))
 
 
+def browser_label(browser):
+    return BROWSER_LABELS.get(browser, str(browser or "").title())
+
+
+def _profile_display_name(browser, profile, firefox_names=None):
+    """The name the browser itself shows for a profile directory.
+
+    Chromium keeps it in Local State / the profile's Preferences, Firefox
+    in profiles.ini; either beats showing the user "Profile 3" when they
+    need to find that profile to sign in again. Falls back to the
+    directory name when the browser recorded no display name.
+    """
+    if not profile:
+        return None
+    if browser == "firefox":
+        names = firefox_names if firefox_names is not None \
+            else _firefox_profile_names()
+        return names.get(profile, profile)
+    if browser in BROWSERS:
+        return _chromium_profile_name(
+            os.path.join(SUPPORT, BROWSERS[browser][0]), profile)
+    return profile
+
+
 def login_profiles():
     """Browser profiles holding a muse.ai login, without decrypting anything.
 
-    Rows: {"browser", "profile", "expires"} where expires is the hatch_sess
-    expiry (0 = session cookie). This is how a user finds the --profile
-    value that holds their second account.
+    Rows: {"browser", "browser_label", "profile", "profile_name",
+    "expires"} where profile is the directory, profile_name the name the
+    browser shows for it, and expires the hatch_sess expiry (0 = session
+    cookie). This is how a user finds the --profile value that holds
+    their second account.
     """
     now = time.time()
     rows = []
+    firefox_names = _firefox_profile_names()
     for path in _firefox_paths():
         try:
             jar = _muse_rows(path, FIREFOX_SQL)
@@ -313,8 +345,12 @@ def login_profiles():
                 if name == "hatch_sess" and value]
         sess = [e for e in sess if not e or e > now]
         if sess:
+            profile = os.path.basename(os.path.dirname(path))
             rows.append({"browser": "firefox",
-                         "profile": os.path.basename(os.path.dirname(path)),
+                         "browser_label": browser_label("firefox"),
+                         "profile": profile,
+                         "profile_name": _profile_display_name(
+                             "firefox", profile, firefox_names),
                          "expires": max(sess)})
     if supported():
         for name, profile, path in cookie_stores():
@@ -326,7 +362,11 @@ def login_profiles():
                     if r[1] == "hatch_sess" and (r[5] or r[6])]
             sess = [e for e in sess if not e or e > now]
             if sess:
-                rows.append({"browser": name, "profile": profile,
+                rows.append({"browser": name,
+                             "browser_label": browser_label(name),
+                             "profile": profile,
+                             "profile_name": _profile_display_name(
+                                 name, profile),
                              "expires": max(sess)})
     return sorted(rows, key=lambda r: (r["browser"], r["profile"]))
 
@@ -335,17 +375,23 @@ def read_all_logins(key_for=_safe_storage_key, decrypt=_aes_cbc_decrypt):
     """Every browser profile's muse.ai login, decrypted, for auto-import.
 
     Returns {"logins": [...], "skipped": [...]}. A login row carries
-    browser/profile/expires plus the cookie jar (values stay in memory;
-    callers must never print them). Profiles whose hatch_sess expired or
-    cannot be read land in skipped with the reason. The keychain is asked
-    at most once per Chromium browser, and only for browsers that hold an
-    unexpired login.
+    browser/browser_label/profile/profile_name/expires plus the cookie
+    jar (values stay in memory; callers must never print them). Profiles
+    whose hatch_sess expired or cannot be read land in skipped with the
+    reason and, when the profile is known, its display name too. The
+    keychain is asked at most once per Chromium browser, and only for
+    browsers that hold an unexpired login.
     """
     now = time.time()
     logins, skipped = [], []
+    firefox_names = _firefox_profile_names()
 
     def note(browser, profile, reason):
-        skipped.append({"browser": browser, "profile": profile,
+        skipped.append({"browser": browser,
+                        "browser_label": browser_label(browser),
+                        "profile": profile,
+                        "profile_name": _profile_display_name(
+                            browser, profile, firefox_names),
                         "reason": reason})
 
     for path in _firefox_paths():
@@ -367,7 +413,11 @@ def read_all_logins(key_for=_safe_storage_key, decrypt=_aes_cbc_decrypt):
         if not live:
             note("firefox", profile, "muse.ai login has expired")
             continue
-        logins.append({"browser": "firefox", "profile": profile,
+        logins.append({"browser": "firefox",
+                       "browser_label": browser_label("firefox"),
+                       "profile": profile,
+                       "profile_name": _profile_display_name(
+                           "firefox", profile, firefox_names),
                        "expires": max(live), "jar": jar})
 
     if not supported():
@@ -413,7 +463,10 @@ def read_all_logins(key_for=_safe_storage_key, decrypt=_aes_cbc_decrypt):
         if not any(c["name"] == "hatch_sess" and c["value"] for c in jar):
             note(name, profile, "no valid hatch_sess cookie")
             continue
-        logins.append({"browser": name, "profile": profile,
+        logins.append({"browser": name,
+                       "browser_label": browser_label(name),
+                       "profile": profile,
+                       "profile_name": _profile_display_name(name, profile),
                        "expires": max(live), "jar": jar})
     logins.sort(key=lambda r: (r["browser"], r["profile"]))
     return {"logins": logins, "skipped": skipped}
@@ -1043,10 +1096,6 @@ def read_dedicated_profile(profile_dir, timeout=30, poll=DEDICATED_POLL,
 # never returns cookie values; on an OS where a Chromium profile cannot be
 # read back (anything but macOS) the row says so instead of guessing.
 
-BROWSER_LABELS = {
-    "chrome": "Chrome", "chromium": "Chromium", "brave": "Brave",
-    "edge": "Edge", "arc": "Arc", "firefox": "Firefox",
-}
 _BROWSER_ORDER = ("chrome", "chromium", "brave", "edge", "arc", "firefox")
 
 # Chromium user-data dirs off macOS (macOS uses BROWSERS under SUPPORT).

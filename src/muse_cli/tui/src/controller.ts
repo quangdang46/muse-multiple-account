@@ -3,7 +3,7 @@ import { Bridge, BridgeError } from "./bridge"
 import { readClipboardImage } from "./clipboard"
 import { accountUsagePercent, sortTasks, usageDetail } from "./format"
 import {
-  accountAlias, loginProfileView, mentionCandidates, parseAliasArg, parseGoalArg,
+  accountAlias, accountLoginProfile, loginProfileView, mentionCandidates, parseAliasArg, parseGoalArg,
   parseNeedsReply, type Mention,
 } from "./mentions"
 import type { Account, AccountActivity, Approval, ApprovalOption, Chat, ChromeSyncSummary, Events, LoginProfile, Message, Methods, OrchActionParams, OrchChat, OrchSpec, Task, TaskRun } from "./protocol"
@@ -1336,6 +1336,22 @@ export class Controller {
     }
   }
 
+  /** "Mở profile" on a signed-out/offline account: reopen the exact
+   *  browser profile its login came from at muse.ai and wait in the
+   *  picker (auto-imports once signed in). No recorded source profile
+   *  → the picker itself, so the user can find it by name. */
+  openAccountProfile(account: Account) {
+    const profile = accountLoginProfile(account)
+    if (!profile) return this.openLoginPicker("chat")
+    if (!this.s.loginPicker) {
+      this.store.set({
+        overlay: { kind: "login" },
+        loginPicker: { status: "waiting", profiles: [profile], index: 0, from: "chat", waitingKey: null },
+      })
+    }
+    void this.pickLoginProfile(profile)
+  }
+
   /** Enter/click on a profile: import when signed in, open + wait when not. */
   async pickLoginProfile(profile: LoginProfile) {
     const view = loginProfileView(profile)
@@ -1345,13 +1361,13 @@ export class Controller {
       await this.bridge.request("login_profile_open",
         { browser: view.browser, profile: view.profile, ...(profile.id ? { id: profile.id } : {}) },
         this.accountTimeoutMs)
-      this.toast(`Đang chờ đăng nhập muse.ai trong ${view.browser} · ${view.name}…`, "info")
+      this.toast(`Đang chờ đăng nhập muse.ai trong ${view.browserLabel} · ${view.profileName} (${view.profileDir})…`, "info")
     } catch (e) {
       this.setLoginPicker({
         status: "error", waitingKey: null,
         error: /unknown method/i.test(errText(e))
           ? "Bridge chưa hỗ trợ login_profile_open — mở muse.ai trong profile đó, đăng nhập, rồi Rescan (hoặc ⟳ Import)."
-          : `Không mở được ${view.browser} · ${view.name}: ${errText(e)}`,
+          : `Không mở được ${view.browserLabel} · ${view.profileName} (${view.profileDir}): ${errText(e)}`,
       })
     }
   }
@@ -1366,7 +1382,7 @@ export class Controller {
       if (res.accounts?.length) this.setAccounts(res.accounts, res.active_account_id)
       else await this.refreshAccounts()
       const label = res.account?.label || view.accountLabel || view.name
-      this.toast(`✓ Đã import ${label} từ ${view.browser} · ${view.name}`, "success")
+      this.toast(`✓ Đã import ${label} từ ${view.browserLabel} · ${view.profileName} (${view.profileDir})`, "success")
       this.closeLoginPicker()
       void this.refreshUsage()
     } catch (e) {

@@ -27,6 +27,9 @@ export type FakeOptions = {
   orchNoAccount?: boolean
   /** login_* bridge methods are unknown, like an older bridge. */
   loginFails?: boolean
+  /** Two extra signed-out accounts: one with a recorded source
+   *  profile, one without any login metadata. */
+  brokenAccounts?: boolean
 }
 
 const now = Date.now()
@@ -60,20 +63,43 @@ export function fakeData() {
 export function createFakeTransport(opts: FakeOptions = {}): Transport & { sent: any[]; emitEvent: (event: string, data: unknown) => void; setApprovals: (rows: any[], accountId?: string) => void } {
   const accounts: any[] = [
     { id: "personal", label: "Personal", alias: "per", auto_approve: "off", status: "signed_in", connection: "online", has_cookies: true,
-      identity_name: "Test Muse", vm_id: "vm-personal", unread: 2, approvals: 0, pending_approvals: 0,
+      identity_name: "Test Muse", login_browser: "chrome", login_profile: "Default",
+      login_profile_name: "Personal", login_email: "personal@example.com", vm_id: "vm-personal", unread: 2, approvals: 0, pending_approvals: 0,
       thinking: false, working: false, working_since: null, last_activity_at: now - 2 * min,
       activity: "idle", activity_label: "idle",
       last_used_at: new Date(now - 5 * min).toISOString(),
       last_checked_at: Math.floor((now - 12 * min) / 1000),
       cookie_expires_at: Math.floor(now / 1000) + 3 * 24 * 3600, usage_percent: 28 },
     { id: "work", label: "Work", alias: "wrk", auto_approve: "all", status: "signed_in", connection: "online", has_cookies: true,
-      identity_name: "Work Muse", vm_id: "vm-work", unread: 1, approvals: 1, pending_approvals: 1,
+      identity_name: "Work Muse", login_browser: "brave", login_profile: "Profile 1",
+      login_profile_name: "Work", login_email: "work@example.com", vm_id: "vm-work", unread: 1, approvals: 1, pending_approvals: 1,
       thinking: true, working: true, working_since: now - 5 * min, last_activity_at: now - min,
       activity: "approval", activity_label: "approval",
       last_used_at: Math.floor((now - 2 * 60 * min) / 1000),
       last_checked_at: new Date(now - 26 * 60 * min).toISOString(),
       cookie_expires_at: Math.floor(now / 1000) + 90 * 24 * 3600, usage_percent: null },
   ]
+  if (opts.brokenAccounts) {
+    accounts.push(
+      { id: "chrome-profile-3", label: "Chrome Profile 3", alias: "cp3", auto_approve: "off",
+        status: "signed_out", connection: "auth_needed", has_cookies: true,
+        identity_name: "Trading Muse", login_browser: "chrome", login_profile: "Profile 3",
+        login_profile_name: "Trading Age", login_email: "trading.age@example.com",
+        connection_detail: "saved login was refused by muse.ai (401) — sign in again in the source profile",
+        vm_id: "vm-trading", unread: 0, approvals: 0, pending_approvals: 0,
+        thinking: false, working: false, working_since: null, last_activity_at: now - 60 * min,
+        activity: "auth", activity_label: "sign-in needed",
+        last_used_at: null, last_checked_at: Math.floor(now / 1000),
+        cookie_expires_at: null, usage_percent: null },
+      { id: "mystery", label: "Mystery", alias: "mys", auto_approve: "off",
+        status: "signed_out", connection: "offline", has_cookies: true,
+        identity_name: null, vm_id: null, unread: 0, approvals: 0, pending_approvals: 0,
+        thinking: false, working: false, working_since: null, last_activity_at: null,
+        activity: "offline", activity_label: "offline",
+        last_used_at: null, last_checked_at: null,
+        cookie_expires_at: null, usage_percent: null },
+    )
+  }
   const byAccount: Record<string, ReturnType<typeof fakeData>> = { personal: fakeData(), work: fakeData() }
   byAccount.work!.sessions[1] = { ...byAccount.work!.sessions[1]!, session_id: "s-sprint", title: "Sprint board", unread: 1 }
   byAccount.work!.messages.main = [
@@ -185,13 +211,30 @@ export function createFakeTransport(opts: FakeOptions = {}): Transport & { sent:
   // one signed-out profile that "signs in" after login_profile_open +
   // the next list (the picker's Rescan/poll).
   const loginProfiles: any[] = [
-    { browser: "chrome", profile: "Default", name: "Default", logged_in: true,
-      account_id: "personal", account_label: "Personal", account_alias: "per" },
-    { browser: "chrome", profile: "Profile 7", name: "Profile 7 · Research", logged_in: true,
-      account_id: "research", account_label: "Research", account_alias: "res" },
-    { browser: "brave", profile: "Profile 1", name: "Profile 1 · Work", logged_in: true,
-      account_id: "work", account_label: "Work", account_alias: "wrk" },
-    { browser: "chrome", profile: "Profile 9", name: "Profile 9 · New account", logged_in: false },
+    { browser: "chrome", browser_label: "Chrome", profile: "Default", profile_name: "Personal",
+      name: "Personal", logged_in: true, login_state: "signed_in",
+      account_id: "personal", account_label: "Personal", account_alias: "per",
+      identity_name: "Test Muse", identity_email: "personal@example.com" },
+    { browser: "chrome", browser_label: "Chrome", profile: "Profile 7",
+      profile_name: "Research — thị trường châu Á và các sàn giao dịch dài hạn",
+      name: "Research", logged_in: true, login_state: "signed_in",
+      account_id: "research", account_label: "Research", account_alias: "res",
+      identity_name: "Research Muse", identity_email: "research@example.com" },
+    { browser: "brave", browser_label: "Brave", profile: "Profile 1", profile_name: "Work",
+      name: "Work", logged_in: true, login_state: "signed_in",
+      account_id: "work", account_label: "Work", account_alias: "wrk",
+      identity_name: "Work Muse", identity_email: "work@example.com" },
+    { browser: "chrome", browser_label: "Chrome", profile: "Profile 9",
+      profile_name: "New account", name: "New account",
+      logged_in: false, login_state: "signed_out" },
+    { browser: "edge", browser_label: "Edge", profile: "Default", profile_name: "Default",
+      name: "Default", logged_in: null, login_state: "unknown", readable: false,
+      error: "reading Edge profiles directly is macOS-only; sign in with Chrome or use the dedicated sign-in window instead" },
+    { browser: "chrome", browser_label: "Chrome", profile: "Profile 3",
+      profile_name: "Trading Age", name: "Trading Age",
+      logged_in: false, login_state: "signed_out",
+      account_id: "chrome-profile-3", account_label: "Chrome Profile 3", account_alias: "cp3",
+      identity_name: "Trading Muse", identity_email: "trading.age@example.com" },
   ]
   let loginOpenedKey: string | null = null
 

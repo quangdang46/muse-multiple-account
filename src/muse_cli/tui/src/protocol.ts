@@ -35,6 +35,21 @@ export type Account = {
   connection_detail?: string | null
   vm_id?: string | null
   identity_name?: string | null
+  /** Browser profile this account's login came from, so a signed-out
+   *  account can say exactly which profile to reopen. `login_browser`
+   *  is the bridge id ("chrome"), `login_profile` the profile
+   *  directory ("Profile 3"), `login_profile_name` its display name
+   *  in the browser ("Trading Age"). Absent on older bridges and on
+   *  accounts imported before the source was recorded. */
+  login_browser?: string | null
+  login_browser_label?: string | null
+  login_profile?: string | null
+  login_profile_name?: string | null
+  login_email?: string | null
+  identity_email?: string | null
+  /** Why the last connect/login attempt failed, when the bridge says. */
+  login_error?: string | null
+  error?: string | null
   has_cookies?: boolean
   /** ISO string or epoch (s or ms), depending on the bridge build. */
   last_used_at?: string | number | null
@@ -380,19 +395,39 @@ export type OrchChat = {
  *  names vary by bridge build; the picker normalizes defensively. */
 export type LoginProfile = {
   id?: string | null
+  /** Bridge browser id ("chrome"); `browser_label` is for display. */
   browser: string
+  browser_label?: string | null
+  /** Profile directory inside the browser ("Profile 3"); some builds
+   *  repeat it as `profile_dir`. `profile_name` is the name the user
+   *  gave the profile in the browser ("Trading Age"). */
   profile: string
+  profile_dir?: string | null
+  profile_name?: string | null
   name?: string | null
   label?: string | null
   /** Already signed in to muse.ai in this profile. */
   logged_in?: boolean | null
   has_login?: boolean | null
   signed_in?: boolean | null
+  /** "signed_in" | "signed_out" | "unknown" (unreadable profile). */
+  login_state?: string | null
+  readable?: boolean | null
+  can_import?: boolean | null
+  can_open?: boolean | null
+  /** Why this profile cannot be read/imported, when it cannot. */
+  error?: string | null
+  probe_error?: string | null
+  waiting?: boolean | null
+  imported?: boolean | null
+  vm_id?: string | null
   /** The muse-cli account this login matches, when known. */
   account_id?: string | null
   account_label?: string | null
   account_alias?: string | null
   identity_name?: string | null
+  identity_email?: string | null
+  email?: string | null
   expires?: number | string | null
 }
 
