@@ -1445,7 +1445,8 @@ class LoginTest(unittest.TestCase):
 
     def test_login_profiles_lists_browser_profiles(self):
         b, *_ = make()
-        rows = [{"browser": "firefox", "profile": "trading.default",
+        rows = [{"browser": "firefox", "browser_label": "Firefox",
+                 "profile": "trading.default", "profile_name": "Trading",
                  "expires": 1794117896.0}]
         with patch.object(bridge.browsers, "login_profiles", return_value=rows):
             res = b.dispatch("login_profiles", {"account_id": "trading"})
@@ -1586,7 +1587,7 @@ class DemoBridgeTest(unittest.TestCase):
 
 
 class DemoWorldTest(unittest.TestCase):
-    def test_demo_account_rows_show_idle_approval_and_working(self):
+    def test_demo_account_rows_show_idle_approval_working_and_offline(self):
         rows = {}
         for account in demo.DEMO_ACCOUNTS:
             backend = demo.DemoBackend(
@@ -1606,8 +1607,17 @@ class DemoWorldTest(unittest.TestCase):
         self.assertEqual(research["activity"], "working")
         age = time.time() * 1000 - research["working_since"]
         self.assertTrue(110_000 <= age <= 130_000, age)
+        trading = rows["trading"]
+        self.assertEqual(
+            (trading["connection"], trading["status"],
+             trading["activity"], trading["login_browser"],
+             trading["login_profile"], trading["login_profile_name"],
+             trading["login_email"]),
+            ("auth_needed", "signed_out", "auth", "chrome", "Profile 3",
+             "Trading VN", "trading@demo.example"))
         for row in rows.values():
             self.assertIsNotNone(row["last_activity_at"])
+            self.assertTrue(row["login_profile_name"])
 
     def test_demo_research_poll_keeps_working_then_send_idles(self):
         events = []

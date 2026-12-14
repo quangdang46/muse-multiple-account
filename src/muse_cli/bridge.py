@@ -2893,7 +2893,9 @@ class Backend:
         cached = usage_store.cached_usage(self.account_id, cli.CONFIG_DIR)
         row = {"identity_name": None, "last_used_at": None,
                "last_checked_at": None, "has_cookies": False,
-               "cookie_expires_at": None, "vm_id": None}
+               "cookie_expires_at": None, "vm_id": None,
+               "login_browser": None, "login_profile": None,
+               "login_profile_name": None, "login_email": None}
         config_dir = (self.cfg or {}).get("config_dir")
         if config_dir and not self.demo:
             try:
@@ -3034,7 +3036,12 @@ class Backend:
     def m_login_profiles(self, p):
         # Profiles holding a muse.ai login, for the app's picker. Rows carry
         # no cookie values; nothing is decrypted to list them.
-        return {"profiles": [{"browser": r["browser"], "profile": r["profile"],
+        return {"profiles": [{"browser": r["browser"],
+                              "browser_label": r.get("browser_label")
+                              or browsers.browser_label(r["browser"]),
+                              "profile": r["profile"],
+                              "profile_name": r.get("profile_name")
+                              or r["profile"],
                               "expires": r["expires"]}
                              for r in browsers.login_profiles()]}
 
@@ -3568,6 +3575,8 @@ class _Runtime:
         request; afterwards the tracker polls it in the background and
         the first switch to this account renders from cache."""
         backend = self.backend
+        if getattr(backend, "demo_signed_out", False):
+            return   # the signed-out demo account has nothing to prefetch
         try:
             st = backend.load_state()
             try:
@@ -3586,10 +3595,12 @@ class _Runtime:
 
     def _run(self):
         backend = self.backend
-        try:
-            backend.gw()  # connect eagerly so every account is monitored
-        except BaseException as e:
-            log_exception(f"eager connect failed for {backend.account_id}", e)
+        if not getattr(backend, "demo_signed_out", False):
+            try:
+                backend.gw()  # connect eagerly so every account is monitored
+            except BaseException as e:
+                log_exception(
+                    f"eager connect failed for {backend.account_id}", e)
         prefetch_at = time.monotonic() + 0.5 if backend.background else None
         while not self.stop.is_set():
             try:
@@ -3813,7 +3824,10 @@ class Supervisor:
                        "thinking": False, "working_since": None,
                        "last_activity_at": None, "activity": "offline",
                        "activity_label": ACTIVITY_LABELS["offline"],
-                       "pending_approvals": 0, "approvals": 0, "unread": 0}
+                       "pending_approvals": 0, "approvals": 0, "unread": 0,
+                       **{k: registry.get(aid, {}).get(k) for k in (
+                           "login_browser", "login_profile",
+                           "login_profile_name", "login_email")}}
             row["active"] = aid == active_id
             rows.append(row)
         return rows
@@ -4685,8 +4699,10 @@ class Supervisor:
                         try:
                             account_store.update_account(
                                 cli.CONFIG_DIR, row["id"],
-                                login_browser=row["browser"],
-                                login_profile=row["profile"])
+                                **self._login_meta_fields(
+                                    row["browser"], row["profile"],
+                                    row.get("profile_name"),
+                                    row.get("email")))
                         except Exception:
                             pass
                 with self._lock:
@@ -4746,6 +4762,43 @@ class Supervisor:
             raise BadRequest("'profile' must be a non-empty string "
                              "(or pass 'profile_id')")
         return browser, profile
+
+    @staticmethod
+    def _login_meta_fields(browser, profile, profile_name=None, email=None):
+        """Registry kwargs for an account's source profile.
+
+        A profile_name that is just the directory adds nothing over
+        login_profile and must not overwrite a real display name, so it
+        is left out (update_account also ignores None values).
+        """
+        return {"login_browser": browser, "login_profile": profile,
+                "login_profile_name": profile_name
+                if profile_name and profile_name != profile else None,
+                "login_email": email}
+
+    def _backfill_login_source(self, acct, browser, profile,
+                               profile_name=None, email=None,
+                               identity_name=None):
+        """Fill source metadata an older registry entry is missing.
+
+        A picker rescan that matches a profile to an account (by source
+        or by vm) heals accounts registered before the metadata existed,
+        without overwriting values already recorded.
+        """
+        wanted = self._login_meta_fields(browser, profile, profile_name,
+                                         email)
+        if identity_name:
+            wanted["identity_name"] = identity_name
+        missing = {k: v for k, v in wanted.items()
+                   if v and not acct.get(k)}
+        if not missing:
+            return
+        try:
+            account_store.update_account(cli.CONFIG_DIR, acct["id"],
+                                         **missing)
+        except Exception:
+            return
+        acct.update(missing)
 
     @staticmethod
     def _bool_param(params, key, default):
@@ -4817,14 +4870,25 @@ class Supervisor:
                          if a.get("login_browser") and a.get("login_profile")}
             for row in rows:
                 row.update({"vm_id": None, "account_id": None,
-                            "account_label": None, "imported": False,
+                            "account_label": None, "account_alias": None,
+                            "identity_name": None, "identity_email": None,
+                            "imported": False,
                             "waiting": (row["browser"], row["profile"])
                             in self._login_waits})
                 acct = by_source.get((row["browser"], row["profile"]))
                 if acct is not None:
+                    # Rescan self-heals: an account that recorded its
+                    # source directory before display names existed
+                    # gains the name the browser shows for it.
+                    self._backfill_login_source(
+                        acct, row["browser"], row["profile"],
+                        profile_name=row.get("profile_name"))
                     row.update({"vm_id": acct.get("vm_id"),
                                 "account_id": acct["id"],
                                 "account_label": acct["label"],
+                                "account_alias": acct["label"],
+                                "identity_name": acct.get("identity_name"),
+                                "identity_email": acct.get("login_email"),
                                 "imported": True})
                     continue
                 if not probe or row["login_state"] != "signed_in" \
@@ -4839,7 +4903,7 @@ class Supervisor:
                 cache_key = (row["browser"], row["profile"], row["expires"])
                 cached = self._profile_probe_cache.get(cache_key)
                 if cached is not None and time.monotonic() - cached[0] < 300:
-                    _at, vm_id, name, probe_error = cached
+                    _at, vm_id, name, email, probe_error = cached
                     if probe_error:
                         row["probe_error"] = probe_error
                         continue
@@ -4850,19 +4914,32 @@ class Supervisor:
                         info = cli.fetch_session_info(cli._jar_header(jar))
                     except Exception as e:
                         self._profile_probe_cache[cache_key] = (
-                            time.monotonic(), None, None, str(e))
+                            time.monotonic(), None, None, None, str(e))
                         row["probe_error"] = str(e)
                         continue
                     vm_id = info.get("vm_id") if isinstance(info, dict) else None
-                    name, _email = cli._session_identity(info)
+                    name, email = cli._session_identity(info)
                     self._profile_probe_cache[cache_key] = (
-                        time.monotonic(), vm_id, name, None)
+                        time.monotonic(), vm_id, name, email, None)
                 row["vm_id"] = vm_id
                 row["identity_name"] = name
+                row["identity_email"] = email
                 acct = known.get(vm_id)
                 if acct is not None:
+                    # Matched by vm: record where this account lives so
+                    # later rescans match by source and its row can name
+                    # the profile/email to sign in again.
+                    self._backfill_login_source(
+                        acct, row["browser"], row["profile"],
+                        profile_name=row.get("profile_name"), email=email,
+                        identity_name=name)
                     row.update({"account_id": acct["id"],
                                 "account_label": acct["label"],
+                                "account_alias": acct["label"],
+                                "identity_name": name
+                                or acct.get("identity_name"),
+                                "identity_email": email
+                                or acct.get("login_email"),
                                 "imported": True})
         return {"profiles": rows, "accounts": self.account_rows(),
                 "active_account_id": self.active_id}
@@ -4905,8 +4982,10 @@ class Supervisor:
                 cli.CONFIG_DIR, acct["id"], status="signed_in",
                 vm_id=vm_id, identity_name=name)
             account_store.update_account(
-                cli.CONFIG_DIR, acct["id"], login_browser=browser,
-                login_profile=profile)
+                cli.CONFIG_DIR, acct["id"],
+                **self._login_meta_fields(
+                    browser, profile,
+                    (profile_row or {}).get("profile_name"), email))
         except BaseException:
             if created:
                 try:
@@ -4928,15 +5007,26 @@ class Supervisor:
                 runtime.enqueue("account_refresh", {})
         action = "imported" if created else "updated"
         summary = {"imported": [], "updated": [], "skipped": []}
+        profile_name = (profile_row or {}).get("profile_name") or profile
         summary[action].append(
-            {"browser": browser, "profile": profile, "vm_id": vm_id,
+            {"browser": browser,
+             "browser_label": (profile_row or {}).get("browser_label")
+             or browsers.browser_label(browser),
+             "profile": profile, "profile_name": profile_name,
+             "email": email, "vm_id": vm_id,
              "identity_name": name, "id": acct["id"], "label": acct["label"]})
         profile_out = {**(profile_row or {}), "browser": browser,
-                       "profile": profile, "login_state": "signed_in",
+                       "browser_label": (profile_row or {}).get(
+                           "browser_label")
+                       or browsers.browser_label(browser),
+                       "profile": profile, "profile_name": profile_name,
+                       "login_state": "signed_in",
                        "signed_in": True, "has_login": True,
                        "vm_id": vm_id, "account_id": acct["id"],
-                       "account_label": acct["label"], "imported": True,
-                       "waiting": False}
+                       "account_label": acct["label"],
+                       "account_alias": acct["label"],
+                       "identity_name": name, "identity_email": email,
+                       "imported": True, "waiting": False}
         result = {"ok": True, "action": action, "profile": profile_out,
                   "account": next(
                       (r for r in self.account_rows()
@@ -4976,6 +5066,11 @@ class Supervisor:
                     backend.emit = tagged
                     backend.tracker.emit = tagged
                     backend.background = True
+                    backend.demo_login_source = {
+                        "login_browser": row["browser"],
+                        "login_profile": row["profile"],
+                        "login_profile_name": row.get("profile_name"),
+                        "login_email": row.get("identity_email")}
                     runtime = _Runtime(backend)
                     self.runtimes[account_id] = runtime
                     runtime.start()
@@ -4984,9 +5079,22 @@ class Supervisor:
                 row["browser"], row["profile"])
             if stored is not None:
                 stored["account_id"] = account_id
+        else:
+            # Signing in again inside the source profile brings the
+            # offline demo account back online.
+            with self._lock:
+                runtime = self.runtimes.get(row["account_id"])
+            sign_in = getattr(runtime.backend, "demo_sign_in", None) \
+                if runtime is not None else None
+            if sign_in is not None and sign_in():
+                runtime.enqueue("account_refresh", {})
         summary = {"imported": [], "updated": [], "skipped": []}
         summary[action].append(
-            {"browser": row["browser"], "profile": row["profile"],
+            {"browser": row["browser"],
+             "browser_label": row.get("browser_label"),
+             "profile": row["profile"],
+             "profile_name": row.get("profile_name"),
+             "email": row.get("identity_email"),
              "vm_id": row["vm_id"], "id": row["account_id"],
              "label": row["account_label"]})
         result = {"ok": True, "action": action, "profile": row,

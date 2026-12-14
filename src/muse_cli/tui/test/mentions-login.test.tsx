@@ -5,6 +5,7 @@ import { Bridge } from "../src/bridge"
 import { AppContext } from "../src/context"
 import { Controller } from "../src/controller"
 import {
+  accountLoginProfile, accountNeedsLogin, accountSourceLabel,
   aliasBase, applyMention, loginProfileView, mentionSegments, mentionToken,
   needsCodes, parseAliasArg, parseGoalArg, parseNeedsReply, questionViews, specView,
 } from "../src/mentions"
@@ -87,6 +88,45 @@ describe("mentions helpers", () => {
     const p = loginProfileView({ browser: "chrome", name: "P7", signed_in: true, account_alias: "res" } as any)
     expect(p.loggedIn).toBe(true)
     expect(p.accountAlias).toBe("res")
+  })
+
+  test("login profile view + account source helpers keep every detail", () => {
+    const p = loginProfileView({
+      browser: "chrome", browser_label: "Chrome", profile: "Profile 3",
+      profile_name: "Trading Age", login_state: "signed_out",
+      account_id: "cp3", account_label: "Chrome Profile 3", account_alias: "cp3",
+      identity_name: "Trading Muse", identity_email: "trading.age@example.com",
+      error: "cookie database is locked by Chrome",
+    } as any)
+    expect(p.browserLabel).toBe("Chrome")
+    expect(p.profileDir).toBe("Profile 3")
+    expect(p.profileName).toBe("Trading Age")
+    expect(p.loginState).toBe("signed_out")
+    expect(p.loggedIn).toBe(false)
+    expect(p.error).toContain("locked")
+    expect(p.identityName).toBe("Trading Muse")
+    expect(p.email).toBe("trading.age@example.com")
+    expect(p.accountId).toBe("cp3")
+
+    const broken: any = {
+      id: "cp3", label: "Chrome Profile 3", status: "signed_out",
+      connection: "auth_needed", login_browser: "chrome",
+      login_profile: "Profile 3", login_profile_name: "Trading Age",
+      login_email: "trading.age@example.com",
+    }
+    expect(accountSourceLabel(broken)).toBe("Chrome · Trading Age (Profile 3)")
+    expect(accountSourceLabel({ ...broken, login_profile_name: "Profile 3" }))
+      .toBe("Chrome · Profile 3")
+    expect(accountSourceLabel({ ...broken, login_browser: "brave", login_profile_name: null }))
+      .toBe("Brave · Profile 3")
+    expect(accountSourceLabel({ id: "x", label: "X", status: "signed_out" } as any)).toBe("")
+    expect(accountNeedsLogin(broken)).toBe(true)
+    expect(accountNeedsLogin({ ...broken, connection: "offline", status: "unknown" })).toBe(true)
+    expect(accountNeedsLogin({ ...broken, connection: "online", status: "signed_in", activity: "idle" })).toBe(false)
+    expect(accountNeedsLogin({ ...broken, connection: "connecting", status: "unknown" })).toBe(false)
+    const reopen = accountLoginProfile(broken)!
+    expect(reopen).toMatchObject({ browser: "chrome", profile: "Profile 3", logged_in: false })
+    expect(accountLoginProfile({ id: "x", label: "X", status: "signed_out" } as any)).toBeNull()
   })
 })
 
@@ -250,10 +290,19 @@ describe("/login picker", () => {
     await s.mockInput.typeText("/login")
     await Bun.sleep(60)
     s.mockInput.pressEnter()
-    const f = await frame((x) => x.includes("Profile 7 · Research"))
-    expect(f).toContain("đã đăng nhập muse.ai")
-    expect(f).toContain("chưa đăng nhập muse.ai")
-    expect(f).toContain("@res Research")
+    const f = await frame((x) => x.includes("Trading Age"))
+    const flat = f.replace(/[│┃╭╮╰╯─]/g, " ").replace(/\s+/g, " ")
+    // Full profile name, directory, state, matched account, identity
+    // and email all render — wrapped, never ellipsised away.
+    expect(flat).toContain("Research — thị trường châu Á và các sàn giao dịch dài hạn · Chrome")
+    expect(flat).toContain("Profile 7 · đã đăng nhập muse.ai · khớp @res Research")
+    expect(flat).toContain("research@example.com")
+    expect(flat).toContain("chưa đăng nhập muse.ai")
+    expect(flat).toContain("Trading Age · Chrome")
+    expect(flat).toContain("Profile 3 · chưa đăng nhập muse.ai · khớp @cp3 Chrome Profile 3")
+    expect(flat).toContain("trading.age@example.com")
+    expect(flat).toContain("không rõ trạng thái đăng nhập")
+    expect(flat).toContain("reading Edge profiles directly is macOS-only; sign in with Chrome or use the dedicated sign-in window instead")
     s.mockInput.pressArrow("down") // Profile 7
     await Bun.sleep(60)
     s.mockInput.pressEnter()
@@ -291,5 +340,57 @@ describe("/login picker", () => {
     const f = await frame((x) => x.includes("⟳ Import (auto-scan)"))
     s.mockInput.pressEscape()
     await frame((x) => !x.includes("Login — chọn browser profile"))
+  })
+})
+
+describe("broken account source profile (sidebar + overview)", () => {
+  test("sidebar: offline/auth accounts show source profile + Mở profile; unknown shows Rescan", async () => {
+    const { fake, frame, setup: s, clickText } = await mount(160, 50, { brokenAccounts: true })
+    const f = await frame((x) => x.includes("Mở profile") && x.includes("chưa rõ profile"))
+    const flat = f.replace(/[│┃╭╮╰╯─]/g, " ").replace(/\s+/g, " ")
+    expect(flat).toContain("Chrome · Trading")
+    expect(flat).toContain("Age (Profile 3)")
+    expect(flat).toContain("chưa rõ profile —")
+    // Online accounts keep their single line: no source sub-line.
+    expect(flat).not.toContain("Chrome · Personal (Default)")
+    await clickText(f, "Mở profile")
+    const waiting = await frame((x) => x.includes("Đang chờ đăng nhập muse.ai"))
+    expect(waiting.replace(/\s+/g, " ")).toContain("Chrome · Trading Age (Profile 3)")
+    expect(fake.sent.find((r) => r.method === "login_profile_open")!.params)
+      .toMatchObject({ browser: "chrome", profile: "Profile 3" })
+    s.mockInput.pressKey("r") // rescan: sign-in landed -> auto-import, picker closes
+    await frame((x) => !x.includes("Login — chọn browser profile"))
+    expect(fake.sent.some((r) => r.method === "login_profile_import")).toBe(true)
+  })
+
+  test("sidebar Rescan (no metadata) opens the picker", async () => {
+    const { fake, frame, setup: s } = await mount(160, 50, { brokenAccounts: true })
+    const f = await frame((x) => x.includes("chưa rõ profile"))
+    const lines = f.split("\n")
+    const y = lines.findIndex((l) => l.includes("chưa rõ profile"))
+    await s.mockMouse.click(lines[y]!.lastIndexOf("Rescan") + 1, y)
+    await frame((x) => x.includes("Login — chọn browser profile"))
+    expect(fake.sent.some((r) => r.method === "login_profiles")).toBe(true)
+  })
+
+  test("accounts overview: source + email + error reason + open-profile button", async () => {
+    const { ctl, fake, frame, setup: s } = await mount(160, 50, { brokenAccounts: true })
+    await frame((x) => x.includes("Message your Muse"))
+    ctl.openAccountsOverview()
+    const f = await frame((x) => x.includes("Accounts overview") && x.includes("trading.age@example.com"))
+    const flat = f.replace(/[│┃╭╮╰╯─]/g, " ").replace(/\s+/g, " ")
+    expect(flat).toContain("Chrome · Personal (Default) · personal@example.com")
+    expect(flat).toContain("Chrome · Trading Age (Profile 3) · trading.age@example.com")
+    expect(flat).toContain("saved login was refused by muse.ai (401) — sign in again in the source profile")
+    expect(flat).toContain("chưa rõ profile nguồn")
+    expect(flat).toContain("Mở profile")
+    // Click the overview card's button (right of the sidebar).
+    const lines = f.split("\n")
+    const y = lines.findIndex((l) => l.indexOf("Mở profile", 40) >= 0)
+    expect(y).toBeGreaterThanOrEqual(0)
+    await s.mockMouse.click(lines[y]!.indexOf("Mở profile", 40) + 1, y)
+    await frame((x) => x.includes("Đang chờ đăng nhập muse.ai"))
+    expect(fake.sent.find((r) => r.method === "login_profile_open")!.params)
+      .toMatchObject({ browser: "chrome", profile: "Profile 3" })
   })
 })

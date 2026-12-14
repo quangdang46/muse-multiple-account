@@ -123,7 +123,8 @@ python -m muse_cli.bridge  (muse_cli/bridge.py)  ── owns the Gateway
   and all choices fit; resize or use the Muse app if they do not fit. `r`
   refreshes, `Esc` closes, and `F2` reopens. Known deadlines clear requests
   locally even if the approval service is unavailable or Muse disconnects.
-- The account list is one line per account: a status icon, the label, then
+- The account list is one line per account (signed-out/offline accounts
+  add a small second line, below): a status icon, the label, then
   usage, unread, the auto-approve badge `aa:off|safe|all`, `^N`, `✎` rename and `✕` remove (long labels also carry their `@alias`). The icon is an animated
   braille spinner with elapsed time while working (tool/browser tasks spin
   too), `⚠` waiting for approval, `●` idle, `✕` offline, `!` sign-in needed,
@@ -132,7 +133,17 @@ python -m muse_cli.bridge  (muse_cli/bridge.py)  ── owns the Gateway
   idle tail) is icon + count, e.g. `⠋2 · ⚠1 · ●4`. `F1` explains the icons;
   `/accounts` overview cards keep the full wording ("working 2m",
   "⚠ approval", "idle", …). The spinner ticks about every 120 ms inside the
-  sidebar only, and only while some account is working.
+  sidebar only, and only while some account is working. An account that
+  cannot connect (offline or sign-in needed) gets a wrapped sub-line under
+  its row naming the exact browser profile its login came from —
+  "Chrome · Trading Age (Profile 3)", at most two lines — with a
+  **Mở profile** button that opens that profile at muse.ai and waits in
+  the `/login` picker (auto-importing once signed in). With no recorded
+  source profile it says "chưa rõ profile —" and the button is **Rescan**,
+  opening the picker. Online accounts stay one line. The `/accounts`
+  overview cards likewise show the source profile and login email on
+  every card, plus the failure reason and the same open-profile button
+  on broken accounts.
 - `Ctrl+R` (or **Quote a message…** in the palette) opens a picker of the
   chat's messages. `Ctrl+R` with text selected within one transcript message
   quotes that entire message; a selection across messages opens the picker.
@@ -233,9 +244,13 @@ budget, close goal; task open-worker-chat in its exact session,
 nudge, send instruction, close with evidence; worker quota, held
 tasks and open chat.
 `/login` (main or orchestrator composer, or the palette) opens a
-browser-profile picker: each profile shows its browser, name,
-whether it is signed in to muse.ai and the matching account
-(`@alias Label`). Picking a signed-in profile imports it
+browser-profile picker: each profile gets two or three wrapped lines —
+the full profile name and browser ("Trading Age · Chrome"), then the
+profile directory, sign-in state, matching account (`@alias Label`),
+identity name and email, then the error when the profile cannot be read
+— never ellipsised, since a truncated "Chrome Profile …" row does not
+say which profile in the browser it is. The list scrolls (↑↓, PgUp/PgDn,
+mouse) when there are many profiles. Picking a signed-in profile imports it
 (`login_profile_import`); picking a signed-out one opens it for
 sign-in (`login_profile_open`) and waits, with Rescan (auto-imports
 once the login lands; the picker also re-checks every 4 s) and
@@ -452,14 +467,14 @@ because every account's main chat is `session_id: null`.
 | method | params | result |
 | ------ | ------ | ------ |
 | `connect` | `{"account_id"?}` | `{"account_id", "vm_id", "chat": Chat, "identity", "accounts": [Account], "active_account_id"}`; focuses that account, uses its `chat.json` for the last chat. An already-online account with a fresh identity answers from cache (`"cached": true`) without reconnecting or refetching identity, so switching is instant. A sign-in failure returns `auth_error` (or `connection_error`) with the account list instead of an error, so other accounts stay usable |
-| `accounts` | `{}` | `{"accounts": [Account], "active_account_id"}`; Account rows carry label, status, connection, vm_id, identity_name, last_used_at, last_checked_at, has_cookies, cookie_expires_at (epoch seconds, null for session/no cookie), usage_percent (cached, may be null), unread, approvals, pending_approvals, thinking, working, working_since, last_activity_at, activity, activity_label |
+| `accounts` | `{}` | `{"accounts": [Account], "active_account_id"}`; Account rows carry label, status, connection, vm_id, identity_name, last_used_at, last_checked_at, has_cookies, cookie_expires_at (epoch seconds, null for session/no cookie), usage_percent (cached, may be null), unread, approvals, pending_approvals, thinking, working, working_since, last_activity_at, activity, activity_label, and the login source when recorded: login_browser (bridge id), login_profile (profile directory), login_profile_name (display name in the browser), login_email. The TUI spells the source out ("Chrome · Trading Age (Profile 3)") under offline/sign-in accounts and on overview cards, with a button reopening that exact profile |
 | `account_check` | `{"account_id"?}` | sign-in probe for one account |
 | `account_add` | `{"label"}` | registers a new account and starts its runtime; the app then runs `login` for it |
 | `account_remove` | `{"account_id", "purge"?}` | `{"accounts", "active_account_id"}`; stops that account's runtime and unregisters it (`purge` also deletes its files). Removing the focused account moves focus to the first remaining one. Refuses only removing the last remaining account (the default account can be removed while others remain). Demo accounts are removed in memory |
 | `account_rename` | `{"account_id", "label"}` | `{"accounts", "active_account_id"}`; renames in the registry and live runtime (demo: in memory) |
 | `account_auto_approve` | `{"account_id", "policy": "off"\|"safe"\|"all"}` | sets that account's opt-in approval automation (registry `auto_approve`, default off) and applies it to waiting cards. safe = read-only-looking cards; all = everything except the never-list (money, delete, send/post, credentials/permissions, destructive shell), which always asks. Auto-decisions use `allow_once` only (never a persistent scope), emit `auto_approved` + a log toast, and are kept in the backend's approval history |
 | `account_usage` | `{"account_id"?}` | `{"account_id", "label", "usage": Usage\|null, "error": str\|null}`; plan usage/quota for that account (see PROTOCOL.md), cached 5 minutes per account. Never raises: failures come back in `error`. Account rows also carry `usage_percent` when a fresh cached value exists (null = unlimited or not checked yet); rows never fetch |
-| `login_profiles` | `{"account_id"?}` | `{"profiles": [{"browser", "profile", "name"?, "logged_in"?, "account_id"?, "account_label"?, "account_alias"?, "expires"?}]}`; browser profiles for the `/login` picker (no cookie values, nothing decrypted). `logged_in` (aliases `has_login`/`signed_in`) says whether the profile holds a muse.ai login and the `account_*` fields name the matching account when known; the TUI tolerates rows without them |
+| `login_profiles` | `{"account_id"?}` | `{"profiles": [{"browser", "browser_label"?, "profile", "profile_name"?, "login_state"?, "error"?, "logged_in"?, "account_id"?, "account_label"?, "account_alias"?, "identity_name"?, "identity_email"?, "expires"?}]}`; browser profiles for the `/login` picker (no cookie values, nothing decrypted). `profile` is the profile directory ("Profile 3") and `profile_name` the name shown in the browser ("Trading Age"); `login_state` is `signed_in`/`signed_out`/`unknown` (`logged_in`, aliases `has_login`/`signed_in`, mirrors it) and `error` says why an unreadable profile cannot be used. The `account_*` fields name the matching account and `identity_name`/`identity_email` whose login it is, when known; the TUI tolerates rows without any of them |
 | `login` | `{"account_id"?, "browser"?, "profile"?}` | `{"ok": bool, "log": str, "accounts", "active_account_id"}`; runs `auth export` for that account with its output captured, reconnects on success. `browser`/`profile` pick the exact browser profile holding this account's login (from `login_profiles`); omitted keeps the auto newest-login choice, which for a second account usually lands on the first account and is refused as a duplicate. `browser: "dedicated"` opens a browser window on the account's own profile (`accounts/<id>/browser-profile`, kept and reused) and waits up to 10 minutes for sign-in at muse.ai there, then exports — the picker's first row |
 | `login_profile_import` | `{"browser", "profile", "id"?}` | `{"ok", "accounts"?, "active_account_id"?, "account"?}`; import the signed-in profile as an account (the `/login` picker's Enter on a signed-in row) |
 | `login_profile_open` | `{"browser", "profile", "id"?}` | `{"ok", "waiting"?}`; open the signed-out profile in its browser for muse.ai sign-in; the picker waits and re-lists via `login_profiles` (Rescan), auto-importing once `logged_in` flips |

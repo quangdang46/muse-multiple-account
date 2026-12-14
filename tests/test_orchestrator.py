@@ -719,7 +719,7 @@ class BridgeOrchestrateTest(unittest.TestCase):
             self.assertEqual({i["kind"] for i in board["inbox"]},
                              {"approval", "idle", "ask_user"})
             self.assertEqual({a["id"] for a in result["accounts"]},
-                             {"personal", "work", "research"})
+                             {"personal", "work", "research", "trading"})
 
             goal_id = board["goals"][0]["id"]
             out = sup.dispatch("orchestrate_action", {

@@ -123,6 +123,19 @@ class ReadCookiesTest(unittest.TestCase):
                                       expires=13300000000000000)])
         self.firefox("work.default",
                      [(".muse.ai", "hatch_sess", "FF", 9999999999)])
+        # Display names: Chromium Local State / Preferences, Firefox
+        # profiles.ini — what the user sees in the browser itself.
+        chrome_dir = os.path.join(self.tmp.name, "Google/Chrome")
+        with open(os.path.join(chrome_dir, "Local State"), "w") as fh:
+            json.dump({"profile": {"info_cache": {
+                "Profile 4": {"name": "Trading VN"},
+                "Profile 9": {"name": "Old VN"}}}}, fh)
+        with open(os.path.join(chrome_dir, "Profile 7", "Preferences"),
+                  "w") as fh:
+            json.dump({"profile": {"name": "Work VN"}}, fh)
+        with open(os.path.join(self.ff_root, "profiles.ini"), "w") as fh:
+            fh.write("[Profile0]\nName=Work FF\nIsRelative=1\n"
+                     "Path=work.default\n")
         found = browsers.read_all_logins(key_for=self.key_for,
                                          decrypt=fake_decrypt)
         self.assertEqual(
@@ -133,9 +146,34 @@ class ReadCookiesTest(unittest.TestCase):
             [("chrome", "Profile 4", "P4"), ("chrome", "Profile 7", "P7"),
              ("firefox", "work.default", "FF")])
         self.assertEqual(self.asked, ["Chrome Safe Storage"])
+        self.assertEqual(
+            [(r["browser_label"], r["profile"], r["profile_name"])
+             for r in found["logins"]],
+            [("Chrome", "Profile 4", "Trading VN"),
+             ("Chrome", "Profile 7", "Work VN"),
+             ("Firefox", "work.default", "Work FF")])
         self.assertEqual(found["skipped"], [{
-            "browser": "chrome", "profile": "Profile 9",
+            "browser": "chrome", "browser_label": "Chrome",
+            "profile": "Profile 9", "profile_name": "Old VN",
             "reason": "muse.ai login has expired"}])
+
+    def test_login_profiles_carry_display_name_and_browser_label(self):
+        self.chrome("Profile 4", [row(".muse.ai", "hatch_sess", "P4")])
+        with open(os.path.join(self.tmp.name, "Google/Chrome",
+                               "Local State"), "w") as fh:
+            json.dump({"profile": {"info_cache": {
+                "Profile 4": {"name": "Trading VN"}}}}, fh)
+        self.firefox("work.default",
+                     [(".muse.ai", "hatch_sess", "FF", 9999999999)])
+        with open(os.path.join(self.ff_root, "profiles.ini"), "w") as fh:
+            fh.write("[Profile0]\nName=Work FF\nIsRelative=1\n"
+                     "Path=work.default\n")
+        rows = browsers.login_profiles()
+        self.assertEqual(
+            [(r["browser"], r["browser_label"], r["profile"],
+              r["profile_name"]) for r in rows],
+            [("chrome", "Chrome", "Profile 4", "Trading VN"),
+             ("firefox", "Firefox", "work.default", "Work FF")])
 
     def test_no_login_never_touches_the_keychain(self):
         self.chrome("Default", [row(".muse.ai", "theme", "x")])

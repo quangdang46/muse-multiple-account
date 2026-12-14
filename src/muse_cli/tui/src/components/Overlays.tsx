@@ -7,7 +7,7 @@ import { approvalExpired, sameApprovalOption, type Controller } from "../control
 import { useApp, useDims, useNow, useRenderBlock, useS, useSyntaxStyle, useTick } from "../context"
 import type { Account, Approval, ApprovalOption } from "../protocol"
 import { accountPill, accountUsagePercent, clock, cookieExpiry, fuzzyScore, meterBar, plural, quotePreview, truncate, usageBadge, usageLevel, whenAgo, width, windowOf } from "../format"
-import { accountAlias } from "../mentions"
+import { accountAlias, accountErrorReason, accountNeedsLogin, accountSourceLabel } from "../mentions"
 import { SIDEBAR_MIN, VIEWS, sidebarVisible, type AccountNotice, type DetailBody, type State } from "../store"
 import { theme } from "../theme"
 import { Kbd, spinner } from "./common"
@@ -756,6 +756,8 @@ export function AccountsOverview(props: { index?: number; notice?: AccountNotice
     { label: "Rename…", short: "Rename", hint: "r", run: (a) => ctl.promptRenameAccount(a.id) },
     { label: "Remove account…", short: "Remove", hint: "x", run: (a) => confirmRemove(a, false) },
     { label: "Remove + purge saved login…", short: "Purge", hint: "", run: (a) => confirmRemove(a, true) },
+    { label: "Mở profile đăng nhập (browser profile nguồn)", short: "Mở profile", hint: "o",
+      run: (a) => { setActionsFor(null); ctl.openAccountProfile(a) } },
     { label: "Back to cards", short: "Back", hint: "", run: () => setActionsFor(null) },
   ]
   const inActions = !!actionsFor && accounts.some((a) => a.id === actionsFor)
@@ -778,12 +780,13 @@ export function AccountsOverview(props: { index?: number; notice?: AccountNotice
     else if (key.name === "t") actions[3]!.run(current)
     else if (key.name === "r") actions[4]!.run(current)
     else if (key.name === "x") actions[5]!.run(current)
+    else if (key.name === "o") actions[7]!.run(current)
     else if (key.name === "a") ctl.setOverlay({ kind: "prompt", title: "Add account", placeholder: "Label, e.g. work", initial: "", action: "add_account" })
   })
 
   const w = modalWidth(84, dims)
   const inner = w - 6
-  const cardRows = 6
+  const cardRows = 9
   const maxCards = Math.max(1, Math.floor((dims.height - 13) / cardRows))
   const { start, view } = windowOf(accounts, sel, maxCards)
   // Durations on the cards tick while the overview is open.
@@ -815,6 +818,14 @@ export function AccountsOverview(props: { index?: number; notice?: AccountNotice
       `auto-approve ${a.auto_approve ?? "off"}`,
     ].join(" · ")
     const title = `@${accountAlias(a)} ${a.label}${a.identity_name && a.identity_name !== a.label ? ` · ${a.identity_name}` : ""}${focused ? "  (current)" : ""} · auto-approve ${a.auto_approve ?? "off"}`
+    // Source browser profile + login email, spelled out (never
+    // truncated): which profile in the browser this account is.
+    const source = accountSourceLabel(a)
+    const email = (a.login_email || a.identity_email || "").trim()
+    const needsLogin = accountNeedsLogin(a)
+    const reason = needsLogin ? accountErrorReason(a) : ""
+    const sourceLine = [source ? `⌂ ${source}` : needsLogin ? "⌂ chưa rõ profile nguồn — Rescan để tìm" : "",
+      email].filter(Boolean).join(" · ")
     return (
       <box key={a.id} flexDirection="column" flexShrink={0} marginBottom={1} paddingX={1}
         border borderStyle="rounded" borderColor={on ? theme.metaBlue : theme.divider}
@@ -857,6 +868,27 @@ export function AccountsOverview(props: { index?: number; notice?: AccountNotice
               </box>
             ) : null}
         </box>
+        {sourceLine ? (
+          <text fg={needsLogin && !source ? theme.yellow : theme.textMuted} wrapMode="word" selectable={false}>
+            {sourceLine}
+          </text>
+        ) : null}
+        {reason ? (
+          <text fg={theme.red} wrapMode="word" selectable={false}>{`⚠ ${reason}`}</text>
+        ) : null}
+        {needsLogin ? (
+          <box flexDirection="row" flexShrink={0}>
+            <box backgroundColor={theme.raised} paddingX={1}
+              onMouseDown={(e) => { e.stopPropagation(); ctl.openAccountProfile(a) }}>
+              <text fg={theme.link} attributes={TextAttributes.BOLD} selectable={false} wrapMode="none">
+                {source ? "Mở profile" : "Rescan"}
+              </text>
+            </box>
+            <text fg={theme.textFaint} selectable={false} wrapMode="word">
+              {source ? "  mở đúng profile này tới muse.ai để đăng nhập lại" : "  mở picker để tìm profile của account này"}
+            </text>
+          </box>
+        ) : null}
       </box>
     )
   }

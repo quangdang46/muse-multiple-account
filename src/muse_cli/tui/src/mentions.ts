@@ -334,25 +334,120 @@ export function questionViews(questions: OrchQuestion[] | null | undefined): Que
 
 export type LoginProfileView = {
   key: string
+  /** Bridge browser id ("chrome") — what import/open send back. */
   browser: string
+  /** Display browser name ("Chrome"). */
+  browserLabel: string
+  /** Profile directory ("Profile 3") — what import/open send back. */
   profile: string
+  profileDir: string
+  /** Name the user gave the profile in the browser ("Trading Age"). */
+  profileName: string
   name: string
   loggedIn: boolean
+  /** "signed_in" | "signed_out" | "unknown" | bridge's own word. */
+  loginState: string
+  /** Why the profile cannot be read/imported; "" when it can. */
+  error: string
+  accountId: string
   accountLabel: string
   accountAlias: string
+  identityName: string
+  identityEmail: string
+  email: string
   raw: LoginProfile
+}
+
+const BROWSER_LABELS: Record<string, string> = {
+  chrome: "Chrome", chromium: "Chromium", brave: "Brave", edge: "Edge",
+  "microsoft-edge": "Edge", arc: "Arc", firefox: "Firefox",
+  safari: "Safari", vivaldi: "Vivaldi", opera: "Opera", dia: "Dia",
+  dedicated: "Dedicated window",
+}
+
+/** "chrome" → "Chrome"; a label the bridge already spelled out
+ *  ("Google Chrome") passes through untouched. */
+export function browserLabel(browser: string | null | undefined, label?: string | null): string {
+  const given = (label ?? "").trim()
+  if (given) return given
+  const id = (browser ?? "").trim()
+  if (!id) return ""
+  return BROWSER_LABELS[id.toLowerCase()] ??
+    (/\s/.test(id) || /[A-Z]/.test(id) ? id : id[0]!.toUpperCase() + id.slice(1))
 }
 
 export function loginProfileView(p: LoginProfile): LoginProfileView {
   const browser = String(p.browser ?? "browser")
-  const profile = String(p.profile ?? p.name ?? p.label ?? "Default")
+  const profileDir = String(p.profile ?? p.profile_dir ?? p.name ?? p.label ?? "Default")
+  const profileName = (p.profile_name || p.name || p.label || profileDir).trim()
+  const loginState = (p.login_state ?? "").trim().toLowerCase() ||
+    ((p.logged_in ?? p.has_login ?? p.signed_in) ? "signed_in" : "signed_out")
+  const email = (p.identity_email || p.email || "").trim()
   return {
-    key: `${browser}:${profile}`,
-    browser, profile,
-    name: p.name || p.label || profile,
-    loggedIn: !!(p.logged_in ?? p.has_login ?? p.signed_in),
-    accountLabel: p.account_label || p.identity_name || "",
+    key: `${browser}:${profileDir}`,
+    browser,
+    browserLabel: browserLabel(browser, p.browser_label),
+    profile: profileDir,
+    profileDir,
+    profileName,
+    name: profileName,
+    loggedIn: loginState === "signed_in" ||
+      !!(p.logged_in ?? p.has_login ?? p.signed_in),
+    loginState,
+    error: (p.error || p.probe_error || "").trim(),
+    accountId: p.account_id || "",
+    accountLabel: p.account_label || "",
     accountAlias: p.account_alias ? normAlias(p.account_alias) : "",
+    identityName: (p.identity_name || "").trim(),
+    identityEmail: email,
+    email,
     raw: p,
+  }
+}
+
+/** Where an account's login lives, spelled out so the user can find
+ *  the exact profile in their browser: "Chrome · Trading Age
+ *  (Profile 3)". "" when the bridge recorded no source profile. */
+export function accountSourceLabel(a: Account): string {
+  const browser = browserLabel(a.login_browser, a.login_browser_label)
+  const name = (a.login_profile_name ?? "").trim()
+  const dir = (a.login_profile ?? "").trim()
+  const profile = name && dir && name !== dir ? `${name} (${dir})` : name || dir
+  return [browser, profile].filter(Boolean).join(" · ")
+}
+
+/** The account cannot connect as-is (signed out / offline): it needs
+ *  its browser profile reopened, not just a retry. Connecting and
+ *  working/idle accounts are fine; approval is not a login problem. */
+export function accountNeedsLogin(a: Account): boolean {
+  const kind = accountActivity(a)
+  return kind === "auth" || kind === "offline"
+}
+
+/** Why the account is stuck, in the bridge's words; "" when unknown. */
+export function accountErrorReason(a: Account): string {
+  return (a.login_error || a.error || a.connection_detail || "").trim()
+}
+
+/** The account's source profile as a picker row, for reopening it via
+ *  login_profile_open; null when no source was recorded. Never marked
+ *  signed in: reopening is for sign-in, even if a stale cookie exists. */
+export function accountLoginProfile(a: Account): LoginProfile | null {
+  const browser = (a.login_browser ?? "").trim()
+  const profile = (a.login_profile ?? "").trim()
+  if (!browser || !profile) return null
+  return {
+    browser,
+    browser_label: a.login_browser_label ?? browserLabel(browser),
+    profile,
+    profile_dir: profile,
+    profile_name: a.login_profile_name ?? null,
+    logged_in: false,
+    login_state: "signed_out",
+    account_id: a.id,
+    account_label: a.label,
+    account_alias: a.alias ?? null,
+    identity_name: a.identity_name ?? null,
+    identity_email: a.login_email ?? a.identity_email ?? null,
   }
 }

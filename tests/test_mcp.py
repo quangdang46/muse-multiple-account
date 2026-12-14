@@ -65,7 +65,7 @@ class DemoMcpTest(unittest.TestCase):
         result = call(self.server, "muse_status")
         self.assertFalse(result["isError"])
         structured = result["structuredContent"]
-        self.assertEqual(structured["totals"]["accounts"], 3)
+        self.assertEqual(structured["totals"]["accounts"], 4)
         self.assertIn("Personal", result["content"][0]["text"])
 
         # Label, case-insensitive, resolves like the id does.
@@ -176,7 +176,7 @@ class DemoMcpTest(unittest.TestCase):
     def test_usage_all_accounts(self):
         result = call(self.server, "muse_usage")
         rows = result["structuredContent"]["usage"]
-        self.assertEqual(len(rows), 3)
+        self.assertEqual(len(rows), 4)
         by_id = {r["account_id"]: r for r in rows}
         self.assertEqual(by_id["personal"]["usage"]["percent_used"], 28)
         self.assertIsNone(by_id["work"]["usage"]["percent_used"])

@@ -16,17 +16,36 @@ import time
 import zlib
 
 from .bridge import Backend, BadRequest, _str, normalize_approvals
-from .gateway import GatewayError
+from .gateway import AuthError, GatewayError
 from .orchestrator import Board
 
 MAIN = "demo-main"
 
-# The demo shows the multi-account UI with three fake accounts.
+# The demo shows the multi-account UI with four fake accounts: idle,
+# waiting approval, working, and signed out with a known source profile.
 DEMO_ACCOUNTS = [
     {"id": "personal", "label": "Personal", "variant": "personal"},
     {"id": "work", "label": "Work", "variant": "work"},
     {"id": "research", "label": "Research", "variant": "research"},
+    {"id": "trading", "label": "Trading", "variant": "trading"},
 ]
+# Where each demo account's login came from, mirroring the registry's
+# login_* fields so account rows can name the profile to sign in again.
+DEMO_LOGIN_SOURCES = {
+    "personal": {"login_browser": "chrome", "login_profile": "Default",
+                 "login_profile_name": "Personal",
+                 "login_email": "muse@demo.example"},
+    "work": {"login_browser": "chrome", "login_profile": "Profile 1",
+             "login_profile_name": "Work",
+             "login_email": "work@demo.example"},
+    "research": {"login_browser": "firefox",
+                 "login_profile": "research.default-release",
+                 "login_profile_name": "Research",
+                 "login_email": "research@demo.example"},
+    "trading": {"login_browser": "chrome", "login_profile": "Profile 3",
+                "login_profile_name": "Trading VN",
+                "login_email": "trading@demo.example"},
+}
 VARIANTS = {
     "personal": {"name": "Muse", "vm_id": "demo-vm", "mailbox": "muse@demo.example",
                  "tagline": "Your personal agent"},
@@ -40,6 +59,9 @@ VARIANTS = {
                  "titles": ["Paper notes", "Dataset hunt", "Experiment log",
                             "Conference prep", "Reading list"],
                  "unread": [2, 0, 0, 1, 0]},
+    "trading": {"name": "Muse Trading", "vm_id": "demo-vm-trading",
+                "mailbox": "trading@demo.example",
+                "tagline": "Your trading agent"},
 }
 MINUTE = 60 * 1000
 HOUR = 60 * MINUTE
@@ -906,13 +928,18 @@ class DemoBackend(Backend):
                          cfg={"node_id": f"demo-node-{account_id}", "cookies_file": "",
                               "account_id": account_id, "account_label": account_label},
                          account_id=account_id, account_label=account_label)
-        # Seed the three demo states so the account rows differ at a
-        # glance: Personal idle, Work waiting on its approval, Research
-        # working on the draft above. The real connect still emits
-        # connecting -> online; approval polls fetch this same card, and
-        # Research's tracker polls the same unfinished draft, so neither
-        # seed fights poll/idle.
-        self.state = ("online", None)
+        # Seed the demo states so the account rows differ at a glance:
+        # Personal idle, Work waiting on its approval, Research working
+        # on the draft above, Trading signed out (its Chrome profile
+        # "Trading VN" is where signing in again happens). The real
+        # connect still emits connecting -> online; approval polls fetch
+        # this same card, and Research's tracker polls the same
+        # unfinished draft, so neither seed fights poll/idle.
+        self.demo_signed_out = variant == "trading"
+        self.state = ("auth_needed",
+                      "Sign in again in Chrome profile 'Trading VN' "
+                      "(trading@demo.example)") \
+            if self.demo_signed_out else ("online", None)
         self._note_activity()
         if variant == "work":
             self.approvals_rows = normalize_approvals(
@@ -923,7 +950,17 @@ class DemoBackend(Backend):
 
     def _connect(self, cfg):
         time.sleep(self.connect_delay)
+        if self.demo_signed_out:
+            raise AuthError(
+                "muse.ai login expired; sign in again in Chrome "
+                "profile 'Trading VN' (trading@demo.example)")
         return DemoGateway(self.world)
+
+    def demo_sign_in(self):
+        """The simulated sign-in in the source profile landed."""
+        was = self.demo_signed_out
+        self.demo_signed_out = False
+        return was
 
     def load_state(self):
         return dict(self._state)
@@ -936,7 +973,13 @@ class DemoBackend(Backend):
         # supervisor serves the full list (login_profiles_list) from
         # its DemoLoginProfiles state.
         return {"profiles": [
-            {"browser": r["browser"], "profile": r["profile"],
+            {"browser": r["browser"], "browser_label": r["browser_label"],
+             "profile": r["profile"], "profile_name": r["profile_name"],
+             "identity_name": r["identity_name"],
+             "identity_email": r["identity_email"],
+             "account_id": r["account_id"],
+             "account_label": r["account_label"],
+             "account_alias": r["account_alias"],
              "expires": r["expires"]}
             for r in DEMO_LOGIN_PROFILES if r["login_state"] == "signed_in"]}
 
@@ -966,6 +1009,13 @@ class DemoBackend(Backend):
                          "extra_tokens_total": 40000000,
                          "extra_tokens_balance": 4000000,
                          "extra_tokens_left_label": "90% used"},
+            "trading": {"plan": "Muse Free", "plan_code": "HATCH_FREE",
+                        "is_paid": False, "state": "METERED", "percent_used": 12,
+                        "resets_at": resets, "quota_status": "SUFFICIENT",
+                        "period_label": "Weekly limit resets on Nov 7",
+                        "extra_tokens_total": 40000000,
+                        "extra_tokens_balance": 35200000,
+                        "extra_tokens_left_label": "88% used"},
         }[self.world.variant]
         return {"account_id": self.account_id, "label": self.account_label,
                 "usage": {**usage, "checked_at": checked}, "error": None}
@@ -978,14 +1028,20 @@ class DemoBackend(Backend):
         row.update({
             "identity_name": self.world.profile["name"],
             "has_cookies": True,
-            "cookie_expires_at": int((now + timedelta(days=30)).timestamp()),
+            "cookie_expires_at": int((now + timedelta(
+                days=-1 if self.demo_signed_out else 30)).timestamp()),
             "last_used_at": now.isoformat().replace("+00:00", "Z"),
             "last_checked_at": now.isoformat().replace("+00:00", "Z"),
             "vm_id": self.world.profile["vm_id"],
+            **(getattr(self, "demo_login_source", None)
+               or DEMO_LOGIN_SOURCES.get(self.account_id, {
+                   "login_browser": None, "login_profile": None,
+                   "login_profile_name": None, "login_email": None})),
         })
         return row
 
     def run_login(self, browser=None, profile=None):
+        self.demo_sign_in()
         print("Reading muse.ai cookies from your browser...")
         print("saved 4 muse.ai cookies (demo mode, nothing was written)")
 
@@ -1016,13 +1072,14 @@ class DemoBackend(Backend):
 
 
 # Fake browser profiles for the login picker in --demo: two signed in and
-# already imported, two signed out (opening one simulates signing in and
-# importing), and one this OS cannot read back. Same row shape as
+# already imported, three signed out (opening one simulates signing in
+# and importing; Trading's profile is the source of the signed-out demo
+# account), and one this OS cannot read back. Same row shape as
 # browsers.all_browser_profiles() plus the account match fields the
 # supervisor adds. No cookie values anywhere, as in the real picker.
 def _demo_profile(browser, label, profile, name, state, vm_id=None,
                   account_id=None, account_label=None, readable=True,
-                  error=None):
+                  error=None, identity_name=None, identity_email=None):
     signed_in = {"signed_in": True, "signed_out": False}.get(state)
     return {"id": f"{browser}:{profile}", "browser": browser,
             "browser_label": label, "profile": profile,
@@ -1037,18 +1094,31 @@ def _demo_profile(browser, label, profile, name, state, vm_id=None,
             "can_open": bool(readable), "error": error,
             "vm_id": vm_id, "account_id": account_id,
             "account_label": account_label,
+            "account_alias": account_label,
+            "identity_name": identity_name,
+            "identity_email": identity_email,
             "imported": account_id is not None, "waiting": False}
 
 
 DEMO_LOGIN_PROFILES = [
     _demo_profile("chrome", "Chrome", "Default", "Personal", "signed_in",
                   vm_id="demo-vm", account_id="personal",
-                  account_label="Personal"),
+                  account_label="Personal", identity_name="Muse",
+                  identity_email="muse@demo.example"),
     _demo_profile("chrome", "Chrome", "Profile 1", "Work", "signed_in",
                   vm_id="demo-vm-work", account_id="work",
-                  account_label="Work"),
+                  account_label="Work", identity_name="Muse Work",
+                  identity_email="work@demo.example"),
+    _demo_profile("chrome", "Chrome", "Profile 3", "Trading VN",
+                  "signed_out", vm_id="demo-vm-trading",
+                  account_id="trading", account_label="Trading",
+                  identity_name="Muse Trading",
+                  identity_email="trading@demo.example"),
     _demo_profile("firefox", "Firefox", "research.default-release",
-                  "Research", "signed_out"),
+                  "Research", "signed_out", vm_id="demo-vm-research",
+                  account_id="research", account_label="Research",
+                  identity_name="Muse Research",
+                  identity_email="research@demo.example"),
     _demo_profile("brave", "Brave", "Profile 2", "Guest", "signed_out"),
     _demo_profile("edge", "Edge", "Default", "Default", "unknown",
                   readable=False,
@@ -1058,6 +1128,7 @@ DEMO_LOGIN_PROFILES = [
 ]
 # What signing in inside a signed-out demo profile turns into.
 _DEMO_PROFILE_LOGINS = {
+    ("chrome", "Profile 3"): ("demo-vm-trading", "trading", "Trading"),
     ("firefox", "research.default-release"):
         ("demo-vm-research", "research", "Research"),
     ("brave", "Profile 2"): ("demo-vm-guest", None, "Guest"),
@@ -1098,7 +1169,7 @@ class DemoLoginProfiles:
                 (browser, profile), (f"demo-vm-{profile}", None,
                                      row["profile_name"]))
             row.update({"vm_id": vm_id, "account_id": account_id,
-                        "account_label": label})
+                        "account_label": label, "account_alias": label})
         row["imported"] = True
         row["waiting"] = False
         return copy.deepcopy(row), action
@@ -1126,7 +1197,8 @@ class DemoLoginProfiles:
                     "has_login": True, "logged_in": True,
                     "expires": 4102444800,
                     "can_import": True, "vm_id": vm_id,
-                    "account_id": account_id, "account_label": label})
+                    "account_id": account_id, "account_label": label,
+                    "account_alias": label})
         return self.import_profile(browser, profile)
 
     def cancel_open(self, browser, profile):

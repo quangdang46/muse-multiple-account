@@ -3,6 +3,7 @@ import { useEffect, useRef, useState } from "react"
 import { accountActivity, accountStatusCompact, accountsStatusSummaryCompact, isWorkingKind } from "../account-status"
 import { useApp, useDims, useNow, useS, useTick } from "../context"
 import { ago, truncate, truncateTitle, usageBadge, usageLevel, usageSummary, width } from "../format"
+import { accountNeedsLogin, accountSourceLabel } from "../mentions"
 import { theme } from "../theme"
 import { Kbd, spinner } from "./common"
 
@@ -146,10 +147,18 @@ export function Sidebar({ width: columns = SIDEBAR_WIDTH, picker = false }: { wi
             const labelWidth = Math.max(3, labelAvail - (summary ? width(summary) + 1 : 0))
             const hoveredRemove = hoverAction === `remove:${a.id}`
             const hoveredRename = hoverAction === `rename:${a.id}`
+            // A signed-out/offline account gets a second line naming
+            // the exact browser profile to reopen (full source,
+            // wrapped to at most two lines) plus the button that
+            // opens it; online accounts stay one line.
+            const needsLogin = accountNeedsLogin(a)
+            const source = needsLogin ? accountSourceLabel(a) : ""
+            const sourceAvail = Math.max(10, contentWidth - (titleInset + 1) - 14)
             return (
-              <box key={a.id} flexDirection="row" height={1} flexShrink={0}
+              <box key={a.id} flexDirection="column" flexShrink={0}
                 backgroundColor={selected ? theme.selection : on ? theme.card : undefined}
-                {...(picker ? {} : { border: ["left"] as const, borderStyle: "heavy" as const, borderColor: on ? theme.link : theme.bg })}
+                {...(picker ? {} : { border: ["left"] as const, borderStyle: "heavy" as const, borderColor: on ? theme.link : theme.bg })}>
+              <box flexDirection="row" height={1} flexShrink={0}
                 onMouseDown={() => { ctl.store.set({ sidebarAccountIndex: i, focus: "sidebar" }); void ctl.switchAccount(a.id) }}>
                 <text flexShrink={0} selectable={false} wrapMode="none">
                   <span fg={theme.metaBlue} attributes={TextAttributes.BOLD}>{selected ? "›" : " "}</span>
@@ -204,6 +213,20 @@ export function Sidebar({ width: columns = SIDEBAR_WIDTH, picker = false }: { wi
                   <text fg={hoveredRemove || selected ? theme.red : theme.textMuted}
                     attributes={TextAttributes.BOLD} selectable={false}>{` ✕ `}</text>
                 </box>
+              </box>
+              {needsLogin ? (
+                <box flexDirection="row" flexShrink={0} paddingLeft={titleInset + 1} paddingRight={1} gap={1}>
+                  <text fg={theme.yellow} selectable={false} wrapMode="word" flexGrow={1} flexShrink={1}>
+                    {source ? truncate(source, sourceAvail * 2) : "chưa rõ profile —"}
+                  </text>
+                  <box flexShrink={0} backgroundColor={theme.raised} paddingX={1}
+                    onMouseDown={(e) => { e.stopPropagation(); ctl.openAccountProfile(a) }}>
+                    <text fg={theme.link} attributes={TextAttributes.BOLD} selectable={false} wrapMode="none">
+                      {source ? "Mở profile" : "Rescan"}
+                    </text>
+                  </box>
+                </box>
+              ) : null}
               </box>
             )
           })}
