@@ -8,9 +8,16 @@ content hash that rotates when the web bundle changes, so a stale id (409,
 built-in id and then to discovery: scan the page's JS chunks for
 ranked action-id candidates (the createServerReference call naming
 fetchSubscriptionAction, a semantically renamed read-only action,
-manifest/RSC spellings), POST them in order pinned to the page's
-deployment id, and remember the id that worked in
-<config>/cache/usage-action.json.
+manifest/RSC spellings), POST them in order -- each candidate both
+unpinned (the connector's proven shape) and pinned to the page's
+deployment id, since a wrong pin can itself answer 409 -- and
+remember the id that worked in <config>/cache/usage-action.json.
+If every candidate 409s, the historical /settings/usage endpoint
+is tried, then quota is read straight from the page/settings RSC
+payload when the server rendered it there (no action id needed).
+A last known-good result is persisted per account and served
+marked stale for up to a day when a refresh fails, instead of an
+error loop.
 
 Failures raise UsageUnavailable (UsageAuthError for a refused/missing
 login) carrying safe diagnostics: a stable `code`, the `stage` that
@@ -22,6 +29,8 @@ discovery scanned. A quota-unknown payload raises with the mapped
 plan/identity fallback on `.usage`, so callers can show the plan next
 to the error instead of dropping it.
 """
+import hashlib
+import html as html_lib
 import json
 import os
 import re
@@ -35,6 +44,10 @@ from .gateway import AuthError
 
 MUSE_ORIGIN = "https://muse.ai"
 USAGE_URL = MUSE_ORIGIN + "/"
+# Historical endpoint (connector history: settings moved into the
+# root modal, /settings/usage -> /); tried when / answers drift.
+ALT_USAGE_URLS = (MUSE_ORIGIN + "/settings/usage",
+                  MUSE_ORIGIN + "/settings")
 UA = ("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
 DEFAULT_ACTION_ID = "406cd44441421b58cea8309747129141947de9f499"
@@ -42,7 +55,7 @@ ACTION_BODY = '[{"includeAgreement":true}]'
 CACHE_TTL = 5 * 60          # seconds a usage result is reused per account
 CHUNK_BATCH = 8             # chunk downloads in parallel during discovery
 MAX_LAZY_HOPS = 3           # lazy chunk references followed from the page
-MAX_SCANNED_CHUNKS = 240
+MAX_SCANNED_CHUNKS = 400
 DISCOVERY_TIMEOUT = 30      # seconds, whole discovery scan (within the
                             # overall deadline below, less a reserve for
                             # the final action POST)
@@ -51,6 +64,8 @@ USAGE_DEADLINE = 45         # seconds, whole fetch_account_usage call
                             # including candidate POSTs and discovery;
                             # every HTTP timeout shrinks to the time
                             # remaining, so quota cannot load forever
+LAST_GOOD_TTL = 24 * 60 * 60  # seconds a persisted known-quota result
+                            # may be served stale on refresh failure
 
 _cache = {}                 # (config_dir, account_id) -> (at, usage)
 _cache_lock = threading.Lock()
@@ -105,6 +120,11 @@ def _new_diagnostics(cookies=None, force_rediscover=False):
         "discovery_attempted": False,
         "chunks_scanned": 0,
         "candidates_found": 0,     # action-id candidates discovery ranked
+        "server_references_found": 0,  # all server-reference calls seen
+        "named_references_found": 0,   # ...carrying an export name
+        "reference_names": [],     # sanitized export names seen (cap)
+        "exact_action_name_seen": False,
+        "pages_scanned": [],       # discovery source paths
         "action_name": None,       # export name the id was found under
         "deployment_pinned": False,  # POST carried x-deployment-id (dpl)
         "script_count": 0,
@@ -142,6 +162,8 @@ def _snapshot(diag):
     out = dict(diag)
     out["cookie_names"] = list(diag.get("cookie_names") or [])
     out["attempts"] = [dict(a) for a in diag.get("attempts") or []]
+    out["reference_names"] = list(diag.get("reference_names") or [])
+    out["pages_scanned"] = list(diag.get("pages_scanned") or [])
     for key in ("payload_keys", "subscription_keys", "usage_keys"):
         if isinstance(diag.get(key), list):
             out[key] = list(diag[key])
@@ -260,6 +282,43 @@ def cached_usage(account_id, config_dir):
     return None
 
 
+def _last_good_path(config_dir, account_id):
+    digest = hashlib.sha256(str(account_id).encode()).hexdigest()[:16]
+    return os.path.join(config_dir, "cache", f"usage-last-{digest}.json")
+
+
+def _remember_last_good(config_dir, account_id, usage):
+    """Persist a known-quota result (no cookies) for stale serving."""
+    if not isinstance(usage, dict) or not usage.get("quota_known"):
+        return
+    try:
+        path = _last_good_path(config_dir, account_id)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        tmp = path + ".tmp"
+        with open(tmp, "w") as fh:
+            json.dump({"saved_at": time.time(),
+                       "usage": {k: v for k, v in usage.items()
+                                 if k != "diagnostics"}}, fh)
+        os.replace(tmp, path)
+    except OSError:
+        pass  # best effort
+
+
+def _last_good(config_dir, account_id):
+    """(usage, age_seconds) of the persisted known-quota result."""
+    try:
+        with open(_last_good_path(config_dir, account_id)) as fh:
+            saved = json.load(fh)
+        usage = saved["usage"]
+        age = time.time() - float(saved["saved_at"])
+    except (OSError, ValueError, KeyError, TypeError):
+        return None, None
+    if not isinstance(usage, dict) or not usage.get("quota_known") \
+            or age < 0 or age > LAST_GOOD_TTL:
+        return None, None
+    return usage, age
+
+
 def _action_id_path(config_dir):
     return os.path.join(config_dir, "cache", "usage-action.json")
 
@@ -344,10 +403,10 @@ def _invalidate_action_cache(config_dir):
     return existed
 
 
-def _headers(cookies, action_id=None, deployment_id=None):
+def _headers(cookies, action_id=None, deployment_id=None, url=None):
     headers = {
         "User-Agent": UA,
-        "Referer": USAGE_URL,
+        "Referer": url or USAGE_URL,
         "Origin": MUSE_ORIGIN,
         "sec-fetch-site": "same-origin",
         "sec-fetch-mode": "cors",
@@ -824,6 +883,45 @@ def parse_action_result(text):
     return best
 
 
+def _usage_from_page_text(text):
+    """Known-quota usage rendered into a page/RSC payload, or None.
+
+    The settings modal's server components can carry the same
+    subscription object the action returns, embedded in the flight
+    payload (self.__next_f.push strings, __NEXT_DATA__, or plain
+    RSC lines). Reading it needs no action id at all, so it is the
+    hash-independent fallback when every candidate 409s. Only a
+    quota-known mapping counts; a plan-only mention is not quota.
+    """
+    raw = str(text or "")
+    if not raw or not re.search(r"subscription|percentUsed|quota",
+                                raw, re.I):
+        return None
+    variants = [raw, html_lib.unescape(raw)]
+    # Flight push strings are JSON-escaped RSC text; decode the
+    # quoted strings that follow each push( marker.
+    for match in re.finditer(r"__next_f\.push", raw):
+        window = raw[match.start():match.start() + 200000]
+        for _pos, value in _quoted_strings(window):
+            if "subscription" in value or "percentUsed" in value:
+                variants.append(value)
+                variants.append(value.replace("\\n", "\n"))
+                break
+    for match in re.finditer(
+            r'<script[^>]+id=["\']__NEXT_DATA__["\'][^>]*>(.*?)</script>',
+            raw, re.S | re.I):
+        variants.append(match.group(1))
+    variants.append(raw.replace('\\"', '"'))
+    for variant in variants:
+        payload = parse_action_result(variant)
+        if payload is None:
+            continue
+        usage = map_usage(payload)
+        if usage.get("quota_known"):
+            return usage
+    return None
+
+
 # -- action-id discovery ----------------------------------------------------
 
 def _quoted_strings(text):
@@ -849,7 +947,9 @@ def _hash_like(value):
                 and any(c.isalpha() for c in value))
 
 
-_ACTION_NOUNS = ("subscription", "usage", "quota", "billing", "plan")
+_ACTION_NOUNS = ("subscription", "usage", "quota", "billing", "plan",
+                 "entitlement", "membership", "account", "settings",
+                 "profile")
 _ACTION_READ_VERBS = ("fetch", "get", "load", "read", "query", "check",
                       "refresh", "retrieve")
 _ACTION_MUTATIONS = ("cancel", "update", "delete", "create", "purchase",
@@ -874,14 +974,16 @@ def _action_name_score(name):
         return 100
     tokens = [t.lower() for t in re.findall(
         r"[A-Z]+(?![a-z])|[A-Z][a-z0-9]*|[a-z]+|[0-9]+", name)]
+    strong = ("subscription", "usage", "quota", "billing", "plan",
+              "entitlement", "membership")
     if not any(t in _ACTION_NOUNS for t in tokens):
         return 0
     if any(t in _ACTION_MUTATIONS for t in tokens):
         return 0
     if any(t in _ACTION_READ_VERBS for t in tokens):
-        return 80
+        return 80 if any(t in strong for t in tokens) else 60
     if "action" in tokens:
-        return 65
+        return 65 if any(t in strong for t in tokens) else 45
     return 0
 
 
@@ -923,15 +1025,32 @@ def _call_spans(js):
     return spans
 
 
-def _extract_candidates(js, source="chunk"):
+def _id_like(value):
+    """Action-id-shaped string inside a named server-reference call.
+
+    Wider than _hash_like: current bundles may use longer ids or a
+    base64url-ish charset. Only trusted inside a call that also
+    names the action, never as a loose window guess.
+    """
+    return isinstance(value, str) and 16 <= len(value) <= 128 \
+        and bool(re.fullmatch(r"[A-Za-z0-9_.$\-]+", value)) \
+        and any(c.isdigit() for c in value)
+
+
+def _extract_candidates(js, source="chunk", stats=None):
     """Ranked action-id candidates from one chunk/page text.
 
     Each candidate is {id, name, score, source}: exact-name
     createServerReference calls first, then semantic renames, then
     manifest/RSC spellings ({"name": "hash"}, $ACTION_ID_<hash> near
     subscription wording, an identifier assignment whose call dropped
-    the name argument). Callers try them in order, so one wrong pick
-    answering 409 no longer ends recovery.
+    the name argument, an unnamed reference next to the
+    includeAgreement call site). Callers try them in order, so one
+    wrong pick answering 409 no longer ends recovery. `stats`, when
+    given, accumulates server_references_found /
+    named_references_found / reference_names / exact_action_name_seen
+    so a zero-candidate discovery says whether references existed
+    at all (parse drift) or the chunk simply was not scanned.
     """
     if not js:
         return []
@@ -947,38 +1066,77 @@ def _extract_candidates(js, source="chunk"):
 
     strings = _quoted_strings(js)
     spans = _call_spans(js)
+    if stats is not None:
+        stats["server_references_found"] = \
+            stats.get("server_references_found", 0) + len(spans)
+        if "fetchSubscriptionAction" in js:
+            stats["exact_action_name_seen"] = True
+    # Concatenated ids: "406cd444" + "41421b58..." inside a call.
+    concat = []
+    for match in re.finditer(
+            r'"([A-Za-z0-9_.$\-]{4,64})"\s*\+\s*"([A-Za-z0-9_.$\-]{4,64})"',
+            js):
+        joined = match.group(1) + match.group(2)
+        if _id_like(joined):
+            concat.append((match.start(), joined))
     # 1. Inside a server-reference call: name and hash bound together.
     for start, end in spans:
         inside = [(pos, value) for pos, value in strings
                   if start <= pos < end]
+        inside += [(pos, value) for pos, value in concat
+                   if start <= pos < end]
         names = [(pos, value, _action_name_score(value))
                  for pos, value in inside if _action_name_score(value)]
+        if stats is not None:
+            named = [value for _pos, value in inside
+                     if re.fullmatch(r"[A-Za-z_$][\w$]*Action", value or "")]
+            if named:
+                stats["named_references_found"] = \
+                    stats.get("named_references_found", 0) + 1
+                known = stats.setdefault("reference_names", [])
+                for value in named:
+                    if value not in known and len(known) < 24:
+                        known.append(value)
         hashes = [(pos, value) for pos, value in inside
-                  if _hash_like(value)]
+                  if _hash_like(value) or _id_like(value)]
+        # Prefer hash-shaped over merely id-shaped strings.
+        hashes.sort(key=lambda item: not _hash_like(item[1]))
         if not hashes:
             continue
         if names:
             pos, name, score = max(names, key=lambda item: item[2])
-            hashes.sort(key=lambda item: abs(item[0] - pos))
+            hashes.sort(key=lambda item: (not _hash_like(item[1]),
+                                          -len(item[1]),
+                                          abs(item[0] - pos)))
             add(hashes[0][1], name, score)
             continue
         # The name argument was dropped; the assignment target just
         # before the call still names the action.
         before = js[max(0, start - 200):start]
-        # An assignment target only: a bare identifier here is just
-        # as likely the previous call's quoted name argument.
         idents = [(m.start(), m.group(1)) for m in re.finditer(
             r"([A-Za-z_$][\w$]*)\s*=(?!=)", before)
             if _action_name_score(m.group(1))]
         if idents:
             _pos, name = idents[-1]
             add(hashes[0][1], name, _action_name_score(name) - 10)
+            continue
+        # Unnamed minified reference: only trusted next to the
+        # includeAgreement call-site argument, which is unique to
+        # this action's invocation, or as the sole reference in a
+        # chunk full of quota vocabulary.
+        window = js[max(0, start - 600):end + 600]
+        if "includeAgreement" in window:
+            add(hashes[0][1], None, 62)
+        elif len(spans) == 1 and re.search(
+                r"percentUsed|topupBalance|statusSubtitle|quotaStatus",
+                js):
+            add(hashes[0][1], None, 58)
     # 2. Manifest / object spellings near a recognised name.
     name_hits = [(pos, value) for pos, value in strings
                  if _action_name_score(value)]
     for match in re.finditer(
-            r"[A-Za-z_$][\w$]*(?:Subscription|Usage|Quota|Billing|Plan)"
-            r"[\w$]*", js):
+            r"[A-Za-z_$][\w$]*(?:Subscription|Usage|Quota|Billing|Plan|"
+            r"Entitlement|Membership)[\w$]*", js):
         if _action_name_score(match.group(0)):
             name_hits.append((match.start(), match.group(0)))
     for pos, name in name_hits:
@@ -987,20 +1145,14 @@ def _extract_candidates(js, source="chunk"):
             if abs(hpos - pos) > 350 or not _hash_like(value):
                 continue
             if any(start <= hpos < end for start, end in spans):
-                # That hash belongs to a specific call (handled
-                # above); borrowing it for a nearby name is how a
-                # neighbouring action's id gets POSTed and 409s.
                 continue
-            # A loose window needs corroboration: a server-reference
-            # call, an $ACTION_ID marker, or an action-id-shaped hash.
             if "ServerReference" not in window \
                     and "$ACTION_ID_" not in window \
                     and not re.fullmatch(r"[0-9a-fA-F]{32,64}", value):
                 continue
             add(value, name, _action_name_score(name) - 15
                 - abs(hpos - pos) // 100)
-    # 3. RSC payload markers: $ACTION_ID_<hash> near subscription
-    # wording (never a bare marker: it could be any form action).
+    # 3. RSC payload markers near subscription wording.
     for match in re.finditer(r"\$ACTION_ID_([0-9a-fA-F]{16,64})", js):
         window = js[max(0, match.start() - 350):match.start() + 350]
         if re.search(r"subscription|usage|quota|billing", window, re.I):
@@ -1228,13 +1380,30 @@ def _rank_candidates(candidates):
 
 def _scan_chunks(http, urls, visited, lazy_out, dpl_suffix, deadline,
                  stats=None):
+    # Settings/billing-shaped chunk names first: with 100+ scripts
+    # on the page, an unprioritised scan hits the chunk cap before
+    # ever reaching the chunk that holds the subscription action.
+    def hint(url):
+        path = urlsplit(url).path.lower()
+        score = 0
+        for word, weight in (("subscription", 50), ("billing", 45),
+                             ("settings", 40), ("usage", 35),
+                             ("quota", 35), ("account", 25),
+                             ("modal", 20), ("plan", 15)):
+            if word in path:
+                score += weight
+        return -score
+
     queue = []
-    for url in urls:
+    for url in sorted(urls, key=hint):
         if len(visited) >= MAX_SCANNED_CHUNKS:
             break
-        if url in visited:
+        # One fetch per chunk path: dpl/query variants of the same
+        # chunk burned the scan budget on duplicates.
+        key = urlsplit(url).path
+        if key in visited:
             continue
-        visited.add(url)
+        visited.add(key)
         queue.append(url)
 
     def fetch(url):
@@ -1261,7 +1430,7 @@ def _scan_chunks(http, urls, visited, lazy_out, dpl_suffix, deadline,
         for js in texts:
             if not js:
                 continue
-            candidates.extend(_extract_candidates(js))
+            candidates.extend(_extract_candidates(js, stats=stats))
             if lazy_out is not None:
                 lazy_out.extend(_lazy_chunk_urls(js, dpl_suffix))
         # An exact-name candidate ends the scan (the rest of the
@@ -1289,11 +1458,22 @@ def _discover_uncached(http, cookies, deadline, hard_deadline=None,
     stats.setdefault("chunks_scanned", 0)
     stats.setdefault("script_count", 0)
     stats.setdefault("page_status", None)
+    stats.setdefault("page_usage", None)
 
     def result(payload):
         return {**payload, "chunks_scanned": stats["chunks_scanned"],
                 "script_count": stats["script_count"],
-                "page_status": stats["page_status"]}
+                "page_status": stats["page_status"],
+                "page_usage": stats.get("page_usage"),
+                "page_usage_path": stats.get("page_usage_path"),
+                "server_references_found":
+                    stats.get("server_references_found", 0),
+                "named_references_found":
+                    stats.get("named_references_found", 0),
+                "reference_names": list(stats.get("reference_names") or []),
+                "exact_action_name_seen":
+                    bool(stats.get("exact_action_name_seen")),
+                "pages_scanned": list(stats.get("pages_scanned") or [])}
 
     if hard_deadline is not None and time.monotonic() > hard_deadline:
         return result(_discovery_error(
@@ -1307,45 +1487,89 @@ def _discover_uncached(http, cookies, deadline, hard_deadline=None,
             and time.monotonic() > hard_deadline else "discovery_timeout"
         return result(_discovery_error(
             code, "discovery", None, "no time left for usage discovery"))
-    try:
-        status, html = http("GET", USAGE_URL, _headers(cookies), None,
-                            timeout)
-    except Exception as e:
-        if hard_deadline is not None and time.monotonic() > hard_deadline:
-            return result(_discovery_error(
-                "timeout", "discovery", None,
-                "usage discovery exceeded the overall deadline"))
-        return result(_discovery_error(
-            "network_error", "discovery", None,
-            f"{type(e).__name__} while loading the page for discovery"))
-    stats["page_status"] = status
-    if hard_deadline is not None and time.monotonic() > hard_deadline:
-        return result(_discovery_error(
-            "timeout", "discovery", status,
-            "usage discovery exceeded the overall deadline"))
-    if status in (401, 403):
-        return result(_discovery_error(
-            "http_unauthorized" if status == 401 else "http_forbidden",
-            "discovery", status, "login refused while loading the page "
-            "for action discovery", auth=True))
-    if status == 429:
-        return result(_discovery_error(
-            "http_rate_limited", "discovery", status,
-            "rate-limited while loading the page for action discovery",
-            rate_limited=True))
-    if status != 200:
-        code = "http_server_error" if status >= 500 else "discovery_http_error"
-        return result(_discovery_error(
-            code, "discovery", status,
-            f"page load for action discovery failed with HTTP {status}"))
-    srcs = _script_urls(html)
+    # The subscription UI may live on its own route whose chunks
+    # the home page never lists (117 scripts scanned, 0 candidates
+    # on a real account). Load the settings/billing pages too and
+    # scan their scripts first.
+    page_urls = [USAGE_URL, *ALT_USAGE_URLS,
+                 MUSE_ORIGIN + "/settings/billing"]
+    srcs = []
+    page_candidates = []
+    dpl = None
+    status = None
+    for page_url in page_urls:
+        remaining = deadline - time.monotonic()
+        if hard_deadline is not None:
+            remaining = min(remaining, hard_deadline - time.monotonic())
+        if remaining <= 0:
+            break
+        try:
+            page_status, html = http(
+                "GET", page_url, _headers(cookies, url=page_url), None,
+                min(8, remaining))
+        except Exception as e:
+            if page_url == USAGE_URL:
+                if hard_deadline is not None and \
+                        time.monotonic() > hard_deadline:
+                    return result(_discovery_error(
+                        "timeout", "discovery", None,
+                        "usage discovery exceeded the overall deadline"))
+                return result(_discovery_error(
+                    "network_error", "discovery", None,
+                    f"{type(e).__name__} while loading the page for "
+                    "discovery"))
+            continue
+        if page_url == USAGE_URL:
+            status = page_status
+            stats["page_status"] = status
+            if status in (401, 403):
+                return result(_discovery_error(
+                    "http_unauthorized" if status == 401
+                    else "http_forbidden",
+                    "discovery", status,
+                    "login refused while loading the page for action "
+                    "discovery", auth=True))
+            if status == 429:
+                return result(_discovery_error(
+                    "http_rate_limited", "discovery", status,
+                    "rate-limited while loading the page for action "
+                    "discovery", rate_limited=True))
+            if status != 200:
+                code = "http_server_error" if status >= 500 else \
+                    "discovery_http_error"
+                return result(_discovery_error(
+                    code, "discovery", status,
+                    "page load for action discovery failed with "
+                    f"HTTP {status}"))
+        if page_status != 200:
+            continue
+        stats.setdefault("pages_scanned", []).append(
+            urlsplit(page_url).path or "/")
+        if stats.get("page_usage") is None:
+            stats["page_usage"] = _usage_from_page_text(html)
+            if stats["page_usage"] is not None:
+                stats["page_usage_path"] = urlsplit(page_url).path or "/"
+        page_srcs = _script_urls(html)
+        # Settings-route scripts ahead of the home page's hundred.
+        if page_url == USAGE_URL:
+            srcs.extend(page_srcs)
+        else:
+            srcs = page_srcs + srcs
+        dpl = dpl or _deployment_id(html, page_srcs)
+        page_candidates.extend(
+            {**c, "score": c["score"] - 5}
+            for c in _extract_candidates(html, source="page",
+                                         stats=stats))
+        if stats.get("page_usage") is not None:
+            break  # quota already in hand; no chunk scan needed
     stats["script_count"] = len(srcs)
-    dpl = _deployment_id(html, srcs)
     dpl_suffix = "?dpl=" + quote(dpl, safe="") if dpl else ""
-    # The page's own RSC payload can carry the action reference too;
-    # chunk candidates outrank it, so it is a fallback, not a stop.
-    page_candidates = [{**c, "score": c["score"] - 5}
-                       for c in _extract_candidates(html, source="page")]
+    if stats.get("page_usage") is not None:
+        return result({"action_id": None, "candidates": [],
+                       "deployment_id": dpl, "code": None,
+                       "stage": "discovery", "status": status,
+                       "detail": None, "auth": False,
+                       "rate_limited": False})
 
     visited = set()
     frontier = srcs
@@ -1380,7 +1604,10 @@ def _discover_uncached(http, cookies, deadline, hard_deadline=None,
         "action_not_found", "discovery", status,
         f"no subscription/usage action candidate found in "
         f"{stats['chunks_scanned']} scanned chunks "
-        f"({stats['script_count']} scripts on the page)"))
+        f"({stats['script_count']} scripts, "
+        f"{stats.get('server_references_found', 0)} server references, "
+        f"exact name seen: "
+        f"{bool(stats.get('exact_action_name_seen'))})"))
 
 
 def _discover_result(http, cookies, deadline, diag):
@@ -1441,6 +1668,14 @@ def _discover_result(http, cookies, deadline, diag):
     diag["discovery_code"] = result.get("code")
     candidates = result.get("candidates") or []
     diag["candidates_found"] = len(candidates)
+    diag["server_references_found"] = \
+        result.get("server_references_found", 0)
+    diag["named_references_found"] = \
+        result.get("named_references_found", 0)
+    diag["reference_names"] = list(result.get("reference_names") or [])
+    diag["exact_action_name_seen"] = \
+        bool(result.get("exact_action_name_seen"))
+    diag["pages_scanned"] = list(result.get("pages_scanned") or [])
     if candidates and candidates[0].get("name"):
         diag["action_name"] = candidates[0]["name"]
     return result
@@ -1494,7 +1729,8 @@ def _read_usage(http, cookies, config_dir, deadline, diag,
             error.usage = fallback
         return error
 
-    def attempt(action_id, source, deployment_id=None, name=None):
+    def attempt(action_id, source, deployment_id=None, name=None,
+                url=USAGE_URL):
         """(usage, error): usage on known quota, else a drift error to
         retry past; fatal outcomes (auth/429/5xx/network/timeout)
         raise, with any earlier plan fallback attached."""
@@ -1508,6 +1744,9 @@ def _read_usage(http, cookies, config_dir, deadline, diag,
             _safe_deployment_id(deployment_id))
         record = {"source": source,
                   "action_id_prefix": _action_prefix(action_id),
+                  "path": urlsplit(url).path or "/",
+                  "deployment_pinned": bool(
+                      _safe_deployment_id(deployment_id)),
                   "status": None, "outcome": None}
         if name:
             record["action_name"] = name
@@ -1516,8 +1755,8 @@ def _read_usage(http, cookies, config_dir, deadline, diag,
             timeout = _http_timeout(deadline, diag, "http")
             try:
                 status, text = http(
-                    "POST", USAGE_URL,
-                    _headers(cookies, action_id, deployment_id),
+                    "POST", url,
+                    _headers(cookies, action_id, deployment_id, url=url),
                     ACTION_BODY, timeout)
             except UsageUnavailable:
                 raise
@@ -1643,6 +1882,94 @@ def _read_usage(http, cookies, config_dir, deadline, diag,
         except UsageUnavailable as e:
             raise finish(e)
 
+    def attempt_variants(action_id, source, deployment_id=None,
+                         name=None, url=USAGE_URL):
+        """Try one id unpinned, then pinned to the deployment.
+
+        The connector never pins and works; a pin with the wrong
+        deployment value can itself answer 409, so pinned-only
+        attempts (the previous behaviour) could fail a good id.
+        Conversely an unpinned POST can land on a newer deployment
+        that dropped the id, so the pin stays as the second try.
+        """
+        pins = [None]
+        if _safe_deployment_id(deployment_id):
+            pins.append(deployment_id)
+        for pin in pins:
+            usage, _error = attempt(action_id, source,
+                                    deployment_id=pin, name=name,
+                                    url=url)
+            if usage is not None:
+                return usage
+        return None
+
+    def try_alt_paths(action_ids):
+        """Historical endpoints, when / answered drift (404/409/405).
+
+        The action lived on /settings/usage before settings moved
+        into the root modal; if it moves back (or the root POST
+        shape changes), the same id may answer there. Bounded:
+        the best two ids, unpinned, only after drift statuses.
+        """
+        if last_error is None or last_error.status not in (404, 405, 409):
+            return None
+        seen = []
+        for action_id, name in action_ids:
+            if action_id and action_id not in seen:
+                seen.append(action_id)
+                for url in ALT_USAGE_URLS:
+                    usage = attempt_variants(
+                        action_id, "alt_path", name=name, url=url)
+                    if usage is not None:
+                        return usage
+            if len(seen) >= 2:
+                break
+        return None
+
+    def try_settings_page():
+        """Quota from the settings RSC payload; no action id needed."""
+        for url in ALT_USAGE_URLS:
+            record = {"source": "page_rsc", "action_id_prefix": None,
+                      "path": urlsplit(url).path or "/",
+                      "deployment_pinned": False,
+                      "status": None, "outcome": None}
+            diag["attempts"].append(record)
+            try:
+                timeout = _http_timeout(deadline, diag, "http")
+                headers = _headers(cookies, url=url)
+                headers["Accept"] = "text/x-component"
+                headers["RSC"] = "1"
+                status, text = http("GET", url, headers, None, timeout)
+            except UsageUnavailable:
+                raise
+            except Exception:
+                record["outcome"] = "network_error"
+                continue
+            record["status"] = status
+            if status in (401, 403):
+                record["outcome"] = "auth_refused"
+                raise finish(UsageAuthError(
+                    "Muse API unauthorized",
+                    code="http_unauthorized" if status == 401
+                    else "http_forbidden",
+                    stage="http", status=status,
+                    detail="login refused by the settings page "
+                           f"(HTTP {status}); sign in again and "
+                           "rescan/import the account",
+                    diagnostics=_snapshot(diag)))
+            if status != 200:
+                record["outcome"] = f"http_{status}"
+                continue
+            usage = _usage_from_page_text(text)
+            if usage is not None:
+                record["outcome"] = "ok"
+                diag["action_source"] = "page_rsc"
+                diag["action_id_prefix"] = None
+                diag["deployment_pinned"] = False
+                return usage
+            record["outcome"] = "no_quota_in_payload"
+        return None
+
     def discover():
         diag["discovery_attempted"] = True
         try:
@@ -1678,14 +2005,28 @@ def _read_usage(http, cookies, config_dir, deadline, diag,
         candidate instead of ending recovery.
         """
         deployment_id = result.get("deployment_id")
+        # Quota rendered into the page payload needs no action id;
+        # it outranks POSTing candidates that may all 409.
+        page_usage = result.get("page_usage")
+        if isinstance(page_usage, dict) and page_usage.get("quota_known"):
+            diag["action_source"] = "page_rsc"
+            diag["action_id_prefix"] = None
+            diag["deployment_pinned"] = False
+            diag["attempts"].append(
+                {"source": "page_rsc", "action_id_prefix": None,
+                 "path": result.get("page_usage_path") or "/",
+                 "deployment_pinned": False,
+                 "status": result.get("page_status"),
+                 "outcome": "ok"})
+            return page_usage
         attempts = 0
         for cand in result.get("candidates") or []:
             if cand["id"] in tried or attempts >= 6:
                 continue
             attempts += 1
-            usage, _error = attempt(cand["id"], "discovery",
-                                    deployment_id=deployment_id,
-                                    name=cand.get("name"))
+            usage = attempt_variants(cand["id"], "discovery",
+                                     deployment_id=deployment_id,
+                                     name=cand.get("name"))
             if usage is not None:
                 return usage
         if result.get("candidates") and not attempts:
@@ -1703,11 +2044,17 @@ def _read_usage(http, cookies, config_dir, deadline, diag,
         if usage is not None:
             return usage
         if DEFAULT_ACTION_ID not in tried:
-            usage, _error = attempt(
+            usage = attempt_variants(
                 DEFAULT_ACTION_ID, "builtin",
                 deployment_id=result.get("deployment_id"))
             if usage is not None:
                 return usage
+        alt_ids = [(c["id"], c.get("name"))
+                   for c in result.get("candidates") or []]
+        alt_ids.append((DEFAULT_ACTION_ID, None))
+        usage = try_alt_paths(alt_ids) or try_settings_page()
+        if usage is not None:
+            return usage
         raise finish(last_error or discovery_error(result))
 
     candidates = []
@@ -1718,12 +2065,18 @@ def _read_usage(http, cookies, config_dir, deadline, diag,
     if DEFAULT_ACTION_ID not in [c[0] for c in candidates]:
         candidates.append((DEFAULT_ACTION_ID, "builtin", None))
     for action_id, source, deployment_id in candidates:
-        usage, _error = attempt(action_id, source,
-                                deployment_id=deployment_id)
+        usage = attempt_variants(action_id, source,
+                                 deployment_id=deployment_id)
         if usage is not None:
             return usage
     result = discover()
     usage = try_discovered(result)
+    if usage is not None:
+        return usage
+    alt_ids = [(c["id"], c.get("name"))
+               for c in result.get("candidates") or []]
+    alt_ids += [(action_id, None) for action_id, _src, _dep in candidates]
+    usage = try_alt_paths(alt_ids) or try_settings_page()
     if usage is not None:
         return usage
     # Surface the most specific failure (quota unknown with its plan
@@ -1773,10 +2126,30 @@ def fetch_account_usage(account_id, cookies, config_dir, http=None,
             return {**hit, "diagnostics": _snapshot(diag)}
     deadline = time.monotonic() + (
         USAGE_DEADLINE if timeout is None else timeout)
-    usage = _read_usage(http or _default_http, cookies, config_dir,
-                        deadline, diag,
-                        force_rediscover=force_rediscover)
+    try:
+        usage = _read_usage(http or _default_http, cookies, config_dir,
+                            deadline, diag,
+                            force_rediscover=force_rediscover)
+    except UsageUnavailable as error:
+        # A refresh failure (drift/network/quota-unknown, never a
+        # refused login) serves the persisted last known-good
+        # result marked stale for up to a day, instead of an error
+        # loop. A forced rediscover still surfaces the real error
+        # so Ctrl+U/doctor diagnostics stay honest.
+        if force_rediscover or isinstance(error, UsageAuthError):
+            raise
+        stale, age = _last_good(config_dir, account_id)
+        if stale is None:
+            raise
+        diag = error.diagnostics or diag
+        diag["stale_last_good"] = True
+        diag["stale_error_code"] = error.code
+        diag["stale_error_status"] = error.status
+        return {**stale, "stale": True,
+                "stale_age_seconds": int(age),
+                "diagnostics": _snapshot(diag)}
     _check_deadline(deadline, diag, "http")
+    _remember_last_good(config_dir, account_id, usage)
     if cache and not (isinstance(usage, dict)
                       and usage.get("quota_known") is False):
         with _cache_lock:

@@ -888,13 +888,19 @@ describe("App", () => {
     const { setup: s, frame } = await mount()
     await frame((x) => x.includes("sourdough starter"))
     let copied = ""
+    let copies = 0
     ;(s.renderer as any).copyToClipboardOSC52 = (text: string) => {
       copied = text
+      copies++
       return true
     }
     await s.mockMouse.drag(20, 9, 60, 16, 0)
     await frame((x) => /Copied \d+ chars/.test(x))
     expect(copied).toContain("sourdough")
+    // Exactly one clipboard write, with the final selection text:
+    // intermediate drag updates must not race partial copies over it.
+    expect(copies).toBe(1)
+    expect(copied).toBe(s.renderer.getSelection()!.getSelectedText())
   })
 
   test("Ctrl+Shift+C copies the selection instead of quitting", async () => {

@@ -194,10 +194,20 @@ export function App() {
   // terminal would; MUSE_CLI_COPY_ON_SELECT=0 turns this off.
   useEffect(() => {
     if (!copyOnSelectEnabled()) return
+    let lastCopied = ""
     const onSelection = (sel: Selection | null) => {
-      const text = sel?.getSelectedText() ?? ""
-      if (!text.trim()) return
+      // The renderer emits on every drag update, not just mouse-up.
+      // Copying each intermediate selection raced the async
+      // clipboard writes (host service, OSC 52, pbcopy) against
+      // each other, so a partial selection could land last and the
+      // final text never reached the clipboard. Copy once, when
+      // the drag finishes, and never twice for the same text.
+      if (!sel || sel.isDragging) return
+      const text = sel.getSelectedText() ?? ""
+      if (!text.trim() || text === lastCopied) return
+      lastCopied = text
       void copyText(renderer, text).then((ok) => {
+        if (!ok) lastCopied = ""
         const n = [...text].length
         ctl.toast(ok ? `Copied ${n} char${n === 1 ? "" : "s"}` : "This terminal can't set the clipboard", ok ? "success" : "error")
       })
