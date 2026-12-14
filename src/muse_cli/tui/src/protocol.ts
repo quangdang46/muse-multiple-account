@@ -268,7 +268,61 @@ export type OrchestratorBoard = {
   inbox: OrchInboxItem[]
 }
 
-export type OrchAction = "pause_goal" | "resume_goal" | "pause_all" | "resume_all" | "resolve_inbox" | "nudge_task" | "close_task"
+export type OrchBudget = {
+  max_nudges?: number | null
+  max_rounds?: number | null
+  max_minutes?: number | null
+  quota_percent?: number | null
+}
+
+/** One message in the orchestrator account's own chat (`orchestrate_chat`).
+ *  `final: false` is the in-progress draft while it is still writing. */
+export type OrchChatMessage = {
+  seq: number
+  role: "user" | "assistant"
+  text: string
+  at_ms: number
+  final: boolean
+}
+
+/** A system activity line for the chat transcript ("sent to worker X"). */
+export type OrchActivity = { ts_ms: number; text: string }
+
+/** A goal the orchestrator proposed in chat, awaiting Create/Dismiss. */
+export type OrchProposal = {
+  hash: string
+  goal: { title: string; objective: string; done_criteria: string }
+  tasks: { account_id: string; title: string; initial_message: string }[]
+}
+
+export type OrchChat = {
+  account_id: string | null
+  session_id: string | null
+  messages: OrchChatMessage[]
+  activity: OrchActivity[]
+  proposal: OrchProposal | null
+  error?: string | null
+}
+
+export type OrchAuditEntry = { ts_ms: number; text: string }
+
+/** Detail payload for one goal/task/worker (`orchestrate_detail`). */
+export type OrchDetail = {
+  kind: "goal" | "task" | "worker"
+  goal?: OrchGoal | null
+  task?: OrchTask | null
+  account?: Account | null
+  tasks: OrchTask[]
+  audit: OrchAuditEntry[]
+  latest_reply: { text: string; at_ms: number; seq: number } | null
+  sessions: { session_id: string; title: string }[]
+}
+
+export type OrchAction =
+  | "pause_goal" | "resume_goal" | "pause_all" | "resume_all"
+  | "resolve_inbox" | "nudge_task" | "close_task"
+  | "set_orchestrator" | "create_goal_proposal" | "dismiss_proposal"
+  | "add_task" | "update_goal_budget" | "close_goal" | "add_goal"
 export type OrchActionParams = {
   action: OrchAction
   goal_id?: string
@@ -276,6 +330,17 @@ export type OrchActionParams = {
   inbox_id?: string
   evidence?: string
   text?: string
+  account_id?: string
+  proposal?: OrchProposal
+  hash?: string
+  title?: string
+  objective?: string
+  done_criteria?: string
+  session_id?: string | null
+  initial_message?: string
+  budget?: OrchBudget
+  status?: string
+  reason?: string
 }
 
 export type Events = {
@@ -356,6 +421,9 @@ export type Methods = {
   image_preview: [A & { path: string }, { data: string; mime: string; bytes: number }]
   orchestrate_board: [{}, { board: OrchestratorBoard; accounts: Account[] }]
   orchestrate_action: [OrchActionParams, { ok: boolean; board: OrchestratorBoard }]
+  orchestrate_chat: [{}, { board: OrchestratorBoard; accounts: Account[]; chat: OrchChat }]
+  orchestrate_chat_send: [{ text: string }, { ok: boolean; baseline: number; session_id: string | null; account_id: string | null; board: OrchestratorBoard }]
+  orchestrate_detail: [{ kind: "goal" | "task" | "worker"; id: string }, { board: OrchestratorBoard; accounts: Account[]; detail: OrchDetail }]
   approvals: [A, { pending: Approval[] }]
   approval_decide: [A & { id: string; decision: string; revision?: number | null; scope?: string | null }, { ok: boolean }]
   dictation_start: [A & { recording_id: string }, { starting: boolean }]

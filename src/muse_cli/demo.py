@@ -7,6 +7,7 @@ then it completes. MUSE_CLI_DEMO_SPEED=N plays every delay N times faster.
 """
 import copy
 import datetime
+import json
 import os
 import random
 import re
@@ -206,6 +207,58 @@ def pick_reply(text):
     return DEFAULT_REPLY
 
 
+ORCHESTRATOR_SESSION = "demo-orchestrator"
+ORCHESTRATOR_PROPOSAL = {
+    "goal": {"title": "Organize the neighborhood book swap",
+             "objective": "Announce the book swap, collect sign-ups, "
+                          "and print posters before Saturday.",
+             "done_criteria": "Announcement posted, sign-up list "
+                              "confirmed, posters printed."},
+    "tasks": [
+        {"account_id": "work", "title": "Draft the book swap announcement",
+         "initial_message": "Draft a short announcement for the "
+                            "neighborhood book swap on Saturday, 10am "
+                            "to 1pm at Elm & 3rd. Report the draft as "
+                            "evidence when it is ready."},
+        {"account_id": "research",
+         "title": "Collect book swap sign-ups",
+         "initial_message": "Collect the book swap sign-ups so far "
+                            "and report the confirmed count and names "
+                            "as evidence."}]}
+
+
+def _proposal_block(proposal):
+    return ("```orchestrator-proposal "
+            + json.dumps(proposal, ensure_ascii=False) + " ```")
+
+
+def orchestrator_reply(user_text):
+    """Demo orchestrator: conversational, or a confirmable proposal."""
+    if re.search(r"goal|propose|proposal|tạo|đề xuất", user_text, re.I):
+        proposal = {
+            "goal": {"title": "New goal from chat",
+                     "objective": user_text.strip()[:200],
+                     "done_criteria": "Every task reports concrete "
+                                      "evidence."},
+            "tasks": [
+                {"account_id": "work", "title": "Draft the first step",
+                 "initial_message": "Start on this goal and report "
+                                    "evidence: " + user_text.strip()[:200]},
+                {"account_id": "research",
+                 "title": "Research the background",
+                 "initial_message": "Research the background for this "
+                                    "goal and report findings as "
+                                    "evidence: " + user_text.strip()[:200]}]}
+        return ("Here's a proposal — Work drafts the first step while "
+                "Research gathers background. Confirm it in the UI and "
+                "I'll create the goal and pin both tasks; nothing "
+                "exists yet.\n\n" + _proposal_block(proposal))
+    return ("Looking at the board: the pursuing goals and their open "
+            "tasks are on track, and the Needs You inbox holds anything "
+            "waiting on you. Ask me to propose a goal and I'll draft "
+            "one with tasks for Work and Research for you to confirm.")
+
+
 def chunks(text, rng):
     """Split text into the word groups a streaming reply grows by."""
     words = re.findall(r"\S+\s*|\s+", text)
@@ -256,6 +309,43 @@ class World:
                                               self.profile.get("unread", [])):
                 session["title"] = title
                 session["unread_count"] = unread
+        if self.variant == "personal":
+            # The board's pinned orchestrator session: a watchdog
+            # decision round (filtered out of the chat view), then a
+            # conversational exchange ending in a proposal card.
+            end = now - 6 * MINUTE
+            self.sessions.append({
+                "session_id": ORCHESTRATOR_SESSION, "title": "Orchestrator",
+                "is_primary": False, "is_thread": True, "pinned": False,
+                "archived": False, "created_at_ms": end - 2 * DAY,
+                "updated_at_ms": end, "unread_count": 0, "snippet": "",
+                "status": "active"})
+            self.events[ORCHESTRATOR_SESSION] = self._script(
+                ORCHESTRATOR_SESSION, [
+                    ("user", "You are the orchestrator. Worker accounts "
+                     "do the work; local code enforces policy and "
+                     "executes your decision.\n\nSnapshot:\n"
+                     "{\"goals\": [], \"open_tasks\": [], \"events\": []}"
+                     "\n\nReply with ONLY one JSON object."),
+                    ("assistant", "{\"actions\": [{\"type\": \"noop\"}]}"),
+                    ("user", "[Board context — pursuing goals and open "
+                     "tasks only]\n{\"goals\": [], \"open_tasks\": [], "
+                     "\"events\": [], \"accounts\": [{\"id\": \"personal\","
+                     " \"label\": \"Personal\"}, {\"id\": \"work\", "
+                     "\"label\": \"Work\"}, {\"id\": \"research\", "
+                     "\"label\": \"Research\"}]}\n[User]\nCreate a goal "
+                     "to organize the neighborhood book swap, with "
+                     "Work announcing it and Research collecting "
+                     "sign-ups.\n[Reply conversationally as the "
+                     "orchestrator. If the user asks to create a goal, "
+                     "propose it and end with exactly one fenced "
+                     "block.]"),
+                    ("assistant", "Here's a proposal — Work drafts the "
+                     "announcement while Research collects sign-ups. "
+                     "Confirm it and I'll create the goal and pin both "
+                     "tasks; nothing exists yet.\n\n"
+                     + _proposal_block(ORCHESTRATOR_PROPOSAL)),
+                ], end - 40 * MINUTE, end)
         if self.variant == "research":
             # Work started elsewhere ~2 minutes ago and still streaming:
             # the account row shows working/working_since, and the normal
@@ -365,7 +455,18 @@ class World:
         start = now + 1.2 / self.speed
         if self.streams:
             start = max(start, self.streams[-1]["times"][-1] + 0.3 / self.speed)
-        parts = chunks(pick_reply(text), self.rng)
+        if sid == ORCHESTRATOR_SESSION or text.startswith("[Board context"):
+            # Orchestrator chat: judge only the user's own words, not
+            # the wrapper (which always mentions goals/proposals).
+            user_text = text
+            if "\n[User]\n" in text:
+                user_text = text.split("\n[User]\n", 1)[1]
+                user_text = user_text.rsplit(
+                    "\n[Reply conversationally", 1)[0]
+            reply = orchestrator_reply(user_text)
+        else:
+            reply = pick_reply(text)
+        parts = chunks(reply, self.rng)
         times, t = [], start
         for _ in parts:
             times.append(t)

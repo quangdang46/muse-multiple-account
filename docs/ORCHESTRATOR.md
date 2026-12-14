@@ -244,6 +244,45 @@ It is a view on the board file, so it stays correct whether the
 watchdog, the CLI, or an MCP client made the last change. See
 [docs/TUI.md](TUI.md).
 
+### Chat with the orchestrator, proposals, and detail
+
+The tab also has a chat with the orchestrator account, in the same
+pinned session the watchdog uses for decision rounds. The bridge
+(`orchestrate_chat`) filters that transcript back to a conversation:
+watchdog decision/repair prompts and pure-JSON decisions are hidden,
+your messages show without their board-context wrapper, and an
+activity feed under the chat renders the audit log as short lines
+("Sent to worker …", "Closed task … — evidence: …", "Asked you: …").
+Viewing the chat never creates the session; the first message
+(`orchestrate_chat_send`) does, pinning it on the board. Each message
+you send is wrapped with a compact snapshot (pursuing goals and open
+tasks only, plus the account id/label list), so the orchestrator
+answers about the current board, not its memory of it.
+
+Ask it to create a goal and it replies conversationally, ending with
+one fenced proposal block:
+
+````
+```orchestrator-proposal {"goal": {"title": …, "objective": …,
+"done_criteria": …}, "tasks": [{"account_id": …, "title": …,
+"initial_message": …}]} ```
+````
+
+Nothing exists until you confirm the proposal card in the UI:
+confirming (`create_goal_proposal`) creates the goal, starts a new
+side chat per task on its worker account, pins the tasks, and sends
+each initial message; dismissing retires that exact proposal (by the
+sha256 of its canonical JSON) so it stops showing. The same surface
+can pick the orchestrator account (changing it resets the pinned
+session), add a goal or a task (existing session or new chat), edit a
+goal's budget, and close a goal as achieved/unmet.
+
+Goal, task, and worker rows open a detail view (`orchestrate_detail`):
+the goal with its tasks, a task with its goal, its latest final worker
+reply, and the worker's sessions (for pinning another task), or a
+worker account with its tasks and sessions — each with the audit
+activity filtered to just that goal, task, or account.
+
 ## MCP: board tools
 
 `muse mcp` exposes the board to coding agents (13 tools total; see

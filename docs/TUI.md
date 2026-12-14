@@ -150,15 +150,34 @@ the tab reflects changes made by the watchdog
 (`muse orchestrate run`), the CLI, or an MCP client alike, and
 finished tasks drop out of the open list instead of being re-reported.
 Layout: a summary bar (pursuing / working / needs-you / budget, kill
-switch), then bordered GOALS, WORKERS and NEEDS YOU panels — the
-focused panel has a blue border, the selected row is highlighted, and
-the footer hints follow the focused region. `Tab` moves between
-panels, `↑↓` selects, `Enter` is the row's main action (pause/resume
-goal, nudge task, open worker chat, approve); Needs-You cards also
-take `a`/`d` (approve/deny), `n` (nudge) and `r` (resolved), `x`
-closes a task, and `Shift+P` is the kill switch. Narrow terminals
-stack the panels in one scroll.
-Design, CLI and policy: [docs/ORCHESTRATOR.md](ORCHESTRATOR.md).
+switch), bordered GOALS, WORKERS and NEEDS YOU panels, and a CHAT
+panel across the bottom — the focused panel has a blue border, the
+selected row is highlighted, and the footer hints follow the focused
+region. `Tab` cycles goals → workers → needs-you → chat, `↑↓`
+selects, `Enter`/click on a goal, task or worker opens its detail
+view (breadcrumb + `Esc` back, selection preserved); `p` pauses or
+resumes a goal, `n` nudges a task, Needs-You cards take `a`/`d`
+(approve/deny), `n` (nudge) and `r` (resolved), `x` closes a task,
+and `Shift+P` is the kill switch. Narrow terminals stack the panels
+in one scroll with the composer pinned at the bottom.
+The CHAT panel talks to the orchestrator account in its pinned
+session (never its main chat): `i` or `/` jumps into the composer,
+`Esc` returns to the panels, and `/goal <description>`, `/status`,
+`/pause` and `/resume` autocomplete like the main composer. Watchdog
+decision prompts/JSON are filtered out of the transcript, your
+messages show unwrapped, the audit log renders as short activity
+lines, and a goal the orchestrator proposes shows as a confirm card
+(`Enter` creates it on the board, `Esc` dismisses — nothing is
+created until you confirm). With no orchestrator account configured,
+the chat panel is an account picker that saves the choice to the
+board. Detail views carry the actions: goal pause/resume, add task
+(worker + new or existing session), edit budget, close goal; task
+open-worker-chat in its exact session, nudge, send instruction,
+close with evidence; worker quota, held tasks and open chat.
+Bridge methods: `orchestrate_board`, `orchestrate_chat`,
+`orchestrate_chat_send`, `orchestrate_detail`, `orchestrate_action`
+(see the methods table). Design, CLI and policy:
+[docs/ORCHESTRATOR.md](ORCHESTRATOR.md).
 
 ### Launcher
 
@@ -399,6 +418,11 @@ because every account's main chat is `session_id: null`.
 | `image_preview` | `{"path"}` | `{"data": base64, "mime", "bytes"}`; PNG/JPEG/GIF/WebP only, capped at 8 MiB, cached per account runtime. The TUI renders it inline (see Images) |
 | `dictation_start` | `{"recording_id": str}` | `{"starting": true}`; starts asynchronous setup and reports the outcome in `dictation` events |
 | `dictation_stop` | `{"recording_id": str, "cancel"?: bool}` | `{"stopping": true}` after stopping the recorder, while the worker drains PCM and waits for the final transcript. `cancel: true` abandons that recording and returns `{"stopping": false}` |
+| `orchestrate_board` | `{}` | `{"board", "accounts"}`; board = `{paused, orchestrator_account, orchestrator_session_id, goals, tasks, inbox}` |
+| `orchestrate_chat` | `{}` | `{"board", "accounts", "chat": {"account_id", "session_id", "messages": [{"seq", "role", "text", "at_ms", "final"}], "activity": [{"ts_ms", "text"}], "proposal": {"hash", "goal", "tasks"} \| null}}`; decision prompts/JSON and the board-context wrapper are filtered out; viewing never creates the session |
+| `orchestrate_chat_send` | `{"text"}` | `{"ok", "baseline", "session_id", "account_id", "board"}`; creates+pins the orchestrator session on first send, wraps the text with a pursuing/open-only snapshot plus account ids/labels |
+| `orchestrate_detail` | `{"kind": "goal"\|"task"\|"worker", "id"}` | `{"board", "accounts", "detail": {"kind", "goal"?, "task"?, "account"?, "tasks", "audit": [{"ts_ms", "text"}], "latest_reply": {"text", "at_ms", "seq"} \| null, "sessions": [{"session_id", "title"}]}}` |
+| `orchestrate_action` | `{"action", …}` | `{"ok": true, "board", …}`; actions: `pause_all`, `resume_all`, `pause_goal`, `resume_goal`, `resolve_inbox`, `close_task` (evidence), `nudge_task`, `set_orchestrator`, `create_goal_proposal` (`proposal`, returns `goal_id`), `dismiss_proposal` (`hash`), `add_task` (returns `task_id`), `update_goal_budget`, `close_goal`, `add_goal` (returns `goal_id`) |
 | `ping` | `{}` | `{"pong": true}` |
 | `shutdown` | `{}` | `{}`, then the bridge closes every gateway and exits 0 |
 

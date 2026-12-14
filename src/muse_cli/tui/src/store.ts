@@ -12,6 +12,8 @@ import type {
   MailMessage,
   MailThread,
   Message,
+  OrchChat,
+  OrchDetail,
   OrchestratorBoard,
   Session,
   Task,
@@ -20,8 +22,19 @@ import type {
 
 export type View = "chat" | "feed" | "goals" | "ideas" | "tasks" | "mail" | "files" | "orchestrator"
 
-/** The three Orchestrator regions Tab cycles through. */
-export type OrchRegion = "goals" | "workers" | "needs"
+/** The Orchestrator regions Tab cycles through; "chat" is the bottom panel. */
+export type OrchRegion = "goals" | "workers" | "needs" | "chat"
+
+/** A local-only chat line: an optimistic user bubble not yet echoed by the
+ *  bridge, or a system note (/status output, slash confirmations). */
+export type OrchLocalLine = {
+  id: number
+  role: "user" | "system"
+  text: string
+  at_ms: number
+  /** Bridge baseline once the send landed; the echo retires the bubble. */
+  baseline?: number | null
+}
 
 export const VIEWS: { id: View; label: string; icon: string; hint: string }[] = [
   { id: "chat", label: "Chat", icon: "▱", hint: "Talk with your Muse" },
@@ -48,7 +61,7 @@ export type Overlay =
   | { kind: "palette"; query: string }
   | { kind: "help" }
   | { kind: "copy" }
-  | { kind: "prompt"; title: string; placeholder: string; initial: string; action: "new_chat" | "rename" | "add_account" | "rename_account"; target?: string }
+  | { kind: "prompt"; title: string; placeholder: string; initial: string; action: "new_chat" | "rename" | "add_account" | "rename_account" | "orch_close_task" | "orch_send_instruction"; target?: string }
   | { kind: "confirm"; title: string; body: string; confirm: string; danger?: boolean; run: () => void;
       alt?: { label: string; run: () => void } }
   | { kind: "connect"; accountId: string; title: string; body: string }
@@ -142,6 +155,23 @@ export type State = {
   orchestrator: Loadable<OrchestratorBoard>
   orchRegion: OrchRegion
   orchIndex: Record<OrchRegion, number>
+  /** The orchestrator account's chat (transcript + activity + proposal). */
+  orchChat: Loadable<OrchChat>
+  /** Optimistic bubbles + local system lines, merged into the transcript. */
+  orchChatLocal: OrchLocalLine[]
+  /** Waiting for the orchestrator's reply to a send (baseline = seq watermark). */
+  orchAwaiting: { baseline: number | null; since: number } | null
+  /** Text to seed the chat composer with ("/" from a panel); nonce re-fires. */
+  orchComposerSeed: { text: string; nonce: number } | null
+  /** Account picker selection while no orchestrator account is set. */
+  orchPickerIndex: number
+  /** Open detail view (replaces the panels; chat stays at the bottom). */
+  orchDetail: { kind: "goal" | "task" | "worker"; id: string } | null
+  orchDetailData: Loadable<OrchDetail>
+  /** Selected action/task row inside the detail view. */
+  orchDetailIndex: number
+  /** Inline detail form open (add task / edit budget); it owns the keys. */
+  orchForm: { kind: "add_task" | "budget"; goal_id: string } | null
   selected: Record<View, number>
   syncBusy: boolean
 }
@@ -202,7 +232,16 @@ export function initialState(): State {
     files: { status: "idle" },
     orchestrator: { status: "idle" },
     orchRegion: "goals",
-    orchIndex: { goals: 0, workers: 0, needs: 0 },
+    orchIndex: { goals: 0, workers: 0, needs: 0, chat: 0 },
+    orchChat: { status: "idle" },
+    orchChatLocal: [],
+    orchAwaiting: null,
+    orchComposerSeed: null,
+    orchPickerIndex: 0,
+    orchDetail: null,
+    orchDetailData: { status: "idle" },
+    orchDetailIndex: 0,
+    orchForm: null,
     selected: { chat: 0, feed: 0, goals: 0, ideas: 0, tasks: 0, mail: 0, files: 0, orchestrator: 0 },
     syncBusy: false,
   }

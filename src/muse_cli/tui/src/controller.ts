@@ -2,8 +2,8 @@ import { ATTACH_MAX_COUNT, attachmentFromBytes, imagePathFromPaste, mimeFromName
 import { Bridge, BridgeError } from "./bridge"
 import { readClipboardImage } from "./clipboard"
 import { sortTasks, usageDetail } from "./format"
-import type { Account, AccountActivity, Approval, ApprovalOption, Chat, ChromeSyncSummary, Events, Message, Methods, OrchActionParams, Task, TaskRun } from "./protocol"
-import { Store, VIEWS, mergeMessages, type AccountNotice, type DetailBody, type Overlay, type Pending, type Quote, type State, type Toast, type View } from "./store"
+import type { Account, AccountActivity, Approval, ApprovalOption, Chat, ChromeSyncSummary, Events, Message, Methods, OrchActionParams, OrchChat, Task, TaskRun } from "./protocol"
+import { Store, VIEWS, mergeMessages, type AccountNotice, type DetailBody, type OrchLocalLine, type Overlay, type Pending, type Quote, type State, type Toast, type View } from "./store"
 
 const HISTORY = 60
 
@@ -1733,7 +1733,7 @@ export class Controller {
     this.store.set({ view, focus: view === "chat" ? "composer" : "list", overlay: null })
     // The board is fleet-wide and cheap; entering the tab always refetches
     // (the view then polls while it stays open).
-    if (view === "orchestrator") void this.loadOrchestrator()
+    if (view === "orchestrator") { void this.loadOrchestrator(); void this.loadOrchChat() }
     else if (view !== "chat") this.loadView(view)
   }
 
@@ -1763,15 +1763,21 @@ export class Controller {
   }
 
   /** One board mutation; the bridge answers with the fresh board. */
-  async orchAction(params: OrchActionParams, done?: string) {
+  async orchAction(params: OrchActionParams, done?: string): Promise<boolean> {
     try {
       const res = await this.bridge.request("orchestrate_action", params)
       if (res.board) this.store.set({ orchestrator: { status: "ready", data: res.board, at: Date.now() } })
       else await this.loadOrchestrator()
       if (done) this.toast(done, "success")
+      // Keep an open detail view (and the chat, after picking an
+      // orchestrator) in step with the mutation.
+      if (this.s.orchDetail) void this.loadOrchDetail()
+      if (params.action === "set_orchestrator") void this.loadOrchChat()
+      return true
     } catch (e) {
       this.toast(`Orchestrator: ${errText(e)}`, "error")
       void this.loadOrchestrator()
+      return false
     }
   }
 
@@ -1795,8 +1801,231 @@ export class Controller {
     this.go("chat")
   }
 
+  /** Open a worker's exact task session: switch account, then that chat. */
+  async openWorkerChat(accountId: string, sessionId: string | null, title: string) {
+    if (accountId !== this.s.activeAccountId) await this.switchAccount(accountId)
+    await this.openChat({ session_id: sessionId, title: title || "main chat" })
+  }
+
+  // ---- Orchestrator chat -------------------------------------------------
+  // The orchestrator account's own conversation, pinned under the board.
+  // Sends are optimistic: the bubble shows at once and retires when the
+  // bridge echoes it; while awaiting a reply we poll every 2 s (the tab's
+  // 10 s board poll also refreshes the chat, merging around local lines).
+
+  private orchChatLoading: Promise<void> | null = null
+  private orchPollTimer: ReturnType<typeof setInterval> | null = null
+  private orchLocalSeq = 0
+
+  private orchSystem(text: string) {
+    const line: OrchLocalLine = { id: ++this.orchLocalSeq, role: "system", text, at_ms: Date.now() }
+    this.store.set((s) => ({ orchChatLocal: [...s.orchChatLocal.slice(-49), line] }))
+  }
+
+  /** Drop optimistic bubbles the bridge has echoed; system lines stay. */
+  private orchMergeLocal(chat: OrchChat, local: OrchLocalLine[]): OrchLocalLine[] {
+    const echoes = chat.messages.filter((m) => m.role === "user")
+    const spent = new Set<number>()
+    return local.filter((line) => {
+      if (line.role === "system") return true
+      const echo = echoes.find((m) => !spent.has(m.seq) &&
+        ((line.baseline != null && m.seq > line.baseline) ||
+          (m.text === line.text && m.at_ms >= line.at_ms - 60_000)))
+      if (echo) spent.add(echo.seq)
+      return !echo
+    })
+  }
+
+  loadOrchChat(): Promise<void> {
+    this.orchChatLoading ??= (async () => {
+      const cur = this.s.orchChat
+      if (!cur.data) this.store.set({ orchChat: { ...cur, status: "loading" } })
+      try {
+        const res = await this.bridge.request("orchestrate_chat", {})
+        this.setAccounts(res.accounts)
+        const awaiting = this.s.orchAwaiting
+        const replied = awaiting?.baseline != null && res.chat.messages.some((m) =>
+          m.role === "assistant" && m.final && m.seq > awaiting.baseline!)
+        if (replied) this.stopOrchPoll()
+        this.store.set((s) => ({
+          orchestrator: { status: "ready", data: res.board, at: Date.now() },
+          orchChat: { status: "ready", data: res.chat, at: Date.now() },
+          orchChatLocal: this.orchMergeLocal(res.chat, s.orchChatLocal),
+          ...(replied ? { orchAwaiting: null } : {}),
+        }))
+      } catch (e) {
+        this.store.set({ orchChat: { ...cur, status: "error", error: errText(e) } })
+      } finally {
+        this.orchChatLoading = null
+      }
+    })()
+    return this.orchChatLoading
+  }
+
+  private stopOrchPoll() {
+    if (this.orchPollTimer) clearInterval(this.orchPollTimer)
+    this.orchPollTimer = null
+  }
+
+  private startOrchPoll() {
+    this.stopOrchPoll()
+    this.orchPollTimer = setInterval(() => {
+      const awaiting = this.s.orchAwaiting
+      if (!awaiting) return this.stopOrchPoll()
+      if (Date.now() - awaiting.since > 120_000) {
+        this.stopOrchPoll()
+        this.store.set({ orchAwaiting: null })
+        this.orchSystem("No reply yet — the orchestrator may still be working; it will show up here.")
+        return
+      }
+      void this.loadOrchChat()
+    }, 2_000)
+  }
+
+  /** Board summary for /status, as a local system line in the transcript. */
+  private orchStatusText(): string {
+    const board = this.s.orchestrator.data
+    if (!board) return "Board not loaded yet — press r to retry."
+    const goals = board.goals
+    const pursuing = goals.filter((g) => g.status === "pursuing").length
+    const budget = goals.filter((g) => g.status === "budget_limited").length
+    const open = board.tasks.filter((t) => !["done", "failed"].includes(t.status))
+    const working = open.filter((t) => t.status === "working").length
+    const needs = this.s.approvals.length +
+      board.inbox.filter((i) => !i.resolved_at).length
+    const lines = [
+      `Status — ${pursuing} pursuing · ${working} working · ${open.length} open tasks · ${needs} needs you` +
+        (budget ? ` · ${budget} budget limited` : "") + (board.paused ? " · PAUSED" : ""),
+      ...goals.map((g) => {
+        const done = board.tasks.filter((t) => t.goal_id === g.id && t.status === "done").length
+        const total = board.tasks.filter((t) => t.goal_id === g.id).length
+        return `• ${g.title} (${g.status.replace(/_/g, " ")}, ${done}/${total} tasks)`
+      }),
+    ]
+    return lines.join("\n")
+  }
+
+  /** Send from the orchestrator composer; slash commands stay local. */
+  async orchChatSend(text: string) {
+    const raw = text.trim()
+    if (!raw) return
+    const slash = raw.match(/^\/(goal|status|pause|resume)\b\s*(.*)$/s)
+    if (slash) {
+      const [, cmd, rest] = slash
+      if (cmd === "status") return this.orchSystem(this.orchStatusText())
+      if (cmd === "pause" || cmd === "resume") {
+        const ok = await this.orchAction({ action: cmd === "pause" ? "pause_all" : "resume_all" })
+        if (ok) this.orchSystem(cmd === "pause" ? "Orchestration paused (kill switch on)." : "Orchestration resumed.")
+        return
+      }
+      if (!rest!.trim()) return this.orchSystem("Usage: /goal <description> — the orchestrator proposes a goal with tasks.")
+      return this.orchSendWire(`Propose a goal: ${rest!.trim()}`, raw)
+    }
+    return this.orchSendWire(raw, raw)
+  }
+
+  private async orchSendWire(wire: string, display: string) {
+    const bubble: OrchLocalLine = { id: ++this.orchLocalSeq, role: "user", text: display, at_ms: Date.now(), baseline: null }
+    this.store.set((s) => ({
+      orchChatLocal: [...s.orchChatLocal, bubble],
+      orchAwaiting: { baseline: null, since: Date.now() },
+    }))
+    try {
+      const res = await this.bridge.request("orchestrate_chat_send", { text: wire })
+      if (res.board) this.store.set({ orchestrator: { status: "ready", data: res.board, at: Date.now() } })
+      this.store.set((s) => ({
+        orchChatLocal: s.orchChatLocal.map((l) => (l.id === bubble.id ? { ...l, baseline: res.baseline } : l)),
+        orchAwaiting: s.orchAwaiting ? { ...s.orchAwaiting, baseline: res.baseline } : s.orchAwaiting,
+      }))
+      // One fetch right away (the echo, sometimes the reply), then 2 s polls.
+      await this.loadOrchChat()
+      if (this.s.orchAwaiting) this.startOrchPoll()
+    } catch (e) {
+      this.stopOrchPoll()
+      this.store.set({ orchAwaiting: null })
+      this.orchSystem(`Couldn't send: ${errText(e)}`)
+      this.toast(`Orchestrator: ${errText(e)}`, "error")
+    }
+  }
+
+  /** Create or dismiss the proposal card in the transcript. */
+  async orchProposal(create: boolean) {
+    const proposal = this.s.orchChat.data?.proposal
+    if (!proposal) return
+    // Clear the card at once; the chat reload confirms the bridge's state.
+    this.store.set((s) => ({
+      orchChat: s.orchChat.data
+        ? { ...s.orchChat, data: { ...s.orchChat.data, proposal: null } } : s.orchChat,
+    }))
+    const ok = create
+      ? await this.orchAction({ action: "create_goal_proposal", proposal }, `Goal created: “${proposal.goal.title}”`)
+      : await this.orchAction({ action: "dismiss_proposal", hash: proposal.hash }, "Proposal dismissed")
+    if (!ok) void this.loadOrchChat()
+    else void this.loadOrchChat()
+  }
+
+  /** Focus the chat composer (or the account picker when none is set). */
+  focusOrchChat(seed?: string) {
+    const hasOrchestrator = !!this.s.orchestrator.data?.orchestrator_account ||
+      !!this.s.orchChat.data?.account_id
+    this.store.set({
+      orchRegion: "chat",
+      focus: hasOrchestrator ? "composer" : "list",
+      ...(seed ? { orchComposerSeed: { text: seed, nonce: Date.now() } } : {}),
+    })
+  }
+
+  async setOrchestrator(accountId: string) {
+    const ok = await this.orchAction({ action: "set_orchestrator", account_id: accountId },
+      `${this.accountLabel(accountId)} is now the orchestrator`)
+    if (ok) this.focusOrchChat()
+  }
+
+  // ---- Orchestrator detail views -----------------------------------------
+
+  openOrchDetail(kind: "goal" | "task" | "worker", id: string) {
+    this.store.set({ orchDetail: { kind, id }, orchDetailIndex: 0, orchForm: null, focus: "list" })
+    void this.loadOrchDetail()
+  }
+
+  closeOrchDetail() {
+    this.store.set({ orchDetail: null, orchForm: null, focus: "list" })
+  }
+
+  async loadOrchDetail() {
+    const target = this.s.orchDetail
+    if (!target) return
+    const cur = this.s.orchDetailData
+    const same = cur.data?.kind === target.kind &&
+      (cur.data.goal?.id === target.id || cur.data.task?.id === target.id || cur.data.account?.id === target.id)
+    this.store.set({ orchDetailData: same ? { ...cur, status: "loading" } : { status: "loading" } })
+    try {
+      const res = await this.bridge.request("orchestrate_detail", { kind: target.kind, id: target.id })
+      if (this.s.orchDetail?.kind !== target.kind || this.s.orchDetail?.id !== target.id) return
+      this.setAccounts(res.accounts)
+      this.store.set({
+        orchestrator: { status: "ready", data: res.board, at: Date.now() },
+        orchDetailData: { status: "ready", data: res.detail, at: Date.now() },
+      })
+    } catch (e) {
+      if (this.s.orchDetail?.kind !== target.kind || this.s.orchDetail?.id !== target.id) return
+      this.store.set((s) => ({ orchDetailData: { ...s.orchDetailData, status: "error", error: errText(e) } }))
+    }
+  }
+
+  /** Prompt-overlay outcomes from the task detail view. */
+  orchCloseTask(taskId: string, evidence: string) {
+    void this.orchAction({ action: "close_task", task_id: taskId, evidence: evidence.trim() || undefined },
+      "Task closed with evidence")
+  }
+
+  orchSendInstruction(taskId: string, text: string) {
+    if (!text.trim()) return
+    void this.orchAction({ action: "nudge_task", task_id: taskId, text: text.trim() }, "Instruction sent to worker")
+  }
+
   async loadView(view: View, force = false) {
-    if (view === "orchestrator") return this.loadOrchestrator()
+    if (view === "orchestrator") { await Promise.all([this.loadOrchestrator(), this.loadOrchChat()]); return }
     const accountId = this.s.activeAccountId
     const key = view as Exclude<View, "chat">
     if (view === "chat") return
@@ -1937,6 +2166,7 @@ export class Controller {
   }
 
   dispose() {
+    this.stopOrchPoll()
     clearTimeout(this.dictationTimer)
     clearInterval(this.usageTimer)
     for (const u of this.unsubs) u()

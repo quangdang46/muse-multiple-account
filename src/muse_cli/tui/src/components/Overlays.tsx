@@ -592,7 +592,7 @@ export function Approvals() {
   )
 }
 
-export function Prompt(props: { title: string; placeholder: string; initial: string; action: "new_chat" | "rename" | "add_account" | "rename_account"; target?: string }) {
+export function Prompt(props: { title: string; placeholder: string; initial: string; action: "new_chat" | "rename" | "add_account" | "rename_account" | "orch_close_task" | "orch_send_instruction"; target?: string }) {
   const { ctl } = useApp()
   const chat = useS((s) => s.chat)
   const ref = useRef<InputRenderable>(null)
@@ -603,6 +603,8 @@ export function Prompt(props: { title: string; placeholder: string; initial: str
     else if (props.action === "rename_account" && target) void ctl.renameAccount(target, v)
     else if (props.action === "new_chat") ctl.newChat(v.trim())
     else if (props.action === "rename" && target && v.trim() && v.trim() !== props.initial) ctl.sessionOp("rename", target, v.trim())
+    else if (props.action === "orch_close_task" && target) ctl.orchCloseTask(target, v)
+    else if (props.action === "orch_send_instruction" && target) ctl.orchSendInstruction(target, v)
   }
   return (
     <Modal width={60} title={props.title}>
@@ -623,7 +625,7 @@ export function Prompt(props: { title: string; placeholder: string; initial: str
         />
       </box>
       <box flexDirection="row" gap={2} marginBottom={0}>
-        <Kbd k="↵" label={props.action === "new_chat" ? "start chat" : props.action === "add_account" ? "add account" : props.action === "rename_account" ? "rename account" : "save"} dim />
+        <Kbd k="↵" label={props.action === "new_chat" ? "start chat" : props.action === "add_account" ? "add account" : props.action === "rename_account" ? "rename account" : props.action === "orch_close_task" ? "close task" : props.action === "orch_send_instruction" ? "send to worker" : "save"} dim />
         <Kbd k="esc" label="cancel" dim />
         {props.action === "new_chat" ? <text fg={theme.textFaint}>a title is optional</text> : null}
       </box>

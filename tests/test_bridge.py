@@ -1313,7 +1313,7 @@ class DemoBridgeTest(unittest.TestCase):
         self.assertTrue(ready["data"]["bridge_path"].endswith("bridge.py"))
         self.assertEqual(self.call("connect")["vm_id"], "demo-vm")
         sessions = self.call("sessions")["sessions"]
-        self.assertEqual(len(sessions), 6)
+        self.assertEqual(len(sessions), 7)
         self.assertIsNone(sessions[0]["session_id"])
         self.assertTrue(sessions[1]["pinned"])
         self.assertTrue(any(s["unread"] for s in sessions))
@@ -1343,7 +1343,7 @@ class DemoBridgeTest(unittest.TestCase):
         self.assertIn("Garden ideas", titles)
         self.call("session_op", op="pin", session_id=chat["session_id"])
         self.call("session_op", op="delete", session_id="demo-books")
-        self.assertEqual(len(self.call("sessions")["sessions"]), 6)
+        self.assertEqual(len(self.call("sessions")["sessions"]), 7)
         self.assertEqual(len(self.call("feed")["units"]), 8)
         units = self.call("feed")["units"]
         self.assertTrue(all(u["summary"] and u["emoji"] and u["why"] for u in units))
