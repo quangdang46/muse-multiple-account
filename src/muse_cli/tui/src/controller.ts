@@ -152,6 +152,12 @@ export class Controller {
   private generation = 0
   private usageTimer?: ReturnType<typeof setInterval>
   private usagePending = new Set<string>()
+  /** Last account_usage attempt per account + pending post-turn
+   *  refresh timers, so send/reply triggers cannot hammer usage. */
+  private usageAttemptAt = new Map<string, number>()
+  private usageRefreshTimers = new Map<string, ReturnType<typeof setTimeout>>()
+  /** Minimum gap between account_usage attempts per account. Tests shrink it. */
+  usageMinIntervalMs = 20_000
   private syncPromise: Promise<{ sum: ChromeSyncSummary | null; error?: string }> | null = null
   /** Echoes that already retired a bubble; history reloads must not
    *  spend the same echo on a later pending send. */
@@ -425,6 +431,8 @@ export class Controller {
         } else if (d.message.role === "assistant" && d.message.final &&
                    !d.message.push && !d.message.widget) {
           this.markIdle(accountId, at)
+          // A finished turn is when quota actually moved.
+          this.scheduleUsageRefresh(accountId)
         } else {
           this.patchAccount(accountId, { last_activity_at: at })
         }
@@ -472,6 +480,7 @@ export class Controller {
       }),
       b.on("idle", (d) => {
         this.markIdle(d.account_id ?? this.s.activeAccountId)
+        if (d.replied) this.scheduleUsageRefresh(d.account_id ?? this.s.activeAccountId)
         if (!this.isFocused(d.account_id)) return
         if (!this.isActive(d.session_id)) return
         const hadDraft = this.s.draft
@@ -663,6 +672,7 @@ export class Controller {
       .filter((id) => id && !this.usagePending.has(id))
     await Promise.all(ids.map(async (id) => {
       this.usagePending.add(id)
+      this.usageAttemptAt.set(id, Date.now())
       try {
         const res = await this.bridge.request("account_usage", { account_id: id }, 30_000)
         this.patchAccount(id, res.usage
@@ -674,6 +684,23 @@ export class Controller {
         this.usagePending.delete(id)
       }
     }))
+  }
+
+  /** Refresh one account's quota soon (after a send lands or a reply
+   *  finishes), throttled to one attempt per 20 s per account: a
+   *  burst of turns coalesces into a single trailing refresh. */
+  scheduleUsageRefresh(accountId: string, delayMs = 2_000) {
+    if (!accountId) return
+    const since = Date.now() - (this.usageAttemptAt.get(accountId) ?? 0)
+    const wait = Math.max(delayMs, this.usageMinIntervalMs - since)
+    const old = this.usageRefreshTimers.get(accountId)
+    if (old) clearTimeout(old)
+    const timer = setTimeout(() => {
+      this.usageRefreshTimers.delete(accountId)
+      if (this.s.phase === "ready") void this.refreshUsage([accountId])
+    }, wait)
+    ;(timer as any)?.unref?.()
+    this.usageRefreshTimers.set(accountId, timer)
   }
 
   private startUsageTimer() {
@@ -1576,6 +1603,9 @@ export class Controller {
           s.pending.map((p) => (p.key === key ? { ...p, sent: true, failed: false, baseline } : p)),
           known, accountId, sessionId, true),
       }))
+      // Quota moves with the turn; the reply trigger usually lands
+      // first and coalesces this into one refresh.
+      this.scheduleUsageRefresh(accountId, 25_000)
     } catch (e) {
       let othersWaiting = false
       this.store.set((s) => {
@@ -2245,6 +2275,8 @@ export class Controller {
         orchChatLocal: s.orchChatLocal.map((l) => (l.id === bubble.id ? { ...l, baseline: res.baseline } : l)),
         orchAwaiting: s.orchAwaiting ? { ...s.orchAwaiting, baseline: res.baseline } : s.orchAwaiting,
       }))
+      const orchId = this.s.orchestrator.data?.orchestrator_account ?? this.s.orchChat.data?.account_id
+      if (orchId) this.scheduleUsageRefresh(orchId, 25_000)
       // One fetch right away (the echo, sometimes the reply), then 2 s polls.
       await this.loadOrchChat()
       if (this.s.orchAwaiting) this.startOrchPoll()
@@ -2481,6 +2513,8 @@ export class Controller {
     this.stopOrchPoll()
     clearTimeout(this.dictationTimer)
     clearInterval(this.usageTimer)
+    for (const t of this.usageRefreshTimers.values()) clearTimeout(t)
+    this.usageRefreshTimers.clear()
     for (const u of this.unsubs) u()
   }
 }

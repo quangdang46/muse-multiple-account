@@ -10,6 +10,7 @@ import { buildRows } from "../src/components/Transcript"
 import { HELP, paletteCommands } from "../src/components/Overlays"
 import { Store, mergeMessages } from "../src/store"
 import { createFakeTransport } from "./fake"
+import { fitStatusSegments, resetIn, statusLineText, statusSegments, usageStale } from "../src/status-line"
 
 function pipe() {
   const lines: ((l: string) => void)[] = []
@@ -266,6 +267,59 @@ describe("Controller", () => {
       expect(overlay.title).toBe("Personal usage")
       expect(String(overlay.body)).toContain("28%")
     }
+  })
+
+  test("status line segments: quota levels, unlimited, stale, reset, fitting", () => {
+    const now = 1_800_000_000_000
+    const base: any = { id: "a", label: "Trading Age", alias: "ta", status: "signed_in",
+      connection: "online", auto_approve: "all", unread: 0, approvals: 0 }
+    const mk = (pct: number | null, extra: any = {}) => ({ ...base,
+      usage: { plan: "Plus", percent_used: pct,
+        resets_at: now / 1000 + 2 * 86400 + 4 * 3600, checked_at: now / 1000, ...extra } })
+    const others: any[] = [{ ...base, id: "b", label: "Work", unread: 3, pending_approvals: 1 }]
+    const line = (acct: any, budget = 200) =>
+      statusLineText(fitStatusSegments(statusSegments(acct, [acct, ...others], null, now), budget))
+    expect(line(mk(28))).toContain("Trading Age @ta")
+    expect(line(mk(28))).toContain("28%")
+    expect(line(mk(28))).toContain("reset 2d 4h")
+    expect(line(mk(28))).toContain("Plus")
+    expect(line(mk(28))).toContain("aa:all")
+    expect(line(mk(28))).toContain("⚠1")
+    expect(line(mk(28))).toContain("✉3")
+    expect(statusSegments(mk(86), [], null, now).find((x) => x.key === "quota")!.level).toBe("warn")
+    expect(statusSegments(mk(97), [], null, now).find((x) => x.key === "quota")!.level).toBe("crit")
+    expect(line(mk(null))).toContain("∞ unlimited")
+    // Stale: failed refresh keeps the old number, marked stale.
+    const stale = { ...mk(42), usage_error: "boom" }
+    expect(usageStale(stale, now)).toBe(true)
+    expect(line(stale)).toContain("42% stale")
+    expect(usageStale(mk(42, { checked_at: now / 1000 - 3600 }), now)).toBe(true)
+    expect(resetIn(now / 1000 + 45 * 60, now)).toBe("45m")
+    expect(resetIn(now / 1000 - 60, now)).toBe("")
+    // Narrow: quota and working state survive; plan/aa/reset drop first.
+    const working = { ...mk(86), working: true, working_since: now - 120_000 }
+    const narrow = line(working, 34)
+    expect(narrow).toContain("86%")
+    expect(narrow).toContain("working 2m")
+    expect(narrow).not.toContain("Plus")
+    expect(narrow).not.toContain("aa:all")
+  })
+
+  test("a finished reply schedules a throttled quota refresh", async () => {
+    const fake = createFakeTransport()
+    const store = new Store()
+    const ctl = new Controller(new Bridge(fake), store)
+    ctl.usageMinIntervalMs = 0
+    await ctl.boot()
+    const count = () => fake.sent.filter((r: any) =>
+      r.method === "account_usage" && r.params.account_id === "personal").length
+    await until(() => count() >= 1)
+    const before = count()
+    fake.emitEvent("message", { account_id: "personal", session_id: null, message: {
+      seq: 900, id: "fin", role: "assistant", text: "done", at_ms: Date.now(),
+      final: true, push: false, files: [] } })
+    await until(() => count() > before, 4000)
+    ctl.dispose()
   })
 
   test("usage failure does not break the UI or toast", async () => {

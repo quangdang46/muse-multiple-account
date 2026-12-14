@@ -942,11 +942,14 @@ class DemoBackend(Backend):
 
     def m_account_usage(self, p):
         from datetime import datetime, timezone
-        checked = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+        from datetime import timedelta
+        now = datetime.now(timezone.utc)
+        checked = now.isoformat().replace("+00:00", "Z")
+        resets = int((now + timedelta(days=3, hours=4)).timestamp())
         usage = {
             "personal": {"plan": "Muse Free", "plan_code": "HATCH_FREE",
                          "is_paid": False, "state": "METERED", "percent_used": 28,
-                         "resets_at": 1794082412, "quota_status": "SUFFICIENT",
+                         "resets_at": resets, "quota_status": "SUFFICIENT",
                          "period_label": "Weekly limit resets on Nov 7",
                          "extra_tokens_total": 40000000,
                          "extra_tokens_balance": 40000000,
@@ -958,7 +961,7 @@ class DemoBackend(Backend):
                      "extra_tokens_left_label": None},
             "research": {"plan": "Muse Free", "plan_code": "HATCH_FREE",
                          "is_paid": False, "state": "METERED", "percent_used": 86,
-                         "resets_at": 1794082412, "quota_status": "LOW",
+                         "resets_at": resets, "quota_status": "LOW",
                          "period_label": "Weekly limit resets on Nov 7",
                          "extra_tokens_total": 40000000,
                          "extra_tokens_balance": 4000000,
