@@ -185,7 +185,13 @@ class UsageTest(unittest.TestCase):
         with self.assertRaises(usage.UsageUnavailable) as ctx:
             self.fetch(http)
         self.assertIn("409", str(ctx.exception))
-        self.assertEqual(calls, [STALE, usage.DEFAULT_ACTION_ID, NEW_ID])
+        # Root candidates, then the best two ids on the historical
+        # /settings/usage and /settings endpoints before giving up.
+        self.assertEqual(calls, [STALE, usage.DEFAULT_ACTION_ID, NEW_ID,
+                                 NEW_ID, NEW_ID, STALE, STALE])
+        paths = [a["path"] for a in ctx.exception.diagnostics["attempts"]
+                 if a["source"] == "alt_path"]
+        self.assertEqual(paths, ["/settings/usage", "/settings"] * 2)
         self.assertNotEqual(self.cached_id(path), STALE)
 
     def test_quota_unknown_is_not_cached(self):
@@ -516,7 +522,8 @@ class UsageTest(unittest.TestCase):
         self.assertTrue(diag["discovery_attempted"])
         self.assertGreaterEqual(diag["chunks_scanned"], 1)
         self.assertEqual([a["outcome"] for a in diag["attempts"]],
-                         ["parse_failed"] * 3)
+                         ["parse_failed"] * 3
+                         + ["no_quota_in_payload"] * 2)
         # Neither the stale nor the discovered-but-unreadable hash
         # is remembered, and no full hash leaks into diagnostics.
         self.assertIsNone(self.cached_id(path))
@@ -694,7 +701,9 @@ class UsageTest(unittest.TestCase):
 
         u = self.fetch(http, force_rediscover=True)
         self.assertEqual(u["percent_used"], 28)
-        self.assertEqual(posts, [(NEW_ID, "dpl_test98765")])
+        # Unpinned first (connector parity), pinned as the second try.
+        self.assertEqual(posts, [(NEW_ID, None),
+                                 (NEW_ID, "dpl_test98765")])
         self.assertTrue(u["diagnostics"]["deployment_pinned"])
         # Remembered with the id, so the cached attempt pins too.
         saved = json.loads(open(os.path.join(
@@ -704,8 +713,200 @@ class UsageTest(unittest.TestCase):
         usage.clear_usage_cache()
         u = self.fetch(http)
         self.assertEqual(u["percent_used"], 28)
-        self.assertEqual(posts[-1], (NEW_ID, "dpl_test98765"))
+        self.assertEqual(posts[-2:], [(NEW_ID, None),
+                                      (NEW_ID, "dpl_test98765")])
         self.assertEqual(u["diagnostics"]["action_source"], "cache")
+
+    def test_wrong_deployment_pin_409_recovers_unpinned(self):
+        # The suspected real-Mac failure: the discovered id is good,
+        # but pinning it to the page's dpl value 409s. The unpinned
+        # POST (the connector's shape) must be tried for the same id.
+        posts = []
+
+        def http(method, url, headers, body, timeout):
+            action = headers.get("Next-Action")
+            if action:
+                posts.append((action, headers.get("x-deployment-id")))
+                if action == NEW_ID and not headers.get("x-deployment-id"):
+                    return 200, RSC_METERED
+                return 409, "Conflict"
+            if ".js" in url:
+                return 200, (f'(0,x.createServerReference)("{NEW_ID}",'
+                             'x.callServer,void 0,x.findSourceMapURL,'
+                             '"fetchSubscriptionAction")')
+            return 200, ('<html data-deployment-id="dpl_wrong123">'
+                         '<script src="/_next/static/chunks/x1.js"></script>'
+                         '</html>')
+
+        u = self.fetch(http, force_rediscover=True)
+        self.assertEqual(u["percent_used"], 28)
+        self.assertEqual(posts, [(NEW_ID, None)])
+        self.assertFalse(u["diagnostics"]["deployment_pinned"])
+
+    def test_page_rsc_payload_needs_no_action_post(self):
+        # Quota rendered into the flight payload: discovery's page
+        # fetch alone answers, no candidate is ever POSTed.
+        payload = json.dumps(RSC_METERED)
+        page = (f'<script>self.__next_f.push([1,{payload}])</script>'
+                '<script src="/_next/static/chunks/x1.js"></script>')
+        posts = []
+
+        def http(method, url, headers, body, timeout):
+            if headers.get("Next-Action"):
+                posts.append(headers["Next-Action"])
+                return 409, "Conflict"
+            if ".js" in url:
+                return 200, (f'(0,x.createServerReference)("{NEW_ID}",'
+                             'x.callServer,void 0,x.findSourceMapURL,'
+                             '"fetchSubscriptionAction")')
+            return 200, page
+
+        u = self.fetch(http, force_rediscover=True)
+        self.assertEqual(u["percent_used"], 28)
+        self.assertEqual(posts, [])
+        self.assertEqual(u["diagnostics"]["action_source"], "page_rsc")
+
+    def test_settings_rsc_fallback_after_all_candidates_409(self):
+        def http(method, url, headers, body, timeout):
+            if headers.get("Next-Action"):
+                return 409, "Conflict"
+            if url.endswith("/settings/usage"):
+                return 200, RSC_METERED
+            if ".js" in url:
+                return 200, (f'(0,x.createServerReference)("{NEW_ID}",'
+                             'x.callServer,void 0,x.findSourceMapURL,'
+                             '"fetchSubscriptionAction")')
+            return 200, '<script src="/_next/static/chunks/x1.js"></script>'
+
+        u = self.fetch(http, force_rediscover=True)
+        self.assertEqual(u["percent_used"], 28)
+        self.assertEqual(u["diagnostics"]["action_source"], "page_rsc")
+        outcomes = [(a["source"], a["path"], a["outcome"])
+                    for a in u["diagnostics"]["attempts"]]
+        self.assertIn(("page_rsc", "/settings/usage", "ok"), outcomes)
+
+    def test_alt_path_post_recovers(self):
+        # The action moved back to /settings/usage: root 409s, the
+        # historical endpoint answers for the discovered id.
+        def http(method, url, headers, body, timeout):
+            action = headers.get("Next-Action")
+            if action:
+                if action == NEW_ID and url.endswith("/settings/usage"):
+                    return 200, RSC_METERED
+                return 409, "Conflict"
+            if ".js" in url:
+                return 200, (f'(0,x.createServerReference)("{NEW_ID}",'
+                             'x.callServer,void 0,x.findSourceMapURL,'
+                             '"fetchSubscriptionAction")')
+            return 200, '<script src="/_next/static/chunks/x1.js"></script>'
+
+        u = self.fetch(http, force_rediscover=True)
+        self.assertEqual(u["percent_used"], 28)
+        self.assertEqual(u["diagnostics"]["action_source"], "alt_path")
+
+    def test_last_good_served_stale_but_force_and_auth_raise(self):
+        good = self.fetch(rsc_http(RSC_METERED), cache=True)
+        self.assertEqual(good["percent_used"], 28)
+        usage.clear_usage_cache()
+        usage._remembered_action_id = None
+        usage._remembered_deployment_id = None
+
+        def drift(method, url, headers, body, timeout):
+            if headers.get("Next-Action"):
+                return 409, "Conflict"
+            return 200, "<html></html>"
+
+        stale = self.fetch(drift, cache=False)
+        self.assertEqual(stale["percent_used"], 28)
+        self.assertTrue(stale["stale"])
+        self.assertEqual(stale["diagnostics"]["stale_error_status"], 409)
+        # Forced rediscover surfaces the real error for diagnostics.
+        with self.assertRaises(usage.UsageUnavailable):
+            self.fetch(drift, cache=False, force_rediscover=True)
+        # A refused login is never masked by stale quota.
+        with self.assertRaises(AuthError):
+            self.fetch(rsc_http("nope", 401), cache=False)
+
+    def test_discovery_scans_settings_route_chunks_first(self):
+        # Real diagnostics: home page listed 117 scripts, 240 chunks
+        # scanned, 0 candidates. The action chunk belongs to the
+        # settings route, which the home page never lists.
+        def http(method, url, headers, body, timeout):
+            action = headers.get("Next-Action")
+            if action:
+                return (200, RSC_METERED) if action == NEW_ID \
+                    else (409, "Conflict")
+            if url.endswith("/settings/usage"):
+                return 200, ('<script src="/_next/static/chunks/'
+                             'settings-billing.js"></script>')
+            if url.endswith("settings-billing.js"):
+                return 200, (f'(0,x.createServerReference)("{NEW_ID}",'
+                             'x.callServer,void 0,x.findSourceMapURL,'
+                             '"fetchSubscriptionAction")')
+            if ".js" in url:
+                return 200, "var unrelated = 1;"
+            return 200, "".join(
+                f'<script src="/_next/static/chunks/c{i}.js"></script>'
+                for i in range(117))
+
+        u = self.fetch(http, force_rediscover=True)
+        self.assertEqual(u["percent_used"], 28)
+        diag = u["diagnostics"]
+        self.assertIn("/settings/usage", diag["pages_scanned"])
+        self.assertGreaterEqual(diag["server_references_found"], 1)
+        self.assertTrue(diag["exact_action_name_seen"])
+
+    def test_zero_candidates_diagnostics_count_references(self):
+        chunk = ('(0,x.createServerReference)("40' + "a" * 40 + '",'
+                 'x.callServer,void 0,x.findSourceMapURL,'
+                 '"cancelSubscriptionAction");'
+                 '(0,x.createServerReference)("40' + "b" * 40 + '",'
+                 'x.callServer,void 0,x.findSourceMapURL,'
+                 '"sendMessageAction")')
+
+        def http(method, url, headers, body, timeout):
+            if headers.get("Next-Action"):
+                return 409, "Conflict"
+            if ".js" in url:
+                return 200, chunk
+            return 200, '<script src="/_next/static/chunks/x1.js"></script>'
+
+        with self.assertRaises(usage.UsageUnavailable) as ctx:
+            self.fetch(http, force_rediscover=True)
+        diag = ctx.exception.diagnostics
+        self.assertEqual(diag["candidates_found"], 0)
+        self.assertGreaterEqual(diag["server_references_found"], 2)
+        self.assertIn("cancelSubscriptionAction", diag["reference_names"])
+        self.assertFalse(diag["exact_action_name_seen"])
+
+    def test_unnamed_reference_next_to_include_agreement(self):
+        chunk = (f'var a=(0,x.createServerReference)("{NEW_ID}",'
+                 'x.callServer);a({includeAgreement:true})')
+
+        def http(method, url, headers, body, timeout):
+            action = headers.get("Next-Action")
+            if action:
+                return (200, RSC_METERED) if action == NEW_ID \
+                    else (409, "Conflict")
+            if ".js" in url:
+                return 200, chunk
+            return 200, '<script src="/_next/static/chunks/x1.js"></script>'
+
+        u = self.fetch(http, force_rediscover=True)
+        self.assertEqual(u["percent_used"], 28)
+
+    def test_wide_and_concatenated_action_ids(self):
+        wide = "Ab3-" + "x9" * 30
+        chunk = (f'(0,x.createServerReference)("{wide}",x.callServer,'
+                 'void 0,x.findSourceMapURL,"fetchSubscriptionAction")')
+        cands = usage._extract_candidates(chunk)
+        self.assertEqual(cands[0]["id"], wide)
+        joined = "40" + "c" * 40
+        chunk2 = ('(0,x.createServerReference)("40' + "c" * 20 + '"+"'
+                  + "c" * 20 + '",x.callServer,void 0,'
+                  'x.findSourceMapURL,"fetchSubscriptionAction")')
+        cands2 = usage._extract_candidates(chunk2)
+        self.assertEqual(cands2[0]["id"], joined)
 
     def test_discovery_new_chunk_formats(self):
         # RSC-escaped runtime script on the page; the runtime builds

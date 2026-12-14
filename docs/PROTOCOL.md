@@ -600,7 +600,11 @@ a stale id answers 409/400/404 (or a 200 with no readable payload, or a
 plan-only payload with no quota state). Recovery, ported from
 muse-ai-connector's `bridge/usage.mjs`: try the remembered id
 (`~/.config/muse-cli/cache/usage-action.json`), then the built-in id,
-then discover the current one by scanning the page's JS chunks
+then discover the current one by scanning JS chunks from the home
+page and the settings routes (`/settings/usage`, `/settings`,
+`/settings/billing` -- the subscription chunk may not be listed by
+the home page at all), settings-shaped chunk names first, one fetch
+per chunk path
 (script/preload URLs in relative, protocol-relative, query-string, and
 RSC-escaped spellings; lazy `static/chunks/...` references up to 3
 hops, including filenames a webpack runtime builds from id/name/hash
@@ -616,12 +620,28 @@ e.g. `fetchSubscriptionUsageAction`; mutation-shaped names like
 spellings near subscription wording, including in the page payload
 itself. Candidates are POSTed in rank order (at most 6), so a
 discovered id that still answers 409 moves to the next candidate
-instead of ending recovery. The page's deployment id (`?dpl=`,
-`data-dpl-id`, `data-deployment-id`, `deploymentId`, or a bare
-`dpl_...` token) pins discovered/cached POSTs with an
-`x-deployment-id` header and is remembered next to the hash in the
-cache file: an unpinned POST can land on a newer deployment that has
-never heard of the id and 409. A hash is remembered only after a
+instead of ending recovery. Every candidate is tried both unpinned
+(the connector's proven shape -- it never sends a deployment pin)
+and pinned with an `x-deployment-id` header carrying the page's
+deployment id (`?dpl=`, `data-dpl-id`, `data-deployment-id`,
+`deploymentId`, or a bare `dpl_...` token), remembered next to the
+hash in the cache file. Both directions can 409: an unpinned POST
+can land on a newer deployment that has never heard of the id, and
+a pin carrying the wrong deployment value can be refused itself,
+so neither variant is trusted alone. If every candidate still
+answers drift (404/405/409) on `/`, the best two ids are POSTed to
+the historical `/settings/usage` and `/settings` endpoints (the
+action lived there before settings moved into the root modal).
+Quota rendered into the page or settings RSC payload
+(`self.__next_f.push` flight strings, `__NEXT_DATA__`, plain RSC
+lines) is read directly with no action id at all when it carries a
+known quota state; the gateway `identity`/`subscription.*` routes
+carry no usage, so this page payload is the hash-independent path.
+A known-quota result is also persisted per account
+(`cache/usage-last-<hash>.json`, no cookies) and served marked
+`stale` for up to 24 hours when a normal refresh fails (never for
+a refused login, and never on a forced rediscover, so Ctrl+U and
+doctor diagnostics stay honest). A hash is remembered only after a
 known-quota success; 400/409, a parse failure, and quota-unknown all
 invalidate the cached hash and move to the next candidate/discovery. 401/403 (refused login), 429 (rate-limited), and
 5xx (server error) do not trigger discovery. Results are cached
@@ -648,13 +668,16 @@ null. `error_stage` is one of `cookies`, `http`, `discovery`, `parse`,
 `action_not_found`, `discovery_timeout`, `network_error`, `timeout`,
 `quota_unknown`, ...). `diagnostics` is safe to log/show: cookie
 names/count/`has_hatch_sess` (never values), `force_rediscover`,
-`action_source` (`cache`/`builtin`/`discovery`, or `usage_cache` on a 5-minute cache hit; success rows carry the real fetch diagnostics too), an 8-char
+`action_source` (`cache`/`builtin`/`discovery`/`alt_path`/`page_rsc`, or `usage_cache` on a 5-minute cache hit; success rows carry the real fetch diagnostics too), an 8-char
 `action_id_prefix` (never the full hash), `cache_invalidated`,
 `discovery_attempted`, `chunks_scanned`, `candidates_found`,
+`server_references_found`/`named_references_found`/`reference_names`/
+`exact_action_name_seen`/`pages_scanned` (distinguishing "references
+exist but none matched" from "the chunk was never scanned"),
 `action_name` (the export name the id was found under),
 `deployment_pinned`, `script_count`,
 `discovery_status`, `discovery_code`, per-attempt
-`{source, action_id_prefix, status, outcome}`, and payload key names
+`{source, action_id_prefix, path, deployment_pinned, status, outcome}`, and payload key names
 when a payload arrived. Failures also land on stderr (`tui.log`) with
 code/stage/status/diagnostics. The CLI mirrors this:
 `accounts usage [--force-rediscover]` rows carry the same error fields,
