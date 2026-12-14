@@ -801,33 +801,74 @@ def cmd_accounts_check(args):
         sys.exit(1)
 
 
-def _usage_row(acct):
+def _cookies_file_for(acct):
+    cookies_file = account_store.account_paths(CONFIG_DIR, acct)["cookies_file"]
+    if acct["id"] == "default" and COOKIES_FILE != os.path.join(CONFIG_DIR, "cookies.txt"):
+        cookies_file = COOKIES_FILE
+    return cookies_file
+
+
+def _usage_row(acct, force_rediscover=False):
+    """One accounts-usage row; quota-unknown keeps its plan fallback.
+
+    Row contract: usage (mapped plan/quota, or the quota-unknown
+    fallback with quota_known=false), error, error_code,
+    error_status, error_stage, error_reason, diagnostics (cookie
+    names only, 8-char action-id prefix, never values/full hash).
+    """
     public = _account_row(acct, acct["id"])
     row = {"id": acct["id"], "label": acct["label"],
-           "status": acct.get("status") or "unknown", "usage": None, "error": None,
+           "status": acct.get("status") or "unknown", "usage": None,
+           "error": None, "error_code": None, "error_status": None,
+           "error_stage": None, "error_reason": None,
+           "diagnostics": None,
            "auto_approve": public["auto_approve"],
            "auto_approve_set": public["auto_approve_set"],
            "auto_approve_source": public["auto_approve_source"],
            "auto_approve_default": public["auto_approve_default"]}
-    cookies_file = account_store.account_paths(CONFIG_DIR, acct)["cookies_file"]
-    if acct["id"] == "default" and COOKIES_FILE != os.path.join(CONFIG_DIR, "cookies.txt"):
-        cookies_file = COOKIES_FILE
+    cookies_file = _cookies_file_for(acct)
+    cookies = None
     try:
-        cookies = load_cookies(cookies_file)
-    except OSError:
-        row["status"] = "signed_out"
-        row["error"] = f"no cookies at {cookies_file}; run `muse-cli accounts login {acct['id']}`"
-        return row
-    try:
-        row["usage"] = usage_store.fetch_account_usage(acct["id"], cookies, CONFIG_DIR)
+        try:
+            cookies = load_cookies(cookies_file)
+        except OSError as e:
+            raise usage_store.cookies_error(
+                f"no cookies at {cookies_file}; run "
+                f"`muse-cli accounts login {acct['id']}`",
+                code="missing_cookies",
+                force_rediscover=force_rediscover) from e
+        except AuthError as e:
+            raise usage_store.cookies_error(
+                str(e) or "saved login could not be read",
+                code="cookies_unreadable",
+                force_rediscover=force_rediscover) from e
+        usage = usage_store.fetch_account_usage(
+            acct["id"], cookies, CONFIG_DIR,
+            force_rediscover=force_rediscover)
+        if isinstance(usage, dict) and usage.get("quota_known") is False:
+            fallback, diag = usage_store.pop_diagnostics(
+                usage, cookies, force_rediscover)
+            raise usage_store.quota_unknown_error(
+                fallback, cookies=cookies,
+                force_rediscover=force_rediscover, diagnostics=diag)
+        row["usage"], row["diagnostics"] = usage_store.pop_diagnostics(
+            usage, cookies, force_rediscover)
         row["status"] = "signed_in"
-    except AuthError as e:
-        row["status"] = "signed_out"
-        row["error"] = str(e)
-        account_store.mark_checked(CONFIG_DIR, acct["id"], status="signed_out")
     except Exception as e:
-        row["error"] = f"{type(e).__name__}: {e}" if not isinstance(
-            e, usage_store.UsageUnavailable) else str(e)
+        fields = usage_store.error_fields(
+            e, cookies=cookies, force_rediscover=force_rediscover)
+        row["usage"] = fields.pop("usage")
+        row.update(fields)
+        if isinstance(e, AuthError):
+            row["status"] = "signed_out"
+            if getattr(e, "code", None) not in (
+                    "missing_cookies", "cookies_unreadable"):
+                account_store.mark_checked(CONFIG_DIR, acct["id"],
+                                           status="signed_out")
+        elif row["usage"] is not None:
+            # A payload arrived (plan known, quota unknown): the
+            # login works, the quota state does not.
+            row["status"] = "signed_in"
     return row
 
 
@@ -835,12 +876,15 @@ def cmd_accounts_usage(args):
     accounts, _active = account_store.list_accounts(CONFIG_DIR)
     if getattr(args, "id", None):
         accounts = [account_store.get_account(CONFIG_DIR, args.id)[0]]
+    force = bool(getattr(args, "force_rediscover", False)
+                 or getattr(args, "force", False))
     if len(accounts) == 1:
-        rows = [_usage_row(accounts[0])]
+        rows = [_usage_row(accounts[0], force)]
     else:
         from concurrent.futures import ThreadPoolExecutor
         with ThreadPoolExecutor(max_workers=min(8, len(accounts))) as pool:
-            rows = list(pool.map(_usage_row, accounts))
+            rows = list(pool.map(
+                lambda a: _usage_row(a, force), accounts))
     out(rows)
     if any(r["error"] for r in rows):
         sys.exit(1)
@@ -1314,9 +1358,53 @@ def cmd_accounts_sync_chrome(args):
     out(sync_chrome_accounts(dry_run=bool(getattr(args, "dry_run", False))))
 
 
-def _doctor_account(acct, active_id, probe, dedicated):
+def _doctor_usage(acct):
+    """Safe usage diagnostic for the selected account; never raises.
+
+    Returns (usage, diagnostic) where diagnostic is {checked, ok,
+    error, error_code, error_status, error_stage, error_reason,
+    diagnostics}. Cookie values and the full action hash never
+    appear. A quota-unknown plan fallback rides in `usage`.
+    """
+    cookies = None
+    try:
+        try:
+            cookies = load_cookies(_cookies_file_for(acct))
+        except OSError as e:
+            raise usage_store.cookies_error(
+                f"no cookies at {_cookies_file_for(acct)}",
+                code="missing_cookies") from e
+        except AuthError as e:
+            raise usage_store.cookies_error(
+                str(e) or "saved login could not be read",
+                code="cookies_unreadable") from e
+        usage = usage_store.fetch_account_usage(
+            acct["id"], cookies, CONFIG_DIR)
+        if isinstance(usage, dict) and usage.get("quota_known") is False:
+            fallback, diag = usage_store.pop_diagnostics(usage, cookies)
+            raise usage_store.quota_unknown_error(
+                fallback, cookies=cookies, diagnostics=diag)
+        usage, diag = usage_store.pop_diagnostics(usage, cookies)
+        return usage, {"checked": True, "ok": True, "error": None,
+                       "error_code": None, "error_status": None,
+                       "error_stage": None, "error_reason": None,
+                       "diagnostics": diag}
+    except Exception as e:
+        fields = usage_store.error_fields(e, cookies=cookies)
+        usage = fields.pop("usage")
+        return usage, {"checked": True, "ok": False, **fields}
+
+
+def _doctor_account(acct, active_id, probe, dedicated, usage_probe=False):
     public = _account_row(acct, active_id)
     row = {**public, "identity": None, "error": None, "probed": probe,
+           "usage": None, "usage_error": None,
+           "usage_error_code": None, "usage_error_status": None,
+           "usage_error_stage": None, "usage_error_reason": None,
+           "usage_diagnostics": None,
+           "usage_diagnostic": {"checked": False, "ok": None,
+                                "reason": "no_probe" if not probe
+                                else "not_selected"},
            "dedicated_browser": dedicated,
            "dedicated_profile": os.path.isdir(os.path.join(
                account_store.account_paths(CONFIG_DIR, acct)["account_dir"],
@@ -1331,6 +1419,9 @@ def _doctor_account(acct, active_id, probe, dedicated):
         problem("error", "missing_cookies",
                 f"account '{acct['id']}' has no saved login; run "
                 f"`muse-cli accounts login {acct['id']} --browser dedicated`")
+        if usage_probe and probe:
+            row["usage_diagnostic"] = {"checked": False, "ok": None,
+                                       "reason": "missing_cookies"}
     warning = _expiry_warning(public)
     if warning:
         problem("warning", "cookie_expiring", warning.removeprefix("warning: "))
@@ -1348,6 +1439,38 @@ def _doctor_account(acct, active_id, probe, dedicated):
             problem("warning", "probe_failed",
                     f"account '{acct['id']}' could not be probed "
                     f"({checked['error']}); status is unknown, not signed out")
+        # Usage diagnostic only for the selected account (doctor
+        # already probes every account's gateway; a usage fetch can
+        # scan chunks, so it must not spam all accounts), only with
+        # probing on, and only once the gateway says signed_in —
+        # quota is meaningless for a refused/offline login, and
+        # --no-probe never fetches.
+        if usage_probe:
+            if checked["status"] != "signed_in":
+                row["usage_diagnostic"] = {
+                    "checked": False, "ok": None,
+                    "reason": "gateway_not_signed_in"}
+            else:
+                usage, diagnostic = _doctor_usage(acct)
+                row["usage"] = usage
+                row["usage_diagnostic"] = diagnostic
+                row["usage_error"] = diagnostic["error"]
+                row["usage_error_code"] = diagnostic["error_code"]
+                row["usage_error_status"] = diagnostic["error_status"]
+                row["usage_error_stage"] = diagnostic["error_stage"]
+                row["usage_error_reason"] = diagnostic["error_reason"]
+                row["usage_diagnostics"] = diagnostic["diagnostics"]
+                if diagnostic["error"]:
+                    problem(
+                        "warning", "usage_unavailable",
+                        f"account '{acct['id']}' plan usage/quota "
+                        f"could not be read "
+                        f"(code={diagnostic['error_code']} "
+                        f"stage={diagnostic['error_stage']} "
+                        f"status={diagnostic['error_status']}): "
+                        f"{diagnostic['error_reason']}; retry with "
+                        f"`muse-cli accounts usage {acct['id']} "
+                        "--force-rediscover` or Ctrl+U in the app")
     elif not probe and public["status"] == "signed_out":
         problem("error", "signed_out",
                 f"account '{acct['id']}' is recorded signed out; sign in "
@@ -1365,13 +1488,20 @@ def cmd_doctor(args):
         accounts = [account_store.get_account(CONFIG_DIR, wanted)[0]]
     probe = not getattr(args, "no_probe", False)
     dedicated = browsers.dedicated_browser_info()
+    # The usage diagnostic runs for the selected account only: the
+    # --account/selected one, or the sole account. With several
+    # accounts and no selection it fetches for none of them.
+    usage_target = accounts[0]["id"] if (wanted or len(accounts) == 1) else None
     if len(accounts) == 1:
-        pairs = [_doctor_account(accounts[0], active, probe, dedicated)]
+        pairs = [_doctor_account(accounts[0], active, probe, dedicated,
+                                 usage_probe=accounts[0]["id"] == usage_target)]
     else:
         from concurrent.futures import ThreadPoolExecutor
         with ThreadPoolExecutor(max_workers=min(8, len(accounts))) as pool:
             pairs = list(pool.map(
-                lambda a: _doctor_account(a, active, probe, dedicated),
+                lambda a: _doctor_account(
+                    a, active, probe, dedicated,
+                    usage_probe=a["id"] == usage_target),
                 accounts))
     rows = [row for row, _ in pairs]
     problems = [p for _, ps in pairs for p in ps]
@@ -3166,8 +3296,14 @@ def build_parser():
                      help="re-read the login from the account's dedicated "
                           "browser profile (no window opens)")
     p.add_argument("id"); p.set_defaults(fn=cmd_accounts_refresh)
-    p = a.add_parser("usage", help="plan usage/quota (all accounts, or one)")
+    p = a.add_parser("usage", help="plan usage/quota (all accounts, or one); "
+                                   "rows carry error_code/error_stage/"
+                                   "error_status/diagnostics on failure")
     p.add_argument("id", nargs="?", default=None)
+    p.add_argument("--force-rediscover", "--force", dest="force_rediscover",
+                   action="store_true",
+                   help="bypass the usage cache and cached action hash; "
+                        "rediscover the usage action id before fetching")
     p.set_defaults(fn=cmd_accounts_usage)
     p = a.add_parser("use", help="make an account the default")
     p.add_argument("id"); p.set_defaults(fn=cmd_accounts_use)
@@ -3401,11 +3537,14 @@ def build_parser():
                    help="nudge a worker idle this long (default 30)")
     p.set_defaults(fn=cmd_orchestrate_run)
     p = sub.add_parser("doctor",
-                       help="diagnose accounts, logins, dedicated browser and Bun")
+                       help="diagnose accounts, logins, dedicated browser and Bun; "
+                            "the selected account also gets a usage/quota diagnostic")
     p.add_argument("--account", dest="doctor_account", default=None, metavar="ID",
-                   help="only diagnose this account (default: every account)")
+                   help="only diagnose this account (default: every account; "
+                        "usage diagnostic runs for the selected/sole account)")
     p.add_argument("--no-probe", action="store_true",
-                   help="do not contact muse.ai; report registry state only")
+                   help="do not contact muse.ai; report registry state only "
+                        "(no usage fetch either)")
     p.set_defaults(fn=cmd_doctor)
     p = sub.add_parser("status", help="VM, session count, unread, identity")
     p.add_argument("--all", action="store_true", help="status of every account, in parallel")

@@ -576,27 +576,71 @@ stream closes on hang-up. Those tests skip when the extra is not installed.
 ## Plan usage (the `fetchSubscriptionAction` server action)
 
 Usage/quota is not a gateway method; the web app reads it with a Next.js
-server action. `POST https://muse.ai/` with the account's cookies,
-`Accept: text/x-component`, `Content-Type: text/plain;charset=UTF-8`,
-`Next-Action: <action id>`, body `[{"includeAgreement":true}]`. The reply
-is RSC text; the payload is the `N:{...}` line whose JSON has `success`
-and `subscription` (`tier`, `usage.state` `METERED`/`UNLIMITED`,
-`usage.percentUsed` — null means unlimited — `usage.resetsAt` epoch
-seconds, `usage.quotaStatus`, `statusSubtitle`, `topupTotal`/
-`topupBalance`/`topupRowValueLabel`). 401/403 means the login was refused.
+server action. `POST https://muse.ai/` with the account's cookies
+(all of them, as `load_cookies` returned them; a missing/empty
+`hatch_sess` fails before any fetch with stage `cookies`, code
+`missing_hatch_sess`), `Accept: text/x-component`,
+`Content-Type: text/plain;charset=UTF-8`, `Next-Action: <action id>`,
+body `[{"includeAgreement":true}]`. The reply is RSC text; the payload
+is the `N:{...}` line whose JSON carries the subscription, possibly
+nested under `data`/`result` wrappers, with quota under
+`usage`/`quota`/`limits` objects and field spellings such as
+`percentUsed`/`percent_used`/`usagePercent`/`percent`,
+`resetsAt`/`resetAt`/`periodEnd` (epoch seconds, milliseconds, or
+ISO), `state`/`status`, `quotaStatus`, and tier/plan name/code
+variants. `percent_used: null` means unlimited only with an explicit
+UNLIMITED state/status/flag (`quota_known: true`); a METERED or
+SUFFICIENT payload with no percent is quota-unknown
+(`quota_known: false`), never unlimited. A `success: false` payload is
+classified by its sanitized server code (auth-shaped codes are a
+refused login; the raw message is never surfaced).
 
 The action id is a content hash and rotates when the web bundle changes:
-a stale id answers 409 (or a 200 with no readable payload). Recovery,
-ported from muse-ai-connector's `bridge/usage.mjs`: try the remembered id
-(`~/.config/muse-cli/cache/usage-action.json`), then the built-in id, then
-discover the current one by scanning the page's JS chunks (following lazy
-`static/chunks/...` references up to 3 hops, `?dpl=` suffix except for
-`static/immutable/chunks/...`) for
-`createServerReference)("<hash>",...,"fetchSubscriptionAction")`, and
-remember whichever id worked. Results are cached 5 minutes per account,
-except a payload with no quota state (`quota_known: false`): that is an
-error, not a successful "unknown", and is never cached, so a retry really
-refetches. One fetch is bounded by a 45-second overall deadline including
-discovery (HTTP timeouts shrink to the time remaining), and the bridge
-serves `account_usage` on the request thread — coalescing duplicates per
-account — rather than queueing it behind that account's gateway work.
+a stale id answers 409/400/404 (or a 200 with no readable payload, or a
+plan-only payload with no quota state). Recovery, ported from
+muse-ai-connector's `bridge/usage.mjs`: try the remembered id
+(`~/.config/muse-cli/cache/usage-action.json`), then the built-in id,
+then discover the current one by scanning the page's JS chunks
+(script/preload URLs in relative, protocol-relative, and query-string
+spellings; lazy `static/chunks/...` references up to 3 hops, `?dpl=`
+suffix except for `static/immutable/chunks/...`) for a
+`createServerReference` call naming `fetchSubscriptionAction` (any
+quote/spacing, name before or after the hash). A hash is remembered
+only after a known-quota success; 400/409, a parse failure, and
+quota-unknown all invalidate the cached hash and move to the next
+candidate/discovery. 401/403 (refused login), 429 (rate-limited), and
+5xx (server error) do not trigger discovery. Results are cached
+5 minutes per account, except quota-unknown, which is never cached, so
+a retry really refetches. One fetch is bounded by a 45-second overall
+deadline including discovery (HTTP timeouts shrink to the time
+remaining), and the bridge serves `account_usage` on the request
+thread — coalescing duplicates per account — rather than queueing it
+behind that account's gateway work.
+
+`account_usage` params are `{account_id?, force_rediscover? | force?}`.
+Force (Ctrl+U) bypasses the usage cache and the remembered/file action
+hash, invalidates that hash cache, discovers the current action id
+before any POST, and never shares a normal in-flight fetch. The result
+row always carries `{account_id, label, usage, error, error_code,
+error_status, error_stage, error_reason, diagnostics, connection}`.
+On quota-unknown, `usage` keeps the mapped plan/identity fallback
+(`quota_known: false`) alongside the error fields instead of going
+null. `error_stage` is one of `cookies`, `http`, `discovery`, `parse`,
+`quota`; `error_code` is stable (`missing_hatch_sess`,
+`http_unauthorized`, `http_forbidden`, `http_rate_limited`,
+`http_server_error`, `stale_action_id`, `http_bad_request`,
+`response_unreadable`, `payload_error`, `payload_auth_refused`,
+`action_not_found`, `discovery_timeout`, `network_error`, `timeout`,
+`quota_unknown`, ...). `diagnostics` is safe to log/show: cookie
+names/count/`has_hatch_sess` (never values), `force_rediscover`,
+`action_source` (`cache`/`builtin`/`discovery`, or `usage_cache` on a 5-minute cache hit; success rows carry the real fetch diagnostics too), an 8-char
+`action_id_prefix` (never the full hash), `cache_invalidated`,
+`discovery_attempted`, `chunks_scanned`, `script_count`,
+`discovery_status`, `discovery_code`, per-attempt
+`{source, action_id_prefix, status, outcome}`, and payload key names
+when a payload arrived. Failures also land on stderr (`tui.log`) with
+code/stage/status/diagnostics. The CLI mirrors this:
+`accounts usage [--force-rediscover]` rows carry the same error fields,
+and `doctor` adds a `usage` + `usage_diagnostic` (with a
+`usage_unavailable` warning problem on failure) for the
+selected/sole account only, never with `--no-probe`.

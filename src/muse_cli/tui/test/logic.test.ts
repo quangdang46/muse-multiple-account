@@ -1,8 +1,8 @@
 import { describe, expect, test } from "bun:test"
 import { SPINNER_FRAMES, accountActivity, accountStatusCompact, accountStatusLabel, accountsStatusSummary, accountsStatusSummaryCompact, spinnerFrame, workingDuration } from "../src/account-status"
 import { Bridge, BridgeError, type Transport } from "../src/bridge"
-import { Controller, chromeSyncText, countUnread } from "../src/controller"
-import { accountPill, ago, cadence, clock, cookieExpiry, fileName, fuzzyScore, meterBar, parseDate, plural, truncate, truncateTitle, usageBadge, usageDetail, usageLevel, when, whenAgo, zone } from "../src/format"
+import { Controller, chromeSyncText, countUnread, usageBackoffMs } from "../src/controller"
+import { accountPill, ago, cadence, clock, cookieExpiry, fileName, fuzzyScore, meterBar, parseDate, plural, truncate, truncateTitle, usageBadge, usageDetail, usageErrorShort, usageLevel, usageSummary, when, whenAgo, zone } from "../src/format"
 import { goalDetail, ideaDetail, runOutcome, runPreview, sortTasks, taskName } from "../src/components/Panels"
 import { attachmentFromBytes } from "../src/attach"
 import { recallList } from "../src/components/Composer"
@@ -301,7 +301,11 @@ describe("Controller", () => {
     expect(line({ ...base, usage_error: "boom" })).toContain("quota ! Ctrl+U")
     expect(statusSegments({ ...base, usage_error: "boom" }, [], null, now)
       .find((x) => x.key === "quota")!.quotaState).toBe("error")
-    expect(line(mk(null, { quota_known: false }))).toContain("quota …")
+    // Plan known + quota_known false is a settled fallback, not
+    // loading: plan segment stays, quota names the retry key.
+    expect(line(mk(null, { quota_known: false }))).toContain("quota ! Ctrl+U")
+    expect(line(mk(null, { quota_known: false }))).toContain("Plus")
+    expect(line(mk(null, { quota_known: false }))).not.toContain("quota …")
     expect(line({ ...mk(null, { quota_known: false }), usage_error: "quota unknown" }))
       .toContain("quota ! Ctrl+U")
     expect(statusSegments(mk(28), [], null, now).find((x) => x.key === "quota")!.quotaState).toBe("known")
@@ -413,19 +417,212 @@ describe("Controller", () => {
     }
   })
 
-  test("retryUsage during a pending refresh reports instead of doubling", async () => {
+  test("quota error short reason by stage/code; detail fallback keeps plan/identity", () => {
+    const now = 1_800_000_000_000
+    const base: any = { id: "a", label: "RE game", alias: "re", status: "signed_in",
+      connection: "online", auto_approve: "all", unread: 0, approvals: 0,
+      identity_name: "RE Muse", login_email: "re@example.com",
+      usage: { plan: "Plus", percent_used: null, quota_known: false } }
+    const seg = (extra: any) => statusSegments({ ...base, ...extra }, [], null, now)
+      .find((x) => x.key === "quota")!
+    const hash = { usage_error: "route hash conflict", usage_error_code: "hash_mismatch",
+      usage_error_status: 409, usage_error_stage: "hash",
+      usage_error_reason: "route hash changed",
+      usage_error_diagnostics: { attempt: 2, hash_prefix: "ab12", token: "should-not-show" } }
+    expect(usageErrorShort({ ...base, ...hash })).toBe("409 hash")
+    expect(seg(hash).text).toBe("quota ! 409 hash · Ctrl+U")
+    expect(seg(hash).quotaState).toBe("error")
+    // Fitting: reason survives without the Ctrl+U hint, then bare.
+    expect(statusLineText(fitStatusSegments([seg(hash)], 16))).toBe("quota ! 409 hash")
+    expect(statusLineText(fitStatusSegments([seg(hash)], 8))).toBe("quota !")
+    expect(seg({ usage_error_stage: "auth", usage_error_status: 401 }).text)
+      .toBe("quota ! auth · Ctrl+U")
+    expect(seg({ usage_error_stage: "parse", usage_error_code: "usage_parse_error" }).text)
+      .toBe("quota ! parse · Ctrl+U")
+    expect(seg({ usage_error_stage: "timeout" }).text).toBe("quota ! timeout · Ctrl+U")
+    expect(seg({ usage_error_status: 429 }).text).toBe("quota ! 429 rate · Ctrl+U")
+    expect(seg({ usage_error_stage: "gateway", usage_error_status: 503 }).text)
+      .toBe("quota ! 503 gateway · Ctrl+U")
+    expect(seg({ usage_error: "quota unknown" }).text).toBe("quota ! Ctrl+U")
+    // The bridge's real stage/code vocabulary (cookies/http/
+    // discovery/parse/quota): stale action hash, missing login,
+    // discovery timeout, and quota_unknown's 200 is not a reason.
+    expect(seg({ usage_error_code: "stale_action_id", usage_error_stage: "http",
+      usage_error_status: 409 }).text).toBe("quota ! 409 hash · Ctrl+U")
+    expect(seg({ usage_error_code: "missing_hatch_sess",
+      usage_error_stage: "cookies" }).text).toBe("quota ! auth · Ctrl+U")
+    expect(seg({ usage_error_code: "discovery_timeout",
+      usage_error_stage: "discovery" }).text).toBe("quota ! timeout · Ctrl+U")
+    expect(seg({ usage_error_code: "quota_unknown", usage_error_stage: "quota",
+      usage_error_status: 200,
+      usage_error_reason: "quota unknown in usage response" }).text)
+      .toBe("quota ! Ctrl+U")
+    expect(seg({ usage_error_code: "response_unreadable",
+      usage_error_stage: "parse", usage_error_status: 200 }).text)
+      .toBe("quota ! parse · Ctrl+U")
+    // Plan fallback in summary + detail: unavailable + reason +
+    // next step + safe diagnostics, never loading, never secrets.
+    expect(usageSummary(base.usage)).toBe("Plus · quota unavailable")
+    const detail = usageDetail({ ...base, ...hash })
+    expect(detail).toContain("**Plan:** Plus")
+    expect(detail).toContain("RE Muse")
+    expect(detail).toContain("re@example.com")
+    expect(detail).toContain("**Quota:** unavailable")
+    expect(detail).toContain("409")
+    expect(detail).toContain("force rediscover")
+    expect(detail).toContain("stage=hash")
+    expect(detail).toContain("attempt=2")
+    expect(detail).not.toContain("should-not-show")
+    expect(detail).not.toContain("loading")
+    expect(detail).not.toContain("not loaded yet")
+    // A known stale number is kept, failure noted under it.
+    const stale = usageDetail({ ...base, ...hash,
+      usage: { plan: "Plus", percent_used: 42, quota_known: true } })
+    expect(stale).toContain("42%")
+    expect(stale).toContain("stale")
+    expect(stale).not.toContain("**Quota:** unavailable")
+  })
+
+  test("quota diagnostics patch, regular refresh never forces, Ctrl+U retry forces rediscover", async () => {
+    const usageOpts: Record<string, any> = {
+      personal: { usage: { plan: "Plus", percent_used: null, quota_known: false },
+        error: "route hash conflict", error_code: "hash_mismatch",
+        error_status: 409, error_stage: "hash",
+        error_reason: "route hash changed",
+        diagnostics: { attempt: 1, hash_prefix: "ab12", cookie: "should-not-log" } },
+    }
+    const fake = createFakeTransport({ usage: usageOpts, chromeImport: false })
+    const store = new Store()
+    const ctl = new Controller(new Bridge(fake), store)
+    const errors: string[] = []
+    const origError = console.error
+    console.error = (...args: any[]) => errors.push(args.join(" "))
+    try {
+      await ctl.boot()
+      const row = () => store.get().accounts.find((a) => a.id === "personal")!
+      await until(() => row().usage_error_stage === "hash")
+      // Plan survives alongside the structured error fields.
+      expect(row().usage?.plan).toBe("Plus")
+      expect(row().usage_error).toBe("route hash conflict")
+      expect(row().usage_error_code).toBe("hash_mismatch")
+      expect(row().usage_error_status).toBe(409)
+      expect(row().usage_error_reason).toBe("route hash changed")
+      expect(row().usage_error_diagnostics).toEqual(
+        { attempt: 1, hash_prefix: "ab12", cookie: "should-not-log" })
+      // tui.log line carries stage/code/status/reason, no secrets.
+      const log = errors.find((e) => e.includes("personal"))!
+      expect(log).toContain("stage=hash")
+      expect(log).toContain("code=hash_mismatch")
+      expect(log).toContain("status=409")
+      expect(log).toContain("route hash changed")
+      expect(log).not.toContain("should-not-log")
+      // No toast loop from a background failure.
+      expect(store.get().toasts.some((t) => t.text.includes("usage"))).toBe(false)
+      const sent = () => fake.sent.filter((r: any) =>
+        r.method === "account_usage" && r.params.account_id === "personal")
+      expect(sent().every((r: any) => !("force_rediscover" in r.params))).toBe(true)
+      // Regular refresh + post-turn schedule inside backoff: skipped,
+      // not pulled earlier.
+      const before = sent().length
+      await ctl.refreshUsage(["personal"])
+      ctl.scheduleUsageRefresh("personal", 10)
+      await new Promise((r) => setTimeout(r, 60))
+      expect(sent().length).toBe(before)
+      // Ctrl+U path bypasses backoff/throttle and forces rediscovery.
+      usageOpts.personal = { usage: { plan: "Plus", percent_used: 41,
+        quota_known: true, checked_at: Math.floor(Date.now() / 1000) }, error: null }
+      await ctl.retryUsage("personal")
+      expect(sent().at(-1).params).toEqual(
+        { account_id: "personal", force_rediscover: true })
+      expect(row().usage?.percent_used).toBe(41)
+      expect(row().usage_error).toBeNull()
+      expect(row().usage_error_code).toBeNull()
+      expect(row().usage_error_stage).toBeNull()
+      expect(row().usage_error_diagnostics).toBeNull()
+      // A later plan-only failure keeps the known number (stale).
+      usageOpts.personal = { usage: { plan: "Pro", percent_used: null,
+          quota_known: false },
+        error: "timed out", error_stage: "timeout", error_reason: "timed out" }
+      await ctl.refreshUsage(["personal"])
+      expect(row().usage?.percent_used).toBe(41)
+      expect(row().usage?.plan).toBe("Pro")
+      expect(row().usage_error_stage).toBe("timeout")
+    } finally {
+      console.error = origError
+      ctl.dispose()
+    }
+  })
+
+  test("same-code quota failure backs off longer and logs less; new code resets", async () => {
+    expect(usageBackoffMs(1)).toBe(30_000)
+    expect(usageBackoffMs(2)).toBe(120_000)
+    expect(usageBackoffMs(3)).toBe(240_000)
+    expect(usageBackoffMs(9)).toBe(900_000)
+    const usageOpts: Record<string, any> = {
+      personal: { usage: { plan: "Plus", percent_used: null, quota_known: false },
+        error: "route hash conflict", error_code: "hash_mismatch",
+        error_status: 409, error_stage: "hash", error_reason: "route hash changed" },
+    }
+    const fake = createFakeTransport({ usage: usageOpts, chromeImport: false })
+    const store = new Store()
+    const ctl = new Controller(new Bridge(fake), store)
+    const errors: string[] = []
+    const origError = console.error
+    console.error = (...args: any[]) => errors.push(args.join(" "))
+    try {
+      await ctl.boot()
+      const row = () => store.get().accounts.find((a) => a.id === "personal")!
+      await until(() => row().usage_error_stage === "hash")
+      const personalLogs = () => errors.filter((e) => e.includes("account personal"))
+      expect(personalLogs().length).toBe(1)
+      // Simulate backoff expiry twice with the identical failure:
+      // second repeat is silent in the log and backs off >= 2m.
+      for (let i = 0; i < 2; i++) {
+        ;(ctl as any).usageBackoffUntil.delete("personal")
+        await ctl.refreshUsage(["personal"])
+      }
+      expect(personalLogs().length).toBe(2) // streak 3 milestone only
+      expect(personalLogs().at(-1)).toContain("repeat 3")
+      const untilMs = (ctl as any).usageBackoffUntil.get("personal") - Date.now()
+      expect(untilMs).toBeGreaterThan(usageBackoffMs(3) - 5_000)
+      expect(store.get().toasts.some((t) => t.text.includes("usage"))).toBe(false)
+      // A different failure signature restarts the short backoff.
+      usageOpts.personal = { usage: null, error: "session expired",
+        error_code: "unauthorized", error_status: 401,
+        error_stage: "auth", error_reason: "session expired" }
+      ;(ctl as any).usageBackoffUntil.delete("personal")
+      await ctl.refreshUsage(["personal"])
+      const resetMs = (ctl as any).usageBackoffUntil.get("personal") - Date.now()
+      expect(resetMs).toBeLessThanOrEqual(usageBackoffMs(1))
+      expect(resetMs).toBeGreaterThan(usageBackoffMs(1) - 5_000)
+      // Ctrl+U still forces immediately, whatever the backoff.
+      const sent = () => fake.sent.filter((r: any) =>
+        r.method === "account_usage" && r.params.account_id === "personal")
+      await ctl.retryUsage("personal")
+      expect(sent().at(-1).params.force_rediscover).toBe(true)
+    } finally {
+      console.error = origError
+      ctl.dispose()
+    }
+  })
+
+  test("retryUsage during a pending refresh queues one force retry behind it", async () => {
     const fake = createFakeTransport({ methodDelayMs: { account_usage: 250 } })
     const store = new Store()
     const ctl = new Controller(new Bridge(fake), store)
     await ctl.boot()
-    const count = () => fake.sent.filter((r: any) =>
-      r.method === "account_usage" && r.params.account_id === "personal").length
-    await until(() => count() >= 1)
-    const before = count()
-    await ctl.retryUsage("personal")
-    expect(count()).toBe(before)
+    const sent = () => fake.sent.filter((r: any) =>
+      r.method === "account_usage" && r.params.account_id === "personal")
+    await until(() => sent().length >= 1)
+    const before = sent().length
+    // Two Ctrl+U presses during the pending regular refresh queue
+    // exactly one force_rediscover retry, not two and not zero.
+    await Promise.all([ctl.retryUsage("personal"), ctl.retryUsage("personal")])
+    expect(sent().length).toBe(before + 1)
+    expect(sent().at(-1).params.force_rediscover).toBe(true)
     expect(store.get().toasts.some((t) => t.text.includes("already running"))).toBe(true)
     await until(() => store.get().accounts.find((a) => a.id === "personal")!.usage?.percent_used === 28)
+    ctl.dispose()
   })
 
   test("a later usage schedule never replaces an earlier pending retry", async () => {

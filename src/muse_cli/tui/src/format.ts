@@ -254,15 +254,177 @@ export function usageLevel(usage?: AccountUsage | null): "ok" | "warn" | "crit" 
   return "ok"
 }
 
-/** One-line plan/reset summary under the focused account, "" when unknown. */
+/** One-line plan/reset summary under the focused account, "" when unknown.
+ *  A known plan with quota_known false reads "Plus · quota
+ *  unavailable" — a settled fallback, never "loading". */
 export function usageSummary(usage?: AccountUsage | null): string {
   if (!usage) return ""
   const parts: string[] = []
   if (usage.plan) parts.push(usage.plan)
-  if (usage.percent_used === null && usage.quota_known !== false) parts.push("unlimited")
+  if (usage.quota_known === false) parts.push("quota unavailable")
+  else if (usage.percent_used === null) parts.push("unlimited")
   else if (usage.period_label && typeof usage.percent_used === "number") parts.push(`${Math.round(usage.percent_used)}% ${usage.period_label}`)
   if (usage.resets_at) parts.push(`resets ${dayLabel(usage.resets_at * 1000)}`)
   return parts.join(" · ")
+}
+
+/** One-line, credential-free form of a backend error/reason string,
+ *  safe for tui.log and the screen: whitespace collapsed, secret-
+ *  shaped `key=value` pairs and long token/hash blobs redacted,
+ *  length capped. The bridge already sends safe diagnostics; this
+ *  is the belt to that suspenders. */
+export function safeUsageText(raw: string | null | undefined, max = 200): string {
+  let text = (raw ?? "").replace(/\s+/g, " ").trim()
+  text = text
+    .replace(/\bBearer\s+\S+/gi, "Bearer [redacted]")
+    .replace(/\b(hatch_sess|cookie|authorization|token|password|secret|api[_-]?key|credential)\s*[:=]\s*[^\s,;]+/gi,
+      "$1=[redacted]")
+    .replace(/\b[A-Za-z0-9+/=_-]{48,}\b/g, "[redacted]")
+  return text.length > max ? `${text.slice(0, max - 1)}…` : text
+}
+
+const SECRET_KEY = /token|cookie|secret|password|authorization|credential|api[_-]?key|hatch_sess/i
+
+/** Flatten bridge diagnostics to safe `key=value` pairs: flat
+ *  primitives, string lists (cookie *names*, payload keys) joined,
+ *  attempt records summarized to count + last outcome;
+ *  credential-shaped keys dropped, values passed through
+ *  safeUsageText. Most useful keys first, capped so a chatty
+ *  bridge cannot flood the detail or tui.log. */
+export function safeDiagnostics(
+  diag: Account["usage_error_diagnostics"],
+): string[] {
+  if (!diag) return []
+  const out: string[] = []
+  const push = (s: string) => { if (s && out.length < 10) out.push(s) }
+  if (Array.isArray(diag)) {
+    for (const item of diag) {
+      if (typeof item === "string" && !SECRET_KEY.test(item)) push(safeUsageText(item, 100))
+    }
+    return out
+  }
+  const priority = ["action_source", "action_id_prefix", "cache_invalidated",
+    "discovery_attempted", "discovery_status", "discovery_code",
+    "chunks_scanned", "attempts", "force_rediscover", "has_hatch_sess",
+    "cookie_count", "cookie_names", "response_kind", "payload_keys",
+    "subscription_keys", "usage_keys"]
+  const keys = [...priority.filter((k) => k in diag),
+    ...Object.keys(diag).filter((k) => !priority.includes(k))]
+  for (const key of keys) {
+    const value = diag[key]
+    // Cookie *names*/count and has_hatch_sess are the bridge's safe
+    // diagnostics (never values); every other credential-shaped
+    // key is dropped.
+    const safeCookieKey = key === "cookie_names" || key === "cookie_count" ||
+      key === "has_hatch_sess"
+    if (!/^[A-Za-z0-9_.-]{1,40}$/.test(key) ||
+        (!safeCookieKey && SECRET_KEY.test(key))) continue
+    if (value === null || value === undefined) continue
+    if (key === "attempts" && Array.isArray(value)) {
+      const last = value.at(-1) as Record<string, unknown> | undefined
+      const outcome = last && typeof last === "object"
+        ? safeUsageText(String(last.outcome ?? last.status ?? ""), 40) : ""
+      push(`attempts=${value.length}${outcome ? ` last=${outcome}` : ""}`)
+      continue
+    }
+    if (Array.isArray(value)) {
+      const items = value.filter((x): x is string =>
+        typeof x === "string" && /^[A-Za-z0-9_.-]{1,64}$/.test(x))
+      if (items.length) push(`${key}=${items.slice(0, 12).join(",")}`)
+      continue
+    }
+    if (typeof value === "object") continue
+    push(`${key}=${safeUsageText(String(value), 80)}`)
+  }
+  return out
+}
+
+/** The structured quota-error fields for an account, wherever the
+ *  bridge put them: the account row's usage_error_*, the row's own
+ *  error_stage/error_reason/diagnostics, or nested in `usage`. */
+export function usageErrorFields(account: Account): {
+  error: string | null; code: string | null; status: number | null
+  stage: string | null; reason: string | null
+  diagnostics: Account["usage_error_diagnostics"]
+} {
+  const u = account.usage
+  return {
+    error: account.usage_error ?? u?.error ?? null,
+    code: account.usage_error_code ?? u?.error_code ?? null,
+    status: account.usage_error_status ?? u?.error_status ?? null,
+    stage: account.usage_error_stage ?? account.error_stage ?? u?.error_stage ?? null,
+    reason: account.usage_error_reason ?? account.error_reason ?? u?.error_reason ?? null,
+    diagnostics: account.usage_error_diagnostics ?? account.diagnostics ?? u?.diagnostics ?? null,
+  }
+}
+
+/** True when quota is in a settled failed/unknown state (any error
+ *  field, or quota_known false) rather than still loading. */
+export function hasUsageError(account: Account): boolean {
+  const f = usageErrorFields(account)
+  return !!(f.error || f.code || f.status || f.stage || f.reason ||
+    account.usage?.quota_known === false)
+}
+
+/** Short real reason for the status line: "409 hash", "auth",
+ *  "parse", "timeout", "429 rate", … "" when nothing specific is
+ *  known (the segment then stays plain "quota ! Ctrl+U"). Stage
+ *  wins over code, code over the free-text reason/error; only the
+ *  mapped word (plus status for hash/discovery/gateway/rate) is
+ *  shown, never raw backend text. */
+export function usageErrorShort(account: Account): string {
+  const f = usageErrorFields(account)
+  const stage = (f.stage ?? "").toLowerCase()
+  const code = (f.code ?? "").toLowerCase()
+  const text = `${f.reason ?? ""} ${f.error ?? ""}`.toLowerCase()
+  const status = typeof f.status === "number" && f.status > 0 && f.status !== 200 ? f.status : undefined
+  const word = (w: string, withStatus = false) =>
+    withStatus && status ? `${status} ${w}` : w
+  const inStageCode = (re: RegExp) => re.test(stage) || re.test(code)
+  if (inStageCode(/hash|stale[_ -]?action|action[_ -]?not[_ -]?found/) ||
+      /hash (mismatch|changed|stale|conflict)|action id may be stale/.test(text) ||
+      status === 409 || status === 410 ||
+      (code === "http_bad_request" && (status === 400 || status === 422)))
+    return word("hash", true)
+  if (inStageCode(/auth|login|session|cookie|unauthor|forbidden/) ||
+      status === 401 || status === 403 ||
+      /session (expired|invalid)|login expired|unauthenticated|unauthorized|no cookies/.test(text))
+    return "auth"
+  if (inStageCode(/parse|decode|schema|shape|invalid[_ -]?payload/) ||
+      /could not parse|parse error|invalid (json|payload|response)/.test(text)) return "parse"
+  if (inStageCode(/timeout|timed[_ -]?out|deadline/) || /timed? ?out|deadline exceeded/.test(text))
+    return "timeout"
+  if (status === 429 || inStageCode(/rate|throttl|too[_ -]?many/) || /rate.?limit|too many/.test(text))
+    return word("rate", true)
+  if (inStageCode(/discover|route|method|not[_ -]?found/) || status === 404)
+    return word("discovery", true)
+  if (status === 409) return word("hash", true)
+  if (inStageCode(/network|connection|dns|socket|offline/) ||
+      /network|econnreset|econnrefused|enotfound|fetch failed|offline/.test(text)) return "network"
+  if (inStageCode(/gateway|upstream/) || (status !== undefined && status >= 500))
+    return word("gateway", true)
+  if (status === 400) return "auth"
+  if (inStageCode(/plan|subscription|entitlement/)) return "plan"
+  if (status) return String(status)
+  // A short, plain reason word ("quota unknown" says nothing new).
+  const reason = safeUsageText(f.reason, 24).toLowerCase()
+  if (/^[a-z][a-z -]{1,15}$/.test(reason) && !/unknown|unavailable|failed|error/.test(reason))
+    return reason
+  return ""
+}
+
+/** The concrete next step for a failed quota, by failure kind. */
+export function usageNextStep(account: Account): string {
+  const short = usageErrorShort(account)
+  if (short === "auth")
+    return "Mở profile để đăng nhập lại rồi Rescan, sau đó Ctrl+U để thử lại."
+  if (short.endsWith("hash") || short.endsWith("discovery"))
+    return "Ctrl+U để force rediscover route/hash quota."
+  if (short === "parse")
+    return "Ctrl+U thử lại; nếu lặp lại, cập nhật app (stage/code đã ghi trong tui.log)."
+  if (short.endsWith("rate"))
+    return "Chờ một lát rồi Ctrl+U thử lại."
+  return "Ctrl+U để thử lại (force rediscover)."
 }
 
 /** Turn a raw backend/gateway error into one readable line with the
@@ -274,6 +436,7 @@ export function humanizeError(
   raw: string | null | undefined,
   context: "connection" | "usage" = "connection",
   code?: string | null, status?: number | null,
+  stage?: string | null, reason?: string | null,
 ): string {
   let text = (raw ?? "").trim()
   const original = text
@@ -297,10 +460,25 @@ export function humanizeError(
       ?? text.match(/\b(400|401|403|404|408|409|429|500|502|503|504)\b/)
     if (m) http = Number(m[1])
   }
-  const low = `${original} ${text} ${errCode}`.toLowerCase()
+  const stageLow = (stage ?? "").toLowerCase()
+  const reasonText = safeUsageText(reason, 140)
+  const low = `${original} ${text} ${errCode} ${stageLow} ${reasonText}`.toLowerCase()
   const usage = context === "usage"
   const relogin = "mở profile để đăng nhập lại rồi Rescan"
-  if (/no cookies|no login|not connected|signed[ _-]?out|unauthenticated|unauthorized|invalid.*(cookie|session|token)|session.*(expired|invalid)|login.*expired|auth/.test(low) || http === 401 || http === 403) {
+  // Stage/code are the bridge's own classification and outrank the
+  // free text: a hash/discovery failure (409) is fixed by Ctrl+U
+  // force-rediscovering, not by re-login, whatever the body said.
+  if (usage && http !== 401 && http !== 403 &&
+      (/hash/.test(stageLow) ||
+       /hash|stale[_ -]?action|action[_ -]?not[_ -]?found|discovery[_ -]?failed/.test(errCode.toLowerCase()) ||
+       http === 409 || http === 410)) {
+    return `Không đọc được usage: route/hash quota đã đổi${http ? ` (${http})` : ""} — Ctrl+U để force rediscover`
+  }
+  if (usage && (/parse|decode|schema/.test(stageLow) || /parse|decode/.test(errCode.toLowerCase()))) {
+    return "Không đọc được usage: dữ liệu quota không đọc được (parse) — Ctrl+U thử lại; nếu lặp lại, cập nhật app"
+  }
+  if (stageLow === "cookies" || /^missing_/.test(errCode.toLowerCase()) ||
+      /no cookies|no login|not connected|signed[ _-]?out|unauthenticated|unauthorized|invalid.*(cookie|session|token)|session.*(expired|invalid)|login.*expired|auth/.test(low) || http === 401 || http === 403) {
     return usage
       ? `Không đọc được usage: phiên đăng nhập hết hiệu lực — ${relogin}`
       : `Phiên đăng nhập hết hiệu lực${http ? ` (${http})` : ""} — ${relogin}`
@@ -315,6 +493,11 @@ export function humanizeError(
       ? "Không đọc được usage: bị giới hạn tần suất (429) — chờ một lát rồi Ctrl+U thử lại"
       : "Bị giới hạn tần suất (429) — chờ một lát, app sẽ tự thử lại"
   }
+  if (/timeout|timed[_ -]?out|deadline/.test(stageLow) || /timed? ?out|deadline exceeded/.test(low)) {
+    return usage
+      ? "Không đọc được usage: lỗi mạng/timeout — kiểm tra kết nối rồi Ctrl+U thử lại"
+      : "Lỗi mạng/timeout khi kết nối — kiểm tra mạng; app sẽ tự thử lại"
+  }
   if ((http && http >= 500) || /gateway|upstream|bad gateway|service unavailable/.test(low)) {
     return usage
       ? `Không đọc được usage: máy chủ/gateway lỗi${http ? ` (${http})` : ""} — Ctrl+U thử lại sau`
@@ -325,14 +508,14 @@ export function humanizeError(
       ? "Không đọc được usage: lỗi mạng/timeout — kiểm tra kết nối rồi Ctrl+U thử lại"
       : "Lỗi mạng/timeout khi kết nối — kiểm tra mạng; app sẽ tự thử lại"
   }
-  if (!text) {
+  if (!text && !reasonText) {
     return usage
       ? "Usage chưa khả dụng — Ctrl+U để thử lại, hoặc mở profile đăng nhập lại rồi Rescan"
       : `Không kết nối được — ${relogin}`
   }
-  // Short, human backend message: keep it, capped. Anything long or
-  // payload-shaped collapses to the generic line.
-  const clean = text.replace(/\s+/g, " ").trim()
+  // Short, human backend message: keep it, capped and redacted.
+  // Anything long or payload-shaped collapses to the generic line.
+  const clean = safeUsageText(text || reasonText, 200)
   if (clean.length <= 140 && !/[{}<>]/.test(clean)) {
     return usage ? `Không đọc được usage: ${clean}` : clean
   }
@@ -343,34 +526,67 @@ export function humanizeError(
 
 /** Human usage-error line for an account row ("" when none). */
 export function accountUsageError(account: Account): string {
-  if (!account.usage_error && !account.usage_error_code && !account.usage_error_status) return ""
-  return humanizeError(account.usage_error, "usage",
-    account.usage_error_code, account.usage_error_status)
+  if (!hasUsageError(account)) return ""
+  const f = usageErrorFields(account)
+  return humanizeError(f.error ?? f.reason, "usage", f.code, f.status, f.stage, f.reason)
 }
 
-/** Markdown body for the per-account usage detail overlay. */
+/** Markdown body for the per-account usage detail overlay. A known
+ *  plan/identity with an unknown quota is a settled fallback —
+ *  plan + "quota unavailable" + reason + next step — never
+ *  "loading"; a known (stale) number stays, with the failure noted
+ *  under it instead of replacing it. */
 export function usageDetail(account: Account): string {
   const u = account.usage
-  if (!u) {
-    return account.usage_error
-      ? `Usage is unavailable for **${account.label}** right now.\n\n${accountUsageError(account)}`
+  const failed = hasUsageError(account)
+  const identity = [account.identity_name ?? u?.identity_name,
+    account.login_email || account.identity_email || u?.identity_email]
+    .filter((x, i, xs) => x && xs.indexOf(x) === i).join(" · ")
+  if (!u && !failed) {
+    return identity
+      ? `**Identity:** ${identity}\n\nUsage for **${account.label}** hasn't loaded yet.`
       : `Usage for **${account.label}** hasn't loaded yet.`
   }
   const lines: string[] = []
-  if (u.plan) lines.push(`**Plan:** ${u.plan}${u.is_paid === false ? " (free)" : ""}`)
-  if (u.percent_used === null && u.quota_known !== false) lines.push("**Quota:** unlimited")
-  else if (u.percent_used === null || u.percent_used === undefined) lines.push("**Quota:** unknown (not loaded yet)")
-  else lines.push(`**Quota used:** ${Math.round(u.percent_used)}%${u.period_label ? ` (${u.period_label})` : ""}`)
-  if (u.quota_status) lines.push(`**Status:** ${u.quota_status}`)
-  if (u.resets_at) {
+  if (u?.plan) lines.push(`**Plan:** ${u.plan}${u.is_paid === false ? " (free)" : ""}`)
+  if (identity) lines.push(`**Identity:** ${identity}`)
+  const pct = accountUsagePercent(account)
+  if (pct === null) lines.push("**Quota:** unlimited")
+  else if (typeof pct === "number" && Number.isFinite(pct)) {
+    lines.push(`**Quota used:** ${Math.round(pct)}%${u?.period_label ? ` (${u.period_label})` : ""}` +
+      (failed ? " (stale — last known)" : ""))
+  } else if (failed || u?.quota_known === false) {
+    lines.push("**Quota:** unavailable")
+  } else {
+    lines.push("**Quota:** unknown (not loaded yet)")
+  }
+  if (u?.quota_status && u.quota_known !== false) lines.push(`**Status:** ${u.quota_status}`)
+  if (u?.resets_at && pct !== undefined) {
     const d = new Date(u.resets_at * 1000)
     lines.push(`**Resets:** ${dayLabel(u.resets_at * 1000)}, ${clock(u.resets_at * 1000)} (${d.toLocaleDateString()})`)
   }
-  if (u.extra_tokens_left_label) lines.push(`**Extra tokens:** ${u.extra_tokens_left_label}`)
-  else if (u.extra_tokens_balance !== null && u.extra_tokens_balance !== undefined) {
+  if (u?.extra_tokens_left_label) lines.push(`**Extra tokens:** ${u.extra_tokens_left_label}`)
+  else if (u?.extra_tokens_balance !== null && u?.extra_tokens_balance !== undefined) {
     lines.push(`**Extra tokens:** ${u.extra_tokens_balance.toLocaleString()}${u.extra_tokens_total ? ` of ${u.extra_tokens_total.toLocaleString()}` : ""} left`)
   }
-  if (account.usage_error) lines.push(`\n_Last refresh failed: ${accountUsageError(account)}_`)
+  if (failed) {
+    const f = usageErrorFields(account)
+    const meta = [
+      f.stage ? `stage=${safeUsageText(f.stage, 40)}` : "",
+      f.code ? `code=${safeUsageText(f.code, 60)}` : "",
+      f.status ? `status=${f.status}` : "",
+      ...safeDiagnostics(f.diagnostics),
+    ].filter(Boolean).join(" · ")
+    if (pct === undefined) {
+      lines.push(`**Reason:** ${accountUsageError(account)}`)
+      if (meta) lines.push(`**Diagnostics:** ${meta}`)
+      lines.push(`**Next step:** ${usageNextStep(account)}`)
+    } else {
+      lines.push(`_Last refresh failed: ${accountUsageError(account)}_`)
+      if (meta) lines.push(`**Diagnostics:** ${meta}`)
+      lines.push(`**Next step:** ${usageNextStep(account)}`)
+    }
+  }
   return lines.join("\n\n") || `No usage details for **${account.label}**.`
 }
 

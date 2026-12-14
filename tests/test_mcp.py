@@ -181,6 +181,29 @@ class DemoMcpTest(unittest.TestCase):
         self.assertEqual(by_id["personal"]["usage"]["percent_used"], 28)
         self.assertIsNone(by_id["work"]["usage"]["percent_used"])
 
+    def test_usage_quota_unknown_is_not_unlimited(self):
+        sup = mock.Mock()
+
+        def dispatch(method, params=None):
+            if method == "accounts":
+                return {"accounts": [{"id": "re", "label": "RE game"}],
+                        "active_account_id": "re"}
+            return {"account_id": "re", "label": "RE game",
+                    "usage": {"plan": "Muse Free", "percent_used": None,
+                              "quota_known": False},
+                    "error": "quota unknown in usage response",
+                    "error_code": "quota_unknown", "error_status": 200,
+                    "error_stage": "quota", "error_reason": "retry",
+                    "diagnostics": {"has_hatch_sess": True}}
+
+        sup.dispatch.side_effect = dispatch
+        result = call(mcp.McpServer(sup), "muse_usage")
+        row = result["structuredContent"]["usage"][0]
+        self.assertEqual(row["error_code"], "quota_unknown")
+        self.assertEqual(row["error_stage"], "quota")
+        self.assertIn("quota unavailable", result["content"][0]["text"])
+        self.assertNotIn("unlimited", result["content"][0]["text"])
+
     def test_sync_chrome_refuses_demo(self):
         result = call(self.server, "muse_sync_chrome", {"dry_run": True})
         self.assertTrue(result["isError"])

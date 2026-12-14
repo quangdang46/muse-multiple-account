@@ -172,7 +172,9 @@ TOOLS = [
           destructive=True),
     _tool("muse_usage", "Usage quota",
           "Plan usage/quota for one account, or every account when "
-          "omitted: percent used (null = unlimited), plan and reset time.",
+          "omitted: percent used (null = unlimited only when "
+          "quota_known is true), plan, reset time, and safe error "
+          "diagnostics when quota is unavailable.",
           {"account": _ACCOUNT}, read_only=True),
     _tool("muse_board", "Orchestrator board",
           "The orchestrator board, the source of truth for "
@@ -730,7 +732,12 @@ class McpServer:
             row = self.sup.dispatch("account_usage",
                                     {"account_id": acct["id"]})
             return {"account_id": acct["id"], "label": acct.get("label"),
-                    "usage": row.get("usage"), "error": row.get("error")}
+                    "usage": row.get("usage"), "error": row.get("error"),
+                    "error_code": row.get("error_code"),
+                    "error_status": row.get("error_status"),
+                    "error_stage": row.get("error_stage"),
+                    "error_reason": row.get("error_reason"),
+                    "diagnostics": row.get("diagnostics")}
 
         with ThreadPoolExecutor(max_workers=min(8, len(accounts) or 1)) as ex:
             rows = list(ex.map(fetch, accounts))
@@ -738,10 +745,20 @@ class McpServer:
         for r in rows:
             usage = r.get("usage") or {}
             percent = usage.get("percent_used")
-            lines.append(f"{r['label']}: "
-                         + (f"{percent}% used" if percent is not None
-                            else "unlimited" if usage else
-                            f"error: {r.get('error')}"))
+            if percent is not None:
+                detail = f"{percent}% used"
+            elif usage and usage.get("quota_known") is not False \
+                    and not r.get("error"):
+                detail = "unlimited"
+            elif usage:
+                plan = usage.get("plan")
+                detail = (f"{plan} · quota unavailable" if plan
+                          else "quota unavailable")
+                if r.get("error_code"):
+                    detail += f" ({r['error_code']})"
+            else:
+                detail = f"error: {r.get('error')}"
+            lines.append(f"{r['label']}: {detail}")
         return {"usage": rows}, "\n".join(lines) or "No accounts."
 
     def _t_board(self, args):

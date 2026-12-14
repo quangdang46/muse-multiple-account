@@ -113,10 +113,22 @@ python -m muse_cli.bridge  (muse_cli/bridge.py)  ── owns the Gateway
   quota, activity and reset longest. It costs no transcript height.
   Clicking a known quota opens the usage detail. Quota refreshes every
   5 minutes and shortly after a turn finishes (throttled per account,
-  failures retry with backoff and log to `~/.config/muse-cli/tui.log`);
-  a failed refresh keeps the last number, marked `stale`, and an unknown
-  quota shows `quota ! Ctrl+U` — `Ctrl+U` (or clicking that segment)
-  force-retries the refresh at once, clearing the backoff.
+  failures retry with backoff and log stage/code/status/reason to
+  `~/.config/muse-cli/tui.log`); a failed refresh keeps the last
+  number, marked `stale`, and an unknown quota shows the short real
+  reason when the bridge classified it — `quota ! 409 hash · Ctrl+U`,
+  `quota ! auth · Ctrl+U`, `quota ! parse · Ctrl+U`,
+  `quota ! timeout · Ctrl+U` — shortening to bare `quota !` when
+  narrow. A known plan with an unknown quota is a settled fallback
+  (plan segment plus the failure, detail/overview read
+  "plan · quota unavailable" with reason and next step), never
+  endless loading. `Ctrl+U` (clicking that segment, or the palette's
+  **Retry quota refresh**) force-retries at once with
+  `force_rediscover: true`, bypassing backoff and throttle; regular
+  refreshes never force, and a repeated same-code failure backs off
+  far longer (30 s, then 2m/4m/8m, capped 15m) with log lines only
+  at repeat milestones, so a stuck route/hash neither spams the log
+  nor toasts in a loop.
 - Pending approvals open the picker automatically — after a refresh, so
   the backend re-judges auto-approve before anything is presented for a
   manual decision. A bar above the message box shows the first pending
@@ -523,7 +535,7 @@ because every account's main chat is `session_id: null`.
 | `account_remove` | `{"account_id", "purge"?}` | `{"accounts", "active_account_id"}`; stops that account's runtime and unregisters it (`purge` also deletes its files). Removing the focused account moves focus to the first remaining one. Refuses only removing the last remaining account (the default account can be removed while others remain). Demo accounts are removed in memory |
 | `account_rename` | `{"account_id", "label"}` | `{"accounts", "active_account_id"}`; renames in the registry and live runtime (demo: in memory) |
 | `account_auto_approve` | `{"account_id", "policy": "off"\|"safe"\|"all"}` | sets that account's opt-in approval automation (registry `auto_approve`, default off) and applies it to waiting cards. safe = read-only-looking cards; all = everything except the never-list (money, delete, send/post, credentials/permissions, destructive shell), which always asks. Auto-decisions use `allow_once` only (never a persistent scope), emit `auto_approved` + a log toast, and are kept in the backend's approval history. `{global: true, policy}` (or `scope: "global"`, or no `account_id`) sets the global default unset and newly imported accounts inherit, applying live to accounts without their own policy — an explicit per-account off is never overridden by the default alone; `{account_id, policy: "default"}` clears one account back to inheriting. Account rows carry the effective `auto_approve`, the account's own `auto_approve_set` (null = unset), `auto_approve_source` (`account` \| `global_default`) and `auto_approve_default`; accounts/connect/board payloads may also carry the default at top level (the TUI reads `auto_approve_default` / `auto_approve_global` / `global_auto_approve` defensively). `/auto-approve <policy> --all-accounts` (or `global <policy>`) in the TUI sends `{global: true, all_accounts: true, scope: "global", policy}`, sets the default and brings every current account to that policy, so it really means no account still asks; on an older bridge without the global form it falls back to the per-account `account_auto_approve` loop |
-| `account_usage` | `{"account_id"?}` | `{"account_id", "label", "usage": Usage\|null, "error": str\|null}`; plan usage/quota for that account (see PROTOCOL.md), cached 5 minutes per account. Never raises: failures come back in `error`. Account rows also carry `usage_percent` when a fresh cached value exists (null = unlimited or not checked yet); rows never fetch |
+| `account_usage` | `{"account_id"?, "force_rediscover"?}` | `{"account_id", "label", "usage": Usage\|null, "error": str\|null, "error_code"?, "error_status"?, "error_stage"?, "error_reason"?, "diagnostics"?}`; plan usage/quota for that account (see PROTOCOL.md), cached 5 minutes per account. Never raises: failures come back in `error` with the structured `error_*` fields and safe flat `diagnostics` (the TUI re-filters credential-shaped keys/values before logging or showing them), and `usage` may still accompany the error when the plan is known but quota is not (`quota_known: false` — shown as plan + quota unavailable, not loading). `force_rediscover: true` is sent only by an explicit retry (Ctrl+U, clicking a failed quota, palette) and asks the bridge to re-discover the quota route/hash instead of reusing its cached discovery; regular refreshes omit it. Account rows also carry `usage_percent` when a fresh cached value exists (null = unlimited or not checked yet); rows never fetch |
 | `login_profiles` | `{"account_id"?}` | `{"profiles": [{"browser", "browser_label"?, "profile", "profile_name"?, "login_state"?, "error"?, "logged_in"?, "account_id"?, "account_label"?, "account_alias"?, "identity_name"?, "identity_email"?, "expires"?}]}`; browser profiles for the `/login` picker (no cookie values, nothing decrypted). `profile` is the profile directory ("Profile 3") and `profile_name` the name shown in the browser ("Trading Age"); `login_state` is `signed_in`/`signed_out`/`unknown` (`logged_in`, aliases `has_login`/`signed_in`, mirrors it) and `error` says why an unreadable profile cannot be used. The `account_*` fields name the matching account and `identity_name`/`identity_email` whose login it is, when known; the TUI tolerates rows without any of them |
 | `login` | `{"account_id"?, "browser"?, "profile"?}` | `{"ok": bool, "log": str, "accounts", "active_account_id"}`; runs `auth export` for that account with its output captured, reconnects on success. `browser`/`profile` pick the exact browser profile holding this account's login (from `login_profiles`); omitted keeps the auto newest-login choice, which for a second account usually lands on the first account and is refused as a duplicate. `browser: "dedicated"` opens a browser window on the account's own profile (`accounts/<id>/browser-profile`, kept and reused) and waits up to 10 minutes for sign-in at muse.ai there, then exports — the picker's first row |
 | `login_profile_import` | `{"browser", "profile", "id"?}` | `{"ok", "accounts"?, "active_account_id"?, "account"?}`; import the signed-in profile as an account (the `/login` picker's Enter on a signed-in row) |

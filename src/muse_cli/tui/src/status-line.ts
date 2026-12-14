@@ -1,5 +1,5 @@
 import { accountActivity, accountStatusCompact, accountStatusLabel, isWorkingKind, pendingApprovals, spinnerFrame } from "./account-status"
-import { accountUsagePercent, meterBar, truncate, width } from "./format"
+import { accountUsagePercent, hasUsageError, meterBar, truncate, usageErrorShort, width } from "./format"
 import { accountAutoApprove, type AutoApprovePolicy } from "./auto-approve"
 import { accountAlias } from "./mentions"
 import type { Account, OrchestratorBoard } from "./protocol"
@@ -14,6 +14,9 @@ import type { Account, OrchestratorBoard } from "./protocol"
 export type StatusSegment = {
   key: string
   text: string
+  /** Intermediate form (quota error keeps its reason, drops the
+   *  Ctrl+U hint) tried before `short`. */
+  mid?: string
   /** Compact form used before the segment is dropped entirely. */
   short?: string
   level: "ok" | "warn" | "crit" | "muted" | "stale" | "accent"
@@ -28,7 +31,7 @@ export type StatusSegment = {
 export const USAGE_STALE_MS = 10 * 60_000
 
 export function usageStale(account: Account, now = Date.now()): boolean {
-  if (account.usage_error) return true
+  if (hasUsageError(account)) return true
   if (!account.usage) return false
   const checked = account.usage.checked_at
   if (!checked) return false
@@ -63,16 +66,25 @@ function quotaSegment(account: Account, now: number): StatusSegment {
   }
   if (pct === undefined || !Number.isFinite(pct)) {
     // Loading and failed are different states: a failure names the
-    // retry key instead of spinning at "…" forever.
-    return account.usage_error
-      ? {
-          key: "quota", text: "quota ! Ctrl+U", short: "quota !",
-          level: "warn", priority: 100, quotaState: "error",
-        }
-      : {
-          key: "quota", text: "quota …", short: "quota …",
-          level: "muted", priority: 100, quotaState: "loading",
-        }
+    // short real reason (when the bridge classified it) and the
+    // retry key instead of spinning at "…" forever. A known plan
+    // with quota_known false is failed/unavailable, not loading —
+    // the plan segment beside it carries the fallback. Fitting
+    // shortens to bare "quota !" before dropping anything core.
+    if (hasUsageError(account)) {
+      const reason = usageErrorShort(account)
+      return {
+        key: "quota",
+        text: reason ? `quota ! ${reason} · Ctrl+U` : "quota ! Ctrl+U",
+        ...(reason ? { mid: `quota ! ${reason}` } : {}),
+        short: "quota !",
+        level: "warn", priority: 100, quotaState: "error",
+      }
+    }
+    return {
+      key: "quota", text: "quota …", short: "quota …",
+      level: "muted", priority: 100, quotaState: "loading",
+    }
   }
   const level = stale ? "stale" : pct >= 95 ? "crit" : pct >= 80 ? "warn" : "ok"
   return {
@@ -176,21 +188,28 @@ const SEP = " · "
  *  Display order is kept; a lone remaining segment hard-truncates. */
 export function fitStatusSegments(segs: StatusSegment[], budget: number): StatusSegment[] {
   if (budget <= 0) return []
-  type Item = { seg: StatusSegment; full: string; shortened: boolean }
-  let list: Item[] = segs.map((seg) => ({ seg: { ...seg }, full: seg.text, shortened: false }))
+  type Item = { seg: StatusSegment; full: string; stage: number }
+  let list: Item[] = segs.map((seg) => ({ seg: { ...seg }, full: seg.text, stage: 0 }))
   const total = (items: Item[]) =>
     items.reduce((n, i) => n + width(i.seg.text), 0) + SEP.length * Math.max(0, items.length - 1)
   if (total(list) <= budget) return list.map((i) => i.seg)
 
   const core = (i: Item) => i.seg.key === "quota" || i.seg.key === "activity" || i.seg.key === "reset"
+  // Forms in shrink order: full -> mid -> short. Each pass takes
+  // the lowest-priority segment that can still shrink one step, so
+  // quota sheds its Ctrl+U hint (mid, reason kept) before the
+  // reason itself (short: bare "quota !").
+  const forms = (i: Item) => [i.full, i.seg.mid, i.seg.short]
+    .filter((x): x is string => !!x)
   const shorten = (items: Item[]) => {
-    for (const item of [...items].sort((a, b) => a.seg.priority - b.seg.priority)) {
-      if (total(list) <= budget) break
-      const short = item.seg.short
-      if (short && width(short) < width(item.seg.text)) {
-        item.seg = { ...item.seg, text: short }
-        item.shortened = true
-      }
+    while (total(list) > budget) {
+      const cand = [...items]
+        .filter((i) => list.includes(i) && i.stage < forms(i).length - 1 &&
+          width(forms(i)[i.stage + 1]!) < width(i.seg.text))
+        .sort((a, b) => a.seg.priority - b.seg.priority)[0]
+      if (!cand) break
+      cand.stage++
+      cand.seg = { ...cand.seg, text: forms(cand)[cand.stage]! }
     }
   }
   const dropLowest = (items: Item[]) => {
@@ -210,13 +229,14 @@ export function fitStatusSegments(segs: StatusSegment[], budget: number): Status
   // any of them drops; dropping goes reset, activity, quota last.
   shorten(list.filter(core))
   while (list.length > 1 && total(list) > budget) dropLowest(list)
-  // Dropping may have freed enough room for a fuller core segment.
+  // Dropping may have freed enough room for a fuller core segment:
+  // restore highest priority first, full form before mid.
   for (const item of [...list].sort((a, b) => b.seg.priority - a.seg.priority)) {
-    if (!item.shortened) continue
-    const restored = total(list) - width(item.seg.text) + width(item.full)
-    if (restored <= budget) {
-      item.seg = { ...item.seg, text: item.full }
-      item.shortened = false
+    while (item.stage > 0) {
+      const fuller = forms(item)[item.stage - 1]!
+      if (total(list) - width(item.seg.text) + width(fuller) > budget) break
+      item.stage--
+      item.seg = { ...item.seg, text: fuller }
     }
   }
   if (total(list) > budget && list.length === 1) {

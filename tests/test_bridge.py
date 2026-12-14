@@ -1318,16 +1318,80 @@ class AccountStatusTest(unittest.TestCase):
     def test_account_usage_quota_unknown_is_error_and_logged(self):
         b, gw, clock, events = make()
         log = io.StringIO()
-        with patch.object(bridge, "load_cookies", return_value="sid=secret"), \
+        fallback = {"quota_known": False, "percent_used": None,
+                    "plan": "Muse Free"}
+        with patch.object(bridge, "load_cookies",
+                          return_value="hatch_sess=secret; datr=d"), \
                 patch.object(bridge.usage_store, "fetch_account_usage",
-                             return_value={"quota_known": False,
-                                           "percent_used": None}), \
+                             return_value=fallback), \
+                patch("sys.stderr", log):
+            row = b.dispatch("account_usage", {})
+        # Plan fallback stays in usage alongside the error fields;
+        # percent null + quota_known false is not unlimited.
+        self.assertEqual(row["usage"], fallback)
+        self.assertIn("quota unknown", row["error"])
+        self.assertEqual(row["error_code"], "quota_unknown")
+        self.assertEqual(row["error_stage"], "quota")
+        self.assertEqual(row["error_status"], 200)
+        self.assertTrue(row["error_reason"])
+        self.assertEqual(row["diagnostics"]["cookie_names"],
+                         ["hatch_sess", "datr"])
+        self.assertTrue(row["diagnostics"]["has_hatch_sess"])
+        self.assertIn("account_usage failed for default", log.getvalue())
+        self.assertIn("code=quota_unknown", log.getvalue())
+        self.assertIn("stage=quota", log.getvalue())
+        self.assertNotIn("secret", log.getvalue())
+        self.assertNotIn("secret", json.dumps(row))
+
+    def test_account_usage_force_rediscover_param(self):
+        b, gw, clock, events = make()
+        seen = []
+
+        def fake_fetch(account_id, cookies, config_dir, **kw):
+            seen.append(kw)
+            return {"quota_known": True, "percent_used": 28,
+                    "plan": "Muse Free"}
+
+        with patch.object(bridge, "load_cookies",
+                          return_value="hatch_sess=secret"), \
+                patch.object(bridge.usage_store, "fetch_account_usage",
+                             fake_fetch):
+            row = b.dispatch("account_usage",
+                             {"force_rediscover": True})
+            row2 = b.dispatch("account_usage", {"force": True})
+            row3 = b.dispatch("account_usage", {})
+        self.assertEqual(seen, [{"force_rediscover": True},
+                                {"force_rediscover": True},
+                                {"force_rediscover": False}])
+        for r in (row, row2, row3):
+            self.assertIsNone(r["error"])
+            self.assertIsNone(r["error_code"])
+            self.assertEqual(r["usage"]["percent_used"], 28)
+        self.assertTrue(row["diagnostics"]["force_rediscover"])
+        self.assertNotIn("secret", json.dumps(row))
+
+    def test_account_usage_auth_diagnostics(self):
+        b, gw, clock, events = make()
+        log = io.StringIO()
+        error = bridge.usage_store.UsageAuthError(
+            "Muse API unauthorized", code="http_unauthorized",
+            stage="http", status=401,
+            detail="login refused by the usage action (HTTP 401)",
+            diagnostics=bridge.usage_store.basic_diagnostics(
+                "hatch_sess=secret"))
+        with patch.object(bridge, "load_cookies",
+                          return_value="hatch_sess=secret"), \
+                patch.object(bridge.usage_store, "fetch_account_usage",
+                             side_effect=error), \
                 patch("sys.stderr", log):
             row = b.dispatch("account_usage", {})
         self.assertIsNone(row["usage"])
-        self.assertIn("quota unknown", row["error"])
-        self.assertIn("account_usage failed for default", log.getvalue())
-        self.assertNotIn("secret", log.getvalue())
+        self.assertEqual(row["error_code"], "http_unauthorized")
+        self.assertEqual(row["error_stage"], "http")
+        self.assertEqual(row["error_status"], 401)
+        self.assertIn("sign in again", row["error_reason"])
+        self.assertIn("status=401", log.getvalue())
+        self.assertNotIn("secret", log.getvalue() + json.dumps(row))
 
 
 class SwitchCacheTest(unittest.TestCase):
