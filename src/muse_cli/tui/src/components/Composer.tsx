@@ -4,7 +4,9 @@ import { forwardRef, useEffect, useImperativeHandle, useMemo, useRef, useState }
 import { useApp, useS, useTick } from "../context"
 import { imagePathFromPaste } from "../attach"
 import { bytes, quotePreview, truncate } from "../format"
+import { applyMention, mentionCandidates, mentionMatches, mentionToken, type Mention } from "../mentions"
 import { slashSuggestions } from "../slash-complete"
+import { MentionMenu } from "./MentionMenu"
 import { base64ToBytes, detectImageProtocol } from "../terminal-image"
 import { theme } from "../theme"
 
@@ -38,6 +40,8 @@ export const Composer = forwardRef<ComposerHandle, { focused: boolean; width: nu
   // Keyed by account in App, so this instance only ever holds one account's draft.
   const accountId = useS((s) => s.activeAccountId)
   const accounts = useS((s) => s.accounts)
+  const board = useS((s) => s.orchestrator.data)
+  const approvals = useS((s) => s.approvals)
   const messages = useS((s) => s.messages)
   const awaiting = useS((s) => s.awaiting)
   const dictation = useS((s) => s.dictation)
@@ -50,6 +54,7 @@ export const Composer = forwardRef<ComposerHandle, { focused: boolean; width: nu
   const quoted = useMemo(() => (quote ? quotePreview(messages.find((m) => m.id === quote.id)) : ""), [quote, messages])
   const ta = useRef<TextareaRenderable>(null)
   const [text, setText] = useState("")
+  const [cursor, setCursor] = useState(0)
   const [lines, setLines] = useState(1)
   const [pick, setPick] = useState(0)
   const [dismissed, setDismissed] = useState<string | null>(null)
@@ -64,6 +69,22 @@ export const Composer = forwardRef<ComposerHandle, { focused: boolean; width: nu
   const selected = Math.min(pick, Math.max(0, matches.length - 1))
   const menuOpen = props.focused && dismissed !== text && matches.length > 0 &&
     !(matches.length === 1 && matches[0]!.label === text)
+  // @mention menu, same as the orchestrator composer: typing @ anywhere
+  // offers accounts (plus goals/tasks/needs-you when the board is
+  // loaded); picking inserts the alias. It wins over the slash menu.
+  const token = mentionToken(text, cursor)
+  const candidates = useMemo(() => {
+    const covered = new Set(approvals.map((a) => a.id))
+    const inbox = (board?.inbox ?? []).filter((i) =>
+      !i.resolved_at && !(i.approval_id && covered.has(i.approval_id)))
+    return mentionCandidates(accounts, board, approvals, inbox)
+  }, [accounts, board, approvals])
+  const mentionList = useMemo(
+    () => (token ? mentionMatches(candidates, token.query).slice(0, 8) : []),
+    [candidates, token?.query]) // eslint-disable-line react-hooks/exhaustive-deps
+  const mentionSel = Math.min(pick, Math.max(0, mentionList.length - 1))
+  const mentionOpen = props.focused && !!token && dismissed !== text && mentionList.length > 0 &&
+    !(mentionList.length === 1 && mentionList[0]!.alias === token.query.toLowerCase())
   const start = Math.max(0, Math.min(selected - 4, matches.length - 8))
   const ready = !!text.trim() || attachments.length > 0
   const busy = dictation === "starting" || dictation === "stopping"
@@ -97,7 +118,7 @@ export const Composer = forwardRef<ComposerHandle, { focused: boolean; width: nu
       return !ta.current?.plainText
     },
     menuOpen() {
-      return menuOpen
+      return menuOpen || mentionOpen
     },
   }))
 
@@ -105,6 +126,7 @@ export const Composer = forwardRef<ComposerHandle, { focused: boolean; width: nu
     const t = ta.current
     if (!t) return
     setText(t.plainText)
+    setCursor(t.editBuffer.cellOffsetToStringIndex(t.cursorOffset))
     const drafts = store.get().composerDrafts
     if (drafts[accountId] !== t.plainText) store.set({ composerDrafts: { ...drafts, [accountId]: t.plainText } })
     // virtualLineCount stops at the visible height; the total counts wrapped lines too.
@@ -134,11 +156,18 @@ export const Composer = forwardRef<ComposerHandle, { focused: boolean; width: nu
     return () => clearTimeout(id)
   }, [width])
 
-  function setValue(v: string) {
+  function pickMention(m: Mention) {
+    if (!token) return
+    const next = applyMention(text, token, m.alias)
+    setValue(next.text, next.cursor)
+  }
+
+  function setValue(v: string, at?: number) {
     const t = ta.current
     if (!t) return
     t.setText(v)
-    t.gotoBufferEnd()
+    if (at == null) t.gotoBufferEnd()
+    else t.cursorOffset = t.editBuffer.stringIndexToCellOffset(at)
     sync()
     // Wrapped line counts are only right after the next layout pass.
     setTimeout(sync, 16)
@@ -148,6 +177,7 @@ export const Composer = forwardRef<ComposerHandle, { focused: boolean; width: nu
     const t = ta.current
     if (!t) return
     let value = t.plainText
+    if (mentionOpen) return pickMention(mentionList[mentionSel]!)
     if (menuOpen) {
       const c = matches[selected]!
       // Enter fills a suggestion that still needs more input; only a
@@ -175,26 +205,28 @@ export const Composer = forwardRef<ComposerHandle, { focused: boolean; width: nu
       return
     }
     // Esc closes the suggestion menu for this exact text; typing reopens it.
-    if (key.name === "escape" && menuOpen) {
+    if (key.name === "escape" && (menuOpen || mentionOpen)) {
       setDismissed(text)
       key.preventDefault()
       return
     }
     // Esc with no quote/menu unstages the last pasted image.
-    if (key.name === "escape" && !menuOpen && attachments.length) {
+    if (key.name === "escape" && !menuOpen && !mentionOpen && attachments.length) {
       ctl.removeAttachment(attachments[attachments.length - 1]!.id)
       key.preventDefault()
       return
     }
-    if (menuOpen) {
+    if (menuOpen || mentionOpen) {
+      const n = mentionOpen ? mentionList.length : matches.length
       if (key.name === "up" || (key.ctrl && key.name === "p")) {
-        setPick((p) => (Math.min(p, matches.length - 1) - 1 + matches.length) % matches.length)
+        setPick((p) => (Math.min(p, n - 1) - 1 + n) % n)
         key.preventDefault()
       } else if (key.name === "down" || (key.ctrl && key.name === "n")) {
-        setPick((p) => (Math.min(p, matches.length - 1) + 1) % matches.length)
+        setPick((p) => (Math.min(p, n - 1) + 1) % n)
         key.preventDefault()
       } else if (key.name === "tab") {
-        setValue(matches[selected]!.insert)
+        if (mentionOpen) pickMention(mentionList[mentionSel]!)
+        else setValue(matches[selected]!.insert)
         key.preventDefault()
       }
       return
@@ -256,7 +288,12 @@ export const Composer = forwardRef<ComposerHandle, { focused: boolean; width: nu
           </box>
         </box>
       ) : null}
-      {menuOpen ? (
+      {mentionOpen ? (
+        <MentionMenu list={mentionList} selected={mentionSel} width={width}
+          footer="↑↓ choose · Tab/Enter/click tag · Esc close"
+          onPick={pickMention} />
+      ) : null}
+      {menuOpen && !mentionOpen ? (
         <box
           flexDirection="column"
           marginBottom={1}
@@ -317,6 +354,7 @@ export const Composer = forwardRef<ComposerHandle, { focused: boolean; width: nu
             keyBindings={KEYS}
             onSubmit={submit}
             onContentChange={sync}
+            onCursorChange={sync}
             onPaste={(event: any) => {
               const pasted = new TextDecoder().decode(event.bytes ?? new Uint8Array())
               const path = imagePathFromPaste(pasted)
