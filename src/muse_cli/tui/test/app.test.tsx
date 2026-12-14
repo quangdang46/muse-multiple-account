@@ -95,9 +95,13 @@ describe("App", () => {
     expect(f).toContain("Personal")
     expect(f).toContain("Work")
     // One line per account: the plan/reset text no longer takes a
-    // subline in the docked sidebar (the badge stays; the overview
-    // card and the wide picker still spell the plan out).
-    expect(f).not.toContain("Plus")
+    // subline in the docked sidebar. It lives in the status line
+    // under the composer instead, with the quota bar and reset.
+    const side = f.split("\n").map((l) => l.slice(0, 39)).join("\n")
+    expect(side).not.toContain("Plus")
+    expect(f).toContain("28%")
+    expect(f).toMatch(/reset 2d 23h/)
+    expect(f).toContain("● idle")
   })
 
   test("sidebar accounts are one icon line each; header fleet is icon counts", async () => {

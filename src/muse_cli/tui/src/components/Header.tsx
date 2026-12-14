@@ -1,7 +1,7 @@
 import { TextAttributes } from "@opentui/core"
 import { accountActivity, accountsStatusSummaryCompact } from "../account-status"
 import { useApp, useS, useTick } from "../context"
-import { usageBadge, usageLevel, width } from "../format"
+import { width } from "../format"
 import { VIEWS } from "../store"
 import { theme } from "../theme"
 import { GradientText } from "./common"
@@ -25,10 +25,8 @@ export function Header(props: { width: number; divider: boolean }) {
   const connLabel = { online: "online", connecting: "connecting", offline: "offline", auth_needed: "sign in" }[conn]
   const connColor = { online: theme.green, connecting: theme.yellow, offline: theme.red, auth_needed: theme.yellow }[conn]
   const labels = props.width >= 74 + connLabel.length + (unread > 0 ? 6 : 0) + (demo ? 5 : 0)
-  const usage = usageBadge(account?.usage)
-  const level = usageLevel(account?.usage)
-  const usageColor = level === "crit" ? theme.red : level === "warn" ? theme.yellow : theme.textMuted
-  const showUsage = !!usage && props.width >= 96
+  // Quota lives in the status line under the composer now; the
+  // header keeps only identity, views and fleet attention.
   // Fleet status in short icon form ("⠋2 · ⚠1"); quiet fleets and
   // narrow headers show nothing. It replaces the other-accounts badge
   // until there is room for both. The frame is static here — the
@@ -46,11 +44,6 @@ export function Header(props: { width: number; divider: boolean }) {
         {accounts.length > 1 && account && !minimal ? (
           <box onMouseDown={() => ctl.store.set({ sidebarPeek: true, focus: "sidebar" })}>
             <text fg={theme.link} selectable={false}>{` · ${account.label}`}</text>
-          </box>
-        ) : null}
-        {showUsage && account ? (
-          <box onMouseDown={() => void ctl.showUsage(account.id)}>
-            <text fg={usageColor} selectable={false}>{` · ${usage}`}</text>
           </box>
         ) : null}
       </box>

@@ -17,7 +17,7 @@ export type AccountUsage = {
   extra_tokens_total?: number | null
   extra_tokens_balance?: number | null
   extra_tokens_left_label?: string | null
-  checked_at?: number | null
+  checked_at?: number | string | null
 }
 
 /** What one account's agent is doing right now (bridge-derived). */

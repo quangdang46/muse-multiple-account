@@ -290,7 +290,10 @@ export function usageDetail(account: Account): string {
 
 /** Quota percent from either the usage object or the flat row field. */
 export function accountUsagePercent(account: Account): number | null | undefined {
-  return account.usage?.percent_used ?? account.usage_percent
+  // percent_used null means unlimited — `??` would erase that into
+  // the flat field, so presence wins over nullishness here.
+  if (account.usage && account.usage.percent_used !== undefined) return account.usage.percent_used
+  return account.usage_percent
 }
 
 /** Status pill for an account card: label + severity for coloring. */

@@ -15,6 +15,7 @@ import { LoginPicker } from "./components/LoginPicker"
 import { Orchestrator, orchDetailEnter, orchDetailRows, orchEnter, orchHints, orchRegions, orchRows } from "./components/Orchestrator"
 import { MAIL_SPLIT, PANEL_HINTS, Panel, feedDetail, feedMeta, goalDetail, ideaDetail, panelItems, runDetail, taskName } from "./components/Panels"
 import { SIDEBAR_WIDTH, Sidebar } from "./components/Sidebar"
+import { StatusLine } from "./components/StatusLine"
 import { Splash } from "./components/Splash"
 import { Transcript } from "./components/Transcript"
 
@@ -38,12 +39,19 @@ function StatusBar(props: { width: number; inlineSend: boolean; aligned: boolean
     ? view === "orchestrator" ? orchHints(store.get()) : PANEL_HINTS[view] : null
   const tiny = props.width < (showSend ? 72 : 54)
   const compactBar = props.width < 80 || props.aligned
+  // The quota status strip lives in this footer row, directly under
+  // the composer, so it costs no transcript height. It gets the
+  // space the key hints do not need; hints yield first when narrow.
+  const showStatus = view === "chat" || view === "orchestrator"
+  const statusReserve = tiny ? 30 : props.aligned ? 38 : props.width >= 150 ? 62 : 60
+  const statusBudget = showStatus ? Math.max(0, props.width - statusReserve) : 0
   return (
     <box height={compactBar ? 1 : 2} flexDirection="row" alignItems="center" backgroundColor={theme.bg} paddingX={2} border={compactBar ? [] : ["top"]} borderColor={compactBar ? undefined : theme.divider} flexShrink={0} gap={tiny ? 1 : 2}>
-      {showSend ? awaiting ? <text fg={theme.link}>Replying…</text> : <Kbd k="↵" label="Send" dim /> : null}
-      {composing && props.width >= 60 ? <Kbd k="/" label="Commands" dim /> : null}
-      {composing && props.width >= (props.aligned ? 85 : 96) ? <Kbd k="Shift+↵" label="New line" dim /> : null}
-      {composing && props.width >= 60 ? <Kbd k="Ctrl+R" label="Quote" dim /> : null}
+      {showStatus ? <StatusLine budget={statusBudget} /> : null}
+      {showSend && props.width >= 110 ? awaiting ? <text fg={theme.link}>Replying…</text> : <Kbd k="↵" label="Send" dim /> : null}
+      {composing && props.width >= 132 ? <Kbd k="/" label="Commands" dim /> : null}
+      {composing && props.width >= 150 ? <Kbd k="Shift+↵" label="New line" dim /> : null}
+      {composing && props.width >= 132 ? <Kbd k="Ctrl+R" label="Quote" dim /> : null}
       {panel && props.width >= 80 ? <Kbd k="↑↓" label="Move" dim /> : null}
       {panel && props.width >= (view === "files" ? 38 : 56) ? (props.width >= 110 ? panel : panel.slice(0, 2)).map(([key, label]) => <Kbd key={key} k={key} label={label} dim />) : null}
       {panel && focus === "list" && !store.get().orchForm && props.width >= 70 ? <Kbd k="r" label="Refresh" dim /> : null}
@@ -62,9 +70,9 @@ function StatusBar(props: { width: number; inlineSend: boolean; aligned: boolean
         </box>
       ) : null}
       {approvals ? <Kbd k="F2" label={tiny ? "" : plural(approvals, "approval")} dim /> : null}
-      <Kbd k="Ctrl+K" label={tiny || (panel && props.width < 70) ? "Palette" : "Command palette"} dim />
-      {props.width >= SIDEBAR_MIN ? <Kbd k="Tab" label={focus === "sidebar" ? "Back" : view === "orchestrator" ? "Region" : "Chats"} dim /> : null}
-      <Kbd k="F1" label={tiny ? "" : "Help"} dim />
+      <Kbd k="Ctrl+K" label={tiny || (panel && props.width < 70) || (showStatus && props.width < 150) ? "Palette" : "Command palette"} dim />
+      {props.width >= SIDEBAR_MIN && !(showStatus && props.width < 130) ? <Kbd k="Tab" label={focus === "sidebar" ? "Back" : view === "orchestrator" ? "Region" : "Chats"} dim /> : null}
+      <Kbd k="F1" label={tiny || (showStatus && props.width < 130) ? "" : "Help"} dim />
     </box>
   )
 }

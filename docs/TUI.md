@@ -96,6 +96,18 @@ python -m muse_cli.bridge  (muse_cli/bridge.py)  ── owns the Gateway
   its own route. If echo cancellation cannot start, the call uses the regular
   devices and logs the setup error to `~/.config/muse-cli/tui.log`. Linux
   without `arecord` and `aplay` uses PortAudio (`libportaudio2`).
+- The status line in the footer row directly under the composer tracks
+  the focused account (the orchestrator account in the Orchestrator tab):
+  label + `@alias`, a quota bar with percent used (green, yellow from
+  80%, red from 95%, `∞ unlimited`), realtime working/idle/approval
+  state, time until the quota resets, plan, other accounts' unread and
+  approvals, and the auto-approve policy `aa:off|safe|all`. It shares
+  the one footer line with the key hints — narrow terminals drop plan,
+  policy and reset first, keeping quota and working state — and costs no
+  transcript height. Clicking the quota opens the usage detail. Quota
+  refreshes every 5 minutes and shortly after a turn finishes
+  (throttled per account); a failed refresh keeps the last number,
+  marked `stale`.
 - Pending approvals open the picker automatically. A bar above the message
   box shows the first pending action and the number of requests when more
   than one is waiting. The picker shows the session ID when supplied, the
