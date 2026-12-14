@@ -1696,7 +1696,7 @@ class Backend:
         # runtime queue (it needs no gateway); duplicates coalesce
         # onto one in-flight fetch instead of stampeding.
         self._usage_lock = threading.Lock()
-        self._usage_inflight = None   # (done Event, box) while fetching
+        self._usage_inflight = None   # (done, box, force) while fetching
         self.approvals_rows = []
         self.approval_failures = 0
         # Effective policy plus where it came from: the account's own
@@ -3343,33 +3343,52 @@ class Backend:
         owner runs m_account_usage (demo/fake overrides included);
         concurrent duplicates wait for and share its row. A later
         sequential call fetches again (the usage cache, not this
-        coalescing, is what makes repeats cheap).
+        coalescing, is what makes repeats cheap). A force_rediscover
+        request never shares a normal in-flight fetch (that would
+        defeat Ctrl+U): it waits for it, then runs its own.
         """
+        force = bool(isinstance(p, dict)
+                     and (p.get("force_rediscover") or p.get("force")))
         # Backends built before this field existed (tests/demo
         # subclasses bypassing __init__) still coalesce.
         lock = getattr(self, "_usage_lock", None)
         if lock is None:
             lock = self._usage_lock = threading.Lock()
             self._usage_inflight = None
-        with lock:
-            inflight = getattr(self, "_usage_inflight", None)
-            if inflight is not None:
-                done, box = inflight
-                owner = False
-            else:
-                done, box = threading.Event(), {}
-                self._usage_inflight = (done, box)
-                owner = True
-        if not owner:
+        while True:
+            with lock:
+                inflight = getattr(self, "_usage_inflight", None)
+                if inflight is not None:
+                    done, box, inflight_force = inflight
+                    owner = False
+                else:
+                    done, box = threading.Event(), {}
+                    self._usage_inflight = (done, box, force)
+                    owner = True
+            if owner:
+                break
             done.wait()
+            if force and not inflight_force:
+                continue  # run the forced fetch ourselves now
             if "error" in box:
                 raise box["error"]
             result = box["result"]
             if isinstance(result, dict):
+                diagnostics = result.get("diagnostics")
                 result = {**result,
                           "usage": dict(result["usage"])
                           if isinstance(result.get("usage"), dict)
-                          else result.get("usage")}
+                          else result.get("usage"),
+                          "diagnostics": (
+                              {**diagnostics,
+                               "attempts": [dict(a) for a in
+                                            diagnostics.get("attempts")
+                                            or []],
+                               "cookie_names": list(
+                                   diagnostics.get("cookie_names")
+                                   or [])}
+                              if isinstance(diagnostics, dict)
+                              else diagnostics)}
             return result
         try:
             result = self.m_account_usage(p)
@@ -3387,44 +3406,89 @@ class Backend:
 
     def m_account_usage(self, p):
         # Never raises: the app shows the error next to the account
-        # instead, and retries it. Failures also land concisely on
-        # stderr (tui.log) with the reason; never cookie values.
+        # instead, and retries it. Contract (success and failure):
+        # {account_id, label, usage, error, error_code, error_status,
+        # error_stage, error_reason, diagnostics, connection}. On
+        # quota-unknown the mapped plan/identity stays in `usage`
+        # (quota_known=false, percent_used=null is NOT unlimited)
+        # alongside the error fields. Diagnostics carry cookie names
+        # only, never values, and an 8-char action-id prefix, never
+        # the full hash. Params: {account_id?, force_rediscover? |
+        # force?} — force bypasses the usage cache and the cached
+        # action hash and rediscovers the action id first (Ctrl+U).
+        # Failures also land on stderr (tui.log) with the failing
+        # step; never cookie values.
+        force = bool(isinstance(p, dict)
+                     and (p.get("force_rediscover") or p.get("force")))
+        state = self.state[0] if self.state else "connecting"
         row = {"account_id": self.account_id, "label": self.account_label,
-               "usage": None, "error": None}
+               "usage": None, "error": None, "error_code": None,
+               "error_status": None, "error_stage": None,
+               "error_reason": None, "diagnostics": None,
+               "connection": state}
+        cookies = None
         try:
-            cookies = load_cookies(self.config()["cookies_file"])
+            try:
+                cookies = load_cookies(self.config()["cookies_file"])
+            except OSError as e:
+                raise usage_store.cookies_error(
+                    f"no cookies at {self.config()['cookies_file']}; "
+                    "sign in again and rescan/import the account",
+                    code="missing_cookies", force_rediscover=force) from e
+            except AuthError as e:
+                raise usage_store.cookies_error(
+                    _clean_error(e) or "saved login could not be read",
+                    code="cookies_unreadable",
+                    force_rediscover=force) from e
             usage = usage_store.fetch_account_usage(
-                self.account_id, cookies, cli.CONFIG_DIR)
+                self.account_id, cookies, cli.CONFIG_DIR,
+                force_rediscover=force)
             if isinstance(usage, dict) and usage.get("quota_known") is False:
-                # A payload with no quota state is not a successful
-                # "unknown" (and is not cached): surface it as an
-                # error so the app shows error+retry instead of a
-                # stuck quota badge.
-                raise usage_store.UsageUnavailable(
-                    "quota unknown in usage response")
-            row["usage"] = usage
+                # Defensive: fetch raises quota_unknown itself, but a
+                # returned quota-unknown dict (fake/demo) is still an
+                # error — with the plan fallback kept in `usage`.
+                fallback, diag = usage_store.pop_diagnostics(
+                    usage, cookies, force)
+                raise usage_store.quota_unknown_error(
+                    fallback, cookies=cookies, force_rediscover=force,
+                    diagnostics=diag)
+            row["usage"], row["diagnostics"] = \
+                usage_store.pop_diagnostics(usage, cookies, force)
         except Exception as e:
-            row["error"] = _clean_error(e) or type(e).__name__
+            fields = usage_store.error_fields(
+                e, cookies=cookies, force_rediscover=force)
+            row["usage"] = fields.pop("usage")
+            row.update(fields)
             # Why usage is unavailable, in the same terms as the
             # connection state, so the row does not just say
             # "unavailable" while the account is offline/auth-needed.
-            state = self.state[0] if self.state else "connecting"
+            # The precise step stays in error_code/stage/status and
+            # diagnostics; error_reason is the human next step.
             detail = self.state[1] if self.state else None
-            if isinstance(e, AuthError) or state == "auth_needed":
+            authish = isinstance(e, AuthError) or row["error_code"] in (
+                "missing_hatch_sess", "missing_cookies",
+                "cookies_unreadable", "auth_refused",
+                "payload_auth_refused", "http_unauthorized",
+                "http_forbidden")
+            if authish or state == "auth_needed":
                 row["error_reason"] = (
-                    "login refused; sign in again in the account's "
-                    "Chrome profile, then rescan/import it")
-            elif state == "offline":
+                    f"{row['error_reason']}; sign in again in the "
+                    "account's Chrome profile, then rescan/import it")
+            elif state == "offline" and row["error_code"] in (
+                    "network_error", "timeout", "http_server_error",
+                    "usage_unavailable"):
                 row["error_reason"] = (
                     f"account is offline ({detail or row['error']}); "
                     "usage returns once it reconnects — rescan/import "
                     "its Chrome profile if it stays offline")
-            else:
-                row["error_reason"] = row["error"]
             row["connection"] = state
             try:
                 print(f"muse-cli bridge: account_usage failed for "
-                      f"{self.account_id}: {row['error']}",
+                      f"{self.account_id}: {row['error']} "
+                      f"code={row['error_code']} "
+                      f"stage={row['error_stage']} "
+                      f"status={row['error_status']} "
+                      f"diagnostics={json.dumps(row['diagnostics'], sort_keys=True)}",
                       file=sys.stderr, flush=True)
             except Exception:
                 pass
@@ -4330,17 +4394,28 @@ class Supervisor:
                 if isinstance(e, KeyboardInterrupt):
                     raise
                 # m_account_usage itself never raises; this keeps the
-                # never-raises contract for demo/fake overrides too.
-                error = str(e) or type(e).__name__
+                # never-raises contract (and the error fields) for
+                # demo/fake overrides too.
+                force = bool(params.get("force_rediscover")
+                             or params.get("force"))
+                fields = usage_store.error_fields(
+                    e, force_rediscover=force)
                 try:
                     print(f"muse-cli bridge: account_usage failed for "
-                          f"{account_id}: {error}",
+                          f"{account_id}: {fields['error']} "
+                          f"code={fields['error_code']} "
+                          f"stage={fields['error_stage']} "
+                          f"status={fields['error_status']} "
+                          f"diagnostics={json.dumps(fields['diagnostics'], sort_keys=True)}",
                           file=sys.stderr, flush=True)
                 except Exception:
                     pass
                 result = {"account_id": account_id,
                           "label": backend.account_label,
-                          "usage": None, "error": error}
+                          "usage": fields.pop("usage"), **fields,
+                          "connection": (backend.state[0]
+                                         if backend.state
+                                         else "connecting")}
             return result, []
         audio_start = method in ("dictation_start", "voice_call_start")
         if audio_start:

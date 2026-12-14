@@ -6,7 +6,10 @@ import {
 } from "./auto-approve"
 import { Bridge, BridgeError } from "./bridge"
 import { readClipboardImage } from "./clipboard"
-import { accountUsageError, accountUsagePercent, sortTasks, usageDetail } from "./format"
+import {
+  accountUsageError, accountUsagePercent, hasUsageError, safeDiagnostics,
+  safeUsageText, sortTasks, usageDetail,
+} from "./format"
 import {
   accountAlias, accountLoginProfile, loginProfileView, mentionCandidates, parseAliasArg, parseGoalArg,
   parseNeedsReply, type Mention,
@@ -149,6 +152,16 @@ function reconcilePendingDetailed(pending: Pending[], messages: Message[],
   return { pending: out, matchedSeqs }
 }
 
+/** Retry delay after the nth consecutive quota failure with the
+ *  same signature (code/status/stage): 30 s once, then a same-code
+ *  repeat backs off hard (2m, 4m, 8m, capped 15m) instead of
+ *  re-hammering a route/hash that will keep failing the same way.
+ *  A different signature restarts at 30 s; Ctrl+U always forces. */
+export function usageBackoffMs(streak: number): number {
+  if (streak <= 1) return 30_000
+  return Math.min(120_000 * 2 ** (streak - 2), 900_000)
+}
+
 export class Controller {
   private toastId = 1
   private unsubs: (() => void)[] = []
@@ -168,6 +181,17 @@ export class Controller {
    *  replaces (and loses) an earlier retry. */
   private usageRefreshDue = new Map<string, number>()
   private usageFailures = new Map<string, number>()
+  /** Signature (code|status|stage|reason) of each account's current
+   *  failure streak, and when its backoff ends: a repeat of the same
+   *  failure logs less and retries later; regular refreshes inside
+   *  the backoff window are skipped, Ctrl+U bypasses it. */
+  private usageFailureKey = new Map<string, string>()
+  private usageBackoffUntil = new Map<string, number>()
+  /** In-flight account_usage per account, plus a queued force
+   *  retry: Ctrl+U during a regular refresh must not lose its
+   *  force_rediscover — it runs right after the pending one. */
+  private usageInFlight = new Map<string, Promise<void>>()
+  private usageForceQueued = new Map<string, Promise<void>>()
   /** Minimum gap between account_usage attempts per account. Tests shrink it. */
   usageMinIntervalMs = 20_000
   /** account_usage deadline: the bridge's own total budget for the
@@ -238,6 +262,17 @@ export class Controller {
       accounts: accounts.map((a) => {
         const old = s.accounts.find((x) => x.id === a.id)
         const merged: Account = { ...old, ...a, active: a.id === (activeId ?? s.activeAccountId) }
+        // Quota diagnostics may ride on the account row under the
+        // account_usage names (error_stage/error_reason/diagnostics):
+        // mirror them into usage_error_* so every reader sees one
+        // shape. Omitted fields keep the last account_usage word
+        // via the merge above; an explicit usage_error_* wins.
+        if (a.error_stage !== undefined && a.usage_error_stage === undefined)
+          merged.usage_error_stage = a.error_stage
+        if (a.error_reason !== undefined && a.usage_error_reason === undefined)
+          merged.usage_error_reason = a.error_reason
+        if (a.diagnostics !== undefined && a.usage_error_diagnostics === undefined)
+          merged.usage_error_diagnostics = a.diagnostics
         // A row snapshot computed before the last account_status event
         // must not turn the spinner back off (or on): status_seq only
         // rises, so an older row keeps the event's status fields.
@@ -752,77 +787,181 @@ export class Controller {
   }
 
   /** Fetch plan quota for every account in parallel and merge it into the
-   *  account rows. Usage is best-effort: failures land in usage_error for
-   *  the detail view, never a toast, and never clear a known badge. */
-  async refreshUsage(accountIds?: string[]) {
+   *  account rows. Usage is best-effort: failures land in the
+   *  usage_error_* fields for the status line/detail, never a toast,
+   *  and never clear a known badge (a plan-only quota_known:false
+   *  payload keeps the last known number, marked stale). Regular
+   *  refreshes omit force_rediscover and respect failure backoff;
+   *  only an explicit retry (retryUsage) forces rediscovery. */
+  async refreshUsage(accountIds?: string[], opts?: { forceRediscover?: boolean }) {
+    const force = !!opts?.forceRediscover
     const ids = (accountIds ?? this.s.accounts.map((a) => a.id))
       .filter((id) => id && !this.usagePending.has(id))
-    await Promise.all(ids.map(async (id) => {
-      this.usagePending.add(id)
-      this.usageAttemptAt.set(id, Date.now())
-      try {
-        const res = await this.bridge.request("account_usage", { account_id: id }, this.usageTimeoutMs)
-        // A payload without usage state (quota_known false) is a
-        // failure even when the bridge sent no error string: record
-        // a short reason so the status line shows "quota ! Ctrl+U"
-        // instead of loading forever.
-        const reason = res.error ??
-          (res.usage?.quota_known === false ? "quota unknown"
-            : !res.usage ? "usage unavailable" : null)
-        this.patchAccount(id, res.usage
-          ? { usage: res.usage, usage_error: reason }
-          : { usage_error: reason })
-        if (reason) {
-          // console.error lands in tui.log (stderr is redirected).
-          console.error(`[usage] account ${id} quota refresh failed: ${reason}`)
-          // Unknown/failed quota retries with backoff instead of
-          // sitting at "quota !" until the 5m tick.
-          const fails = (this.usageFailures.get(id) ?? 0) + 1
-          this.usageFailures.set(id, fails)
-          this.scheduleUsageRefresh(id, Math.min(30_000 * 2 ** (fails - 1), 240_000))
-        } else {
-          this.usageFailures.delete(id)
-        }
-      } catch (e) {
-        const reason = errText(e)
-        console.error(`[usage] account ${id} quota refresh failed: ${reason}`)
-        this.patchAccount(id, { usage_error: reason })
-        const fails = (this.usageFailures.get(id) ?? 0) + 1
-        this.usageFailures.set(id, fails)
-        this.scheduleUsageRefresh(id, Math.min(30_000 * 2 ** (fails - 1), 240_000))
-      } finally {
-        this.usagePending.delete(id)
-      }
+      // Inside a failure backoff a regular refresh (5m tick, switch,
+      // overview, post-turn) is spam against a known-bad route:
+      // skip it; the armed retry timer fires when backoff ends.
+      .filter((id) => force || (this.usageBackoffUntil.get(id) ?? 0) <= Date.now())
+    await Promise.all(ids.map((id) => {
+      const run = this.refreshUsageOne(id, force)
+      this.usageInFlight.set(id, run)
+      return run
     }))
   }
 
-  /** Force an immediate quota refresh for one account (Ctrl+U, or
-   *  clicking a loading/failed quota segment): clears any pending
-   *  retry timer and failure backoff first. A refresh already in
-   *  flight is reported instead of doubled. */
+  private async refreshUsageOne(id: string, force: boolean) {
+    this.usagePending.add(id)
+    this.usageAttemptAt.set(id, Date.now())
+    this.usageBackoffUntil.delete(id)
+    try {
+      const res = await this.bridge.request("account_usage",
+        force ? { account_id: id, force_rediscover: true } : { account_id: id },
+        this.usageTimeoutMs)
+      // Structured error detail may ride on the result row or
+      // nested in usage; usage itself may accompany the error
+      // (plan known, quota unknown).
+      const code = res.error_code ?? res.usage?.error_code ?? null
+      const status = res.error_status ?? res.usage?.error_status ?? null
+      const stage = res.error_stage ?? res.usage?.error_stage ?? null
+      const errReason = res.error_reason ?? res.usage?.error_reason ?? null
+      const diagnostics = res.diagnostics ?? res.usage?.diagnostics ?? null
+      // A payload without usage state (quota_known false) is a
+      // failure even when the bridge sent no error string: record
+      // a short reason so the status line shows the failure
+      // instead of loading forever.
+      const reason = res.error ?? res.usage?.error ?? errReason ??
+        (res.usage?.quota_known === false ? "quota unknown"
+          : !res.usage ? "usage unavailable" : null)
+      const errorPatch: Partial<Account> = reason
+        ? { usage_error: reason, usage_error_code: code,
+            usage_error_status: status, usage_error_stage: stage,
+            usage_error_reason: errReason,
+            usage_error_diagnostics: diagnostics }
+        : { usage_error: null, usage_error_code: null,
+            usage_error_status: null, usage_error_stage: null,
+            usage_error_reason: null, usage_error_diagnostics: null }
+      // Keep a known number when the new payload cannot replace
+      // it (quota_known false / no percent): take the fresh plan
+      // identity, keep percent/reset/checked_at as stale truth.
+      const old = this.accountRow(id)?.usage
+      const oldKnown = !!old && old.quota_known !== false &&
+        old.percent_used !== undefined
+      const newKnown = !!res.usage && res.usage.quota_known !== false &&
+        res.usage.percent_used !== undefined
+      const usage = res.usage && oldKnown && !newKnown
+        ? { ...old,
+            ...(res.usage.plan ? { plan: res.usage.plan } : {}),
+            ...(res.usage.plan_code ? { plan_code: res.usage.plan_code } : {}),
+            ...(res.usage.is_paid !== undefined ? { is_paid: res.usage.is_paid } : {}),
+            ...(res.usage.state ? { state: res.usage.state } : {}) }
+        : res.usage
+      this.patchAccount(id, usage
+        ? { usage, ...errorPatch }
+        : errorPatch)
+      if (reason) {
+        this.noteUsageFailure(id, { reason, code, status, stage,
+          errReason, diagnostics })
+      } else {
+        this.usageFailures.delete(id)
+        this.usageFailureKey.delete(id)
+        this.usageBackoffUntil.delete(id)
+      }
+    } catch (e) {
+      const reason = errText(e)
+      const code = e instanceof BridgeError ? e.code ?? null : null
+      const status = e instanceof BridgeError ? e.status ?? null : null
+      const stage = e instanceof BridgeError
+        ? (e.kind === "timeout" ? "timeout" : e.kind === "auth" ? "auth" : e.kind)
+        : null
+      this.patchAccount(id, {
+        usage_error: reason, usage_error_code: code,
+        usage_error_status: status, usage_error_stage: stage,
+        usage_error_reason: null, usage_error_diagnostics: null,
+      })
+      this.noteUsageFailure(id, { reason, code, status, stage,
+        errReason: null, diagnostics: null })
+    } finally {
+      this.usagePending.delete(id)
+      this.usageInFlight.delete(id)
+    }
+  }
+
+  /** Record one quota failure: log stage/code/status/reason (safe,
+   *  one line) to tui.log and arm the retry backoff. The same
+   *  signature repeating logs only at streak milestones and backs
+   *  off far longer (usageBackoffMs); never toasts. */
+  private noteUsageFailure(id: string, f: {
+    reason: string; code: string | null; status: number | null
+    stage: string | null; errReason: string | null
+    diagnostics: Account["usage_error_diagnostics"]
+  }) {
+    const key = [f.code ?? "", f.status ?? "", f.stage ?? "",
+      safeUsageText(f.errReason ?? f.reason, 80)].join("|")
+    const streak = this.usageFailureKey.get(id) === key
+      ? (this.usageFailures.get(id) ?? 0) + 1 : 1
+    this.usageFailureKey.set(id, key)
+    this.usageFailures.set(id, streak)
+    if (streak === 1 || streak === 3 || streak === 5 || streak % 10 === 0) {
+      // console.error lands in tui.log (stderr is redirected).
+      const diag = safeDiagnostics(f.diagnostics)
+      console.error(`[usage] account ${id} quota refresh failed:` +
+        ` stage=${safeUsageText(f.stage, 40) || "-"} code=${safeUsageText(f.code, 60) || "-"}` +
+        ` status=${f.status ?? "-"} reason=${safeUsageText(f.errReason ?? f.reason, 160)}` +
+        (diag.length ? ` diagnostics=${diag.join(" ")}` : "") +
+        (streak > 1 ? ` (repeat ${streak})` : ""))
+    }
+    const delay = usageBackoffMs(streak)
+    this.usageBackoffUntil.set(id, Date.now() + delay)
+    this.scheduleUsageRefresh(id, delay)
+  }
+
+  /** Force an immediate quota refresh for one account (Ctrl+U,
+   *  clicking a loading/failed quota segment, palette retry):
+   *  clears any pending retry timer, failure backoff and throttle,
+   *  and sends force_rediscover so the bridge re-discovers the
+   *  quota route/hash. A refresh already in flight queues the
+   *  force retry behind it instead of doubling or dropping it. */
   async retryUsage(accountId?: string) {
     const id = accountId ?? this.s.activeAccountId
     if (!id) return
     if (this.usagePending.has(id)) {
-      console.error(`[usage] account ${id} quota retry skipped: refresh already pending`)
-      this.toast("Quota refresh already running")
-      return
+      // A regular refresh in flight must not swallow the force:
+      // queue one force_rediscover retry right behind it.
+      const queued = this.usageForceQueued.get(id)
+      if (queued) return queued
+      console.error(`[usage] account ${id} quota retry queued: refresh already pending`)
+      this.toast("Quota refresh already running — force retry queued")
+      const run = (async () => {
+        try { await this.usageInFlight.get(id) } catch { /* outcome already recorded */ }
+        this.usageForceQueued.delete(id)
+        await this.retryUsage(id)
+      })()
+      this.usageForceQueued.set(id, run)
+      return run
     }
     const timer = this.usageRefreshTimers.get(id)
     if (timer) clearTimeout(timer)
     this.usageRefreshTimers.delete(id)
     this.usageRefreshDue.delete(id)
     this.usageFailures.delete(id)
+    this.usageFailureKey.delete(id)
+    this.usageBackoffUntil.delete(id)
     this.usageAttemptAt.delete(id)
     // Unknown quota reads as loading while the retry runs; a known
-    // (stale) number stays until the retry replaces it.
+    // (stale) number and a known plan stay until the retry lands.
+    // quota_known false keeps the error segment (not loading), so
+    // only clear the error fields when there is no plan fallback.
     const account = this.s.accounts.find((a) => a.id === id)
-    if (account && accountUsagePercent(account) === undefined) {
-      this.patchAccount(id, { usage_error: null })
+    if (account && accountUsagePercent(account) === undefined &&
+        account.usage?.quota_known !== false) {
+      this.patchAccount(id, {
+        usage_error: null, usage_error_code: null,
+        usage_error_status: null, usage_error_stage: null,
+        usage_error_reason: null, usage_error_diagnostics: null,
+      })
     }
-    await this.refreshUsage([id])
+    await this.refreshUsage([id], { forceRediscover: true })
     const after = this.s.accounts.find((a) => a.id === id)
-    if (after?.usage_error) this.toast(accountUsageError(after), "error")
+    if (after && hasUsageError(after)) this.toast(accountUsageError(after), "error")
     else this.toast("Quota updated", "success")
   }
 
@@ -832,7 +971,11 @@ export class Controller {
   scheduleUsageRefresh(accountId: string, delayMs = 2_000) {
     if (!accountId) return
     const since = Date.now() - (this.usageAttemptAt.get(accountId) ?? 0)
-    const wait = Math.max(delayMs, this.usageMinIntervalMs - since)
+    // A failure backoff is a floor: a post-turn schedule must not
+    // pull a same-code retry earlier than its backoff (Ctrl+U is
+    // the only bypass, and it does not come through here).
+    const backoffWait = (this.usageBackoffUntil.get(accountId) ?? 0) - Date.now()
+    const wait = Math.max(delayMs, this.usageMinIntervalMs - since, backoffWait)
     const due = Date.now() + wait
     // An already-pending earlier retry wins: replacing it with a
     // later one (e.g. a post-turn schedule landing over a failure
@@ -880,7 +1023,7 @@ export class Controller {
     this.setOverlay({
       kind: "detail",
       title: `${account.label} usage`,
-      subtitle: account.usage?.plan ?? undefined,
+      subtitle: account.usage?.plan ?? account.identity_name ?? undefined,
       body: usageDetail(account),
     })
   }
@@ -2957,6 +3100,8 @@ export class Controller {
     for (const t of this.usageRefreshTimers.values()) clearTimeout(t)
     this.usageRefreshTimers.clear()
     this.usageRefreshDue.clear()
+    this.usageBackoffUntil.clear()
+    this.usageFailureKey.clear()
     for (const u of this.unsubs) u()
   }
 }

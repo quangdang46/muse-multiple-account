@@ -4,10 +4,20 @@ Ported from muse-ai-connector's bridge/usage.mjs: POST the Next.js server
 action `fetchSubscriptionAction` to https://muse.ai/ with the account's
 cookies and parse the RSC (text/x-component) reply. The action id is a
 content hash that rotates when the web bundle changes, so a stale id (409,
-or a 200 we cannot parse) falls back to the built-in id and then to
-discovery: scan the page's JS chunks for the createServerReference call
-that names fetchSubscriptionAction, and remember the id that worked in
-<config>/cache/usage-action.json.
+400, or a 200 we cannot parse / with no quota state) falls back to the
+built-in id and then to discovery: scan the page's JS chunks for the
+createServerReference call that names fetchSubscriptionAction, and
+remember the id that worked in <config>/cache/usage-action.json.
+
+Failures raise UsageUnavailable (UsageAuthError for a refused/missing
+login) carrying safe diagnostics: a stable `code`, the `stage` that
+failed (cookies/http/discovery/parse/quota), the HTTP `status` when one
+exists, a short `detail`, and a `diagnostics` dict with cookie *names*
+(never values), the action-id source and an 8-char prefix (never the
+full hash), whether the cached hash was invalidated, and how much
+discovery scanned. A quota-unknown payload raises with the mapped
+plan/identity fallback on `.usage`, so callers can show the plan next
+to the error instead of dropping it.
 """
 import json
 import os
@@ -16,6 +26,7 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
+from urllib.parse import quote, urljoin, urlsplit
 
 from .gateway import AuthError
 
@@ -45,8 +56,173 @@ _discovery_lock = threading.Lock()
 _inflight_discovery = None  # (done Event, box dict) while a scan runs
 
 
+# -- safe diagnostics -------------------------------------------------------
+
+def _cookie_pairs(cookies):
+    pairs = []
+    for part in str(cookies or "").split(";"):
+        part = part.strip()
+        if not part or "=" not in part:
+            continue
+        name, value = part.split("=", 1)
+        name = name.strip()
+        if re.fullmatch(r"[!#$%&'*+\-.^_`|~0-9A-Za-z]+", name):
+            pairs.append((name, value.strip()))
+    return pairs
+
+
+def cookie_diagnostics(cookies):
+    """Cookie names/count/has_hatch_sess only; never a value."""
+    pairs = _cookie_pairs(cookies)
+    names = []
+    for name, _value in pairs:
+        if name not in names:
+            names.append(name)
+    return {"cookie_names": names, "cookie_count": len(pairs),
+            "has_hatch_sess": any(name == "hatch_sess" and value
+                                  for name, value in pairs)}
+
+
+def _scrub(text, cookies=None):
+    out = str(text or "")
+    for _name, value in _cookie_pairs(cookies):
+        if len(value) >= 3:
+            out = out.replace(value, "[redacted]")
+    return re.sub(r"\s+", " ", out).strip()[:300]
+
+
+def _new_diagnostics(cookies=None, force_rediscover=False):
+    diag = cookie_diagnostics(cookies)
+    diag.update({
+        "force_rediscover": bool(force_rediscover),
+        "action_source": None,       # cache | builtin | discovery
+        "action_id_prefix": None,    # first 8 chars, never the full hash
+        "cache_invalidated": False,
+        "discovery_attempted": False,
+        "chunks_scanned": 0,
+        "script_count": 0,
+        "discovery_status": None,
+        "discovery_code": None,
+        "attempts": [],
+    })
+    return diag
+
+
+def basic_diagnostics(cookies=None, force_rediscover=False):
+    """Diagnostics for a success row (no fetch detail to report)."""
+    return _new_diagnostics(cookies, force_rediscover)
+
+
+def pop_diagnostics(usage, cookies=None, force_rediscover=False):
+    """(usage copy without diagnostics, diagnostics dict).
+
+    fetch_account_usage attaches real fetch diagnostics to a
+    successful usage dict; bridge/CLI lift them to the row so the
+    usage object itself stays the plain plan/quota shape.
+    """
+    if not isinstance(usage, dict):
+        return usage, basic_diagnostics(cookies, force_rediscover)
+    usage = dict(usage)
+    diag = usage.pop("diagnostics", None)
+    if not isinstance(diag, dict):
+        diag = basic_diagnostics(cookies, force_rediscover)
+    return usage, diag
+
+
+def _snapshot(diag):
+    if not isinstance(diag, dict):
+        return _new_diagnostics()
+    out = dict(diag)
+    out["cookie_names"] = list(diag.get("cookie_names") or [])
+    out["attempts"] = [dict(a) for a in diag.get("attempts") or []]
+    for key in ("payload_keys", "subscription_keys", "usage_keys"):
+        if isinstance(diag.get(key), list):
+            out[key] = list(diag[key])
+    return out
+
+
+def _action_prefix(action_id):
+    return str(action_id)[:8] if action_id else None
+
+
 class UsageUnavailable(RuntimeError):
-    pass
+    """Usage could not be read; carries safe, structured diagnostics."""
+
+    def __init__(self, message, code="usage_unavailable", stage="quota",
+                 status=None, detail=None, diagnostics=None, usage=None):
+        super().__init__(message)
+        self.code = code
+        self.stage = stage
+        self.status = status
+        self.detail = detail or str(message)
+        self.diagnostics = _snapshot(diagnostics) if diagnostics else None
+        # Mapped plan/identity fallback when a payload arrived but its
+        # quota state did not (or a later attempt failed fatally).
+        self.usage = usage
+
+
+class UsageAuthError(UsageUnavailable, AuthError):
+    """The saved login is missing hatch_sess or was refused (401/403)."""
+
+
+def error_fields(error, cookies=None, force_rediscover=False):
+    """Bridge/CLI row fields for a usage failure; safe to serialize.
+
+    Returns error/error_code/error_status/error_stage/error_reason/
+    diagnostics plus `usage` (the plan fallback, or None). Cookie
+    values are scrubbed from every string; diagnostics carry names only.
+    """
+    diag = _new_diagnostics(cookies, force_rediscover)
+    if isinstance(getattr(error, "diagnostics", None), dict):
+        diag.update(_snapshot(error.diagnostics))
+        if cookies is not None:
+            diag.update(cookie_diagnostics(cookies))
+        if force_rediscover:
+            diag["force_rediscover"] = True
+    code = getattr(error, "code", None)
+    stage = getattr(error, "stage", None)
+    status = getattr(error, "status", None)
+    detail = getattr(error, "detail", None)
+    if not isinstance(error, UsageUnavailable):
+        if isinstance(error, AuthError):
+            code, stage = code or "auth_refused", stage or "http"
+            detail = detail or "login refused by muse.ai"
+        else:
+            code = code or "usage_unavailable"
+            stage = stage or "quota"
+            detail = detail or type(error).__name__
+    usage = getattr(error, "usage", None)
+    return {
+        "error": _scrub(str(error) or type(error).__name__, cookies),
+        "error_code": code,
+        "error_status": status if isinstance(status, int) else None,
+        "error_stage": stage,
+        "error_reason": _scrub(detail or str(error), cookies),
+        "diagnostics": diag,
+        "usage": dict(usage) if isinstance(usage, dict) else None,
+    }
+
+
+def quota_unknown_error(usage, cookies=None, force_rediscover=False,
+                        diagnostics=None):
+    """The quota-unknown error for a returned quota_known=False dict."""
+    diag = diagnostics or _new_diagnostics(cookies, force_rediscover)
+    return UsageUnavailable(
+        "quota unknown in usage response", code="quota_unknown",
+        stage="quota", status=200,
+        detail="subscription payload carried no percent and no explicit "
+               "unlimited state",
+        diagnostics=diag, usage=usage)
+
+
+def cookies_error(message, code="missing_cookies", cookies=None,
+                  force_rediscover=False):
+    """A stage=cookies auth error (missing/unreadable saved login)."""
+    return UsageAuthError(
+        message, code=code, stage="cookies", status=None,
+        detail="saved login could not be read; sign in again and "
+               "rescan/import the account",
+        diagnostics=_new_diagnostics(cookies, force_rediscover))
 
 
 def _default_http(method, url, headers, body, timeout):
@@ -81,7 +257,8 @@ def _action_id_path(config_dir):
     return os.path.join(config_dir, "cache", "usage-action.json")
 
 
-def _current_action_id(config_dir):
+def _cached_action_id(config_dir):
+    """Remembered/file action id, or None (no built-in fallback)."""
     global _remembered_action_id
     if _remembered_action_id:
         return _remembered_action_id
@@ -92,8 +269,12 @@ def _current_action_id(config_dir):
                 and saved["actionId"]:
             _remembered_action_id = saved["actionId"]
     except (OSError, ValueError):
-        pass  # unreadable cache; fall back to the known id
-    return _remembered_action_id or DEFAULT_ACTION_ID
+        pass  # unreadable cache; caller falls back to the built-in id
+    return _remembered_action_id
+
+
+def _current_action_id(config_dir):
+    return _cached_action_id(config_dir) or DEFAULT_ACTION_ID
 
 
 def _remember_action_id(config_dir, action_id):
@@ -111,16 +292,34 @@ def _remember_action_id(config_dir, action_id):
 
 
 def _forget_action_id(config_dir, action_id):
+    """Drop one cached id (memory + file); True when something went."""
     global _remembered_action_id
+    forgotten = False
     if _remembered_action_id == action_id:
         _remembered_action_id = None
+        forgotten = True
     try:
         with open(_action_id_path(config_dir)) as fh:
             saved = json.load(fh)
         if isinstance(saved, dict) and saved.get("actionId") == action_id:
             os.unlink(_action_id_path(config_dir))
+            forgotten = True
     except (OSError, ValueError):
         pass  # best effort
+    return forgotten
+
+
+def _invalidate_action_cache(config_dir):
+    """Drop the remembered/file action id whatever it holds (force)."""
+    global _remembered_action_id
+    existed = _remembered_action_id is not None
+    _remembered_action_id = None
+    try:
+        os.unlink(_action_id_path(config_dir))
+        existed = True
+    except OSError:
+        pass
+    return existed
 
 
 def _headers(cookies, action_id=None):
@@ -143,92 +342,614 @@ def _headers(cookies, action_id=None):
     return headers
 
 
-def parse_action_result(text):
-    """The subscription payload out of an RSC reply, or None."""
-    for line in str(text).split("\n"):
-        match = re.match(r"^\d+:(.*)$", line.strip())
-        if not match:
+# -- payload parsing / mapping ----------------------------------------------
+# The server action's shape drifts with the web bundle: wrappers
+# (data/result/...), renamed fields (percent_used, resets_at, ...), and
+# quota nested under usage/quota/limits objects all show up. Map them
+# all, but never invent "unlimited": percent null is unlimited only
+# with an explicit UNLIMITED state/status/flag.
+
+_WRAPPER_KEYS = ("data", "result", "payload", "response", "value",
+                 "body", "item", "subscriptionData", "billingData")
+_SUB_KEYS = ("subscription", "currentSubscription", "planSubscription",
+             "billingSubscription", "accountSubscription",
+             "userSubscription", "membership", "billing")
+_USAGE_KEYS = ("usage", "quota", "limits", "limit", "usageInfo",
+               "quotaInfo", "billingUsage", "currentUsage", "planUsage",
+               "usageSummary", "quotaSummary")
+_PERCENT_KEYS = ("percentUsed", "percent_used", "usagePercent",
+                 "usage_percent", "percentageUsed", "usedPercent",
+                 "percentUsage", "percent")
+_REMAINING_KEYS = ("percentRemaining", "remainingPercent",
+                   "percent_remaining", "remaining_percent")
+_RESET_KEYS = ("resetsAt", "resetAt", "periodEnd", "resets_at",
+               "reset_at", "period_end", "periodEndsAt", "resetTime",
+               "resetsOn", "currentPeriodEnd", "renewsAt", "renewalAt")
+_STATE_KEYS = ("state", "quotaState", "usageState", "status", "mode")
+_QUOTA_STATUS_KEYS = ("quotaStatus", "quota_status", "status", "health",
+                      "level")
+_UNLIMITED_WORDS = ("UNLIMITED", "UNLIMITED_PLAN", "NO_LIMIT", "INFINITE")
+
+
+def _dicts(obj, depth=0, seen=None, budget=None):
+    """Dicts inside obj, wrapper/subscription keys first, bounded."""
+    if seen is None:
+        seen, budget = set(), [200]
+    if depth > 8 or budget[0] <= 0 or not isinstance(obj, (dict, list)):
+        return
+    if isinstance(obj, list):
+        for item in obj[:20]:
+            yield from _dicts(item, depth + 1, seen, budget)
+        return
+    if id(obj) in seen:
+        return
+    seen.add(id(obj))
+    budget[0] -= 1
+    yield obj
+    keys = [k for k in (*_WRAPPER_KEYS, *_SUB_KEYS, *_USAGE_KEYS)
+            if k in obj]
+    keys += [k for k in obj if k not in keys]
+    for key in keys:
+        yield from _dicts(obj.get(key), depth + 1, seen, budget)
+
+
+def _is_usage_like(d):
+    return isinstance(d, dict) and any(
+        k in d for k in (*_PERCENT_KEYS, *_REMAINING_KEYS, *_RESET_KEYS,
+                         "quotaStatus", "quota_status", "quotaState",
+                         "isUnlimited", "unlimited"))
+
+
+def _is_subscription_like(d):
+    if not isinstance(d, dict):
+        return False
+    keys = ("tier", "plan", "tierCode", "planCode", "plan_code",
+            "statusSubtitle", "periodLabel", "topupTotal",
+            "topupBalance", *_USAGE_KEYS)
+    return any(k in d for k in keys) or _is_usage_like(d)
+
+
+def _find_subscription(payload):
+    if not isinstance(payload, dict):
+        return {}
+    for d in _dicts(payload):
+        for key in _SUB_KEYS:
+            if isinstance(d.get(key), dict) and d[key]:
+                return d[key]
+    for d in _dicts(payload):
+        if _is_subscription_like(d):
+            return d
+    return {}
+
+
+def _usage_dicts(sub, payload):
+    """Usage/quota/limits dicts, most specific first, deduplicated."""
+    out, seen = [], set()
+
+    def add(d, depth=0):
+        if not isinstance(d, dict) or id(d) in seen or depth > 3:
+            return
+        seen.add(id(d))
+        # A nested current/weekly/quota object is more specific than
+        # its container; both stay readable for field lookup.
+        for key in ("current", "weekly", "monthly", "period", *_USAGE_KEYS):
+            if isinstance(d.get(key), dict):
+                add(d[key], depth + 1)
+        if _is_usage_like(d) or any(k in d for k in _STATE_KEYS):
+            out.append(d)
+
+    for context in (sub, payload):
+        if isinstance(context, dict):
+            for key in _USAGE_KEYS:
+                if isinstance(context.get(key), dict):
+                    add(context[key])
+    if not out:
+        for d in _dicts(payload):
+            if _is_usage_like(d):
+                add(d)
+                break
+    if isinstance(sub, dict) and _is_usage_like(sub):
+        add(sub)
+    return out
+
+
+def _first(dicts, keys):
+    """(found, value) for the first key present in any dict."""
+    for d in dicts:
+        if not isinstance(d, dict):
             continue
-        try:
-            parsed = json.loads(match[1])
-        except ValueError:
-            continue
-        if isinstance(parsed, dict) and (parsed.get("subscription")
-                                         or parsed.get("success") is True):
-            return parsed
-    return None
+        for key in keys:
+            if key in d and d[key] is not None:
+                return True, d[key]
+    # Present-but-null still counts as found (explicit null percent).
+    for d in dicts:
+        if isinstance(d, dict) and any(k in d for k in keys):
+            return True, None
+    return False, None
 
 
 def _number(value):
-    return value if isinstance(value, (int, float)) and not isinstance(value, bool) else None
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        return value
+    if isinstance(value, str):
+        text = value.strip().rstrip("%").strip()
+        try:
+            return float(text) if "." in text else int(text)
+        except ValueError:
+            return None
+    return None
+
+
+def _epoch(value):
+    number = _number(value)
+    if number is not None:
+        # Milliseconds since epoch read as seconds would land in 55000.
+        return number / 1000 if number > 10_000_000_000 else number
+    if isinstance(value, str) and value.strip():
+        try:
+            parsed = datetime.fromisoformat(
+                value.strip().replace("Z", "+00:00"))
+        except ValueError:
+            return None
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=timezone.utc)
+        return parsed.timestamp()
+    return None
+
+
+def _text(value):
+    return value.strip() if isinstance(value, str) and value.strip() else None
+
+
+def _bool(value):
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str) and value.strip().lower() in ("true", "false"):
+        return value.strip().lower() == "true"
+    if isinstance(value, (int, float)) and value in (0, 1):
+        return bool(value)
+    return None
+
+
+def _normalize_word(value):
+    text = _text(value)
+    if not text:
+        return None
+    word = re.sub(r"[\s-]+", "_", text).upper()
+    return word if re.fullmatch(r"[A-Z0-9_]+", word) else text
+
+
+def _payload_error_info(payload):
+    """Classify a success=false / error payload, or None if not one.
+
+    Only the sanitized server code is reported; the raw message is
+    used for classification and never surfaced (it can echo input).
+    """
+    if not isinstance(payload, dict):
+        return None
+    contexts = [payload]
+    for key in _WRAPPER_KEYS:
+        if isinstance(payload.get(key), dict):
+            contexts.append(payload[key])
+    failed = any(d.get("success") is False or d.get("ok") is False
+                 for d in contexts)
+    error_obj = None
+    for d in contexts:
+        for key in ("error", "errors"):
+            if d.get(key):
+                error_obj = d[key]
+                break
+        if error_obj:
+            break
+    if not failed and not error_obj:
+        return None
+    if isinstance(error_obj, list):
+        error_obj = error_obj[0] if error_obj else None
+    code = message = None
+    status = None
+    if isinstance(error_obj, dict):
+        code = _text(error_obj.get("code")) or _text(error_obj.get("type"))
+        message = _text(error_obj.get("message")) or _text(
+            error_obj.get("detail"))
+        status = _number(error_obj.get("status")) or _number(
+            error_obj.get("statusCode"))
+    elif isinstance(error_obj, str):
+        message = error_obj
+    for d in contexts:
+        code = code or _text(d.get("code")) or _text(d.get("errorCode"))
+        status = status or _number(d.get("status")) or _number(
+            d.get("statusCode"))
+    safe_code = code if code and re.fullmatch(
+        r"[A-Za-z0-9_.\-]{1,64}", code) else None
+    haystack = f"{code or ''} {message or ''}".lower()
+    status = int(status) if status else None
+    if status in (401, 403) or re.search(
+            r"unauth|forbidden|login|session.*(expired|invalid)|"
+            r"invalid.*(cookie|token|session)|\bauth\b", haystack):
+        return {"code": "payload_auth_refused", "stage": "http",
+                "status": status, "auth": True,
+                "detail": "server action refused the login"
+                          + (f" ({safe_code})" if safe_code else "")}
+    if status == 429 or re.search(r"rate.?limit|too many", haystack):
+        return {"code": "payload_rate_limited", "stage": "http",
+                "status": 429, "rate_limited": True,
+                "detail": "server action rate-limited the usage read"}
+    if re.search(r"server.?action|action.*(not found|stale|invalid)|"
+                 r"stale|not.?found|unknown action", haystack):
+        return {"code": "payload_stale_action", "stage": "parse",
+                "status": status or 200,
+                "detail": "server action reported a stale/unknown action"
+                          + (f" ({safe_code})" if safe_code else "")}
+    return {"code": "payload_error", "stage": "parse",
+            "status": status or 200,
+            "detail": "server action returned success=false"
+                      + (f" ({safe_code})" if safe_code else "")}
 
 
 def map_usage(payload):
-    sub = payload.get("subscription") or {}
-    tier = sub.get("tier") or {}
-    usage = sub.get("usage") or {}
+    if not isinstance(payload, dict):
+        payload = {}
+    sub = _find_subscription(payload)
+    usage_dicts = _usage_dicts(sub, payload)
+    contexts = [sub, payload, *usage_dicts]
+
+    tier = {}
+    tier_text = None
+    for context in (sub, payload):
+        if not isinstance(context, dict):
+            continue
+        for key in ("tier", "plan", "planInfo", "tierInfo", "product",
+                    "package"):
+            value = context.get(key)
+            if isinstance(value, dict) and value:
+                tier = value
+                break
+            if _text(value):
+                tier_text = _text(value)
+                break
+        if tier or tier_text:
+            break
+    _found, plan = _first([tier], ("name", "displayName", "label", "title"))
+    plan = _text(plan) or tier_text
+    if not plan:
+        _found, plan = _first([sub, payload],
+                              ("planName", "plan_name", "tierName",
+                               "subscriptionName"))
+        plan = _text(plan)
+    _found, plan_code = _first(
+        [tier, sub, payload],
+        ("tierCode", "planCode", "plan_code", "code", "sku", "tierId",
+         "planId", "id"))
+    plan_code = _text(plan_code) if isinstance(plan_code, str) else None
+    if not plan_code and tier_text and re.fullmatch(r"[A-Z0-9_]+", tier_text):
+        plan_code = tier_text
+    _found, is_paid = _first([tier, sub, payload],
+                             ("isPaid", "is_paid", "paid", "isPremium"))
+    is_paid = _bool(is_paid)
+
+    _found, percent_raw = _first(usage_dicts + [sub], _PERCENT_KEYS)
+    percent = _number(percent_raw)
+    if percent is None:
+        _found, remaining = _first(usage_dicts + [sub], _REMAINING_KEYS)
+        remaining = _number(remaining)
+        if remaining is not None:
+            percent = 100 - remaining
+    _found, state_raw = _first(usage_dicts + [sub], _STATE_KEYS)
+    state = _normalize_word(state_raw)
+    _found, quota_raw = _first(usage_dicts + [sub], _QUOTA_STATUS_KEYS)
+    quota_status = _normalize_word(quota_raw)
+    # A lone status=SUFFICIENT is a quota status, not a state; a lone
+    # status=UNLIMITED/METERED is a state. Keep both fields honest.
+    if state and state not in ("UNLIMITED", "METERED", "LIMITED",
+                               "EXHAUSTED", "ACTIVE", "TRIALING",
+                               "PAST_DUE", "CANCELLED", "CANCELED") \
+            and quota_status == state:
+        state = None
+    _found, unlimited_raw = _first(
+        usage_dicts + [sub], ("isUnlimited", "unlimited", "noLimit"))
+    explicit_unlimited = _bool(unlimited_raw) is True \
+        or state in _UNLIMITED_WORDS or quota_status in _UNLIMITED_WORDS
+    if explicit_unlimited and percent is None:
+        state = state or "UNLIMITED"
+        quota_status = quota_status or "UNLIMITED"
+    # Known only with a real percent or an explicit unlimited marker:
+    # METERED/SUFFICIENT with percent null is unknown, not unlimited.
+    quota_known = percent is not None or explicit_unlimited
+
+    _found, resets_raw = _first(usage_dicts + [sub], _RESET_KEYS)
+    _found, period_label = _first(
+        contexts, ("statusSubtitle", "periodLabel", "period_label",
+                   "subtitle", "resetLabel", "usageLabel"))
+    topup = {}
+    for context in (sub, payload):
+        if isinstance(context, dict) and isinstance(
+                context.get("topup"), dict):
+            topup = context["topup"]
+            break
+    _found, extra_total = _first(
+        [sub, payload],
+        ("topupTotal", "extraTokensTotal", "extra_tokens_total"))
+    if not _found:
+        _found, extra_total = _first([topup], ("total", "topupTotal"))
+    _found, extra_balance = _first(
+        [sub, payload],
+        ("topupBalance", "extraTokensBalance", "extra_tokens_balance"))
+    if not _found:
+        _found, extra_balance = _first([topup], ("balance", "topupBalance"))
+    _found, extra_label = _first(
+        [sub, payload], ("topupRowValueLabel", "extraTokensLabel"))
+    if not _found:
+        _found, extra_label = _first([topup], ("label",))
+    identity_name = identity_email = None
+    for d in _dicts(payload):
+        for key in ("user", "account", "profile", "identity"):
+            who = d.get(key)
+            if isinstance(who, dict):
+                identity_name = identity_name or _text(
+                    who.get("name")) or _text(who.get("displayName"))
+                identity_email = identity_email or _text(who.get("email"))
     return {
-        "plan": tier.get("name"),
-        "plan_code": tier.get("tierCode"),
-        "is_paid": bool(tier.get("isPaid")),
-        "state": usage.get("state"),
-        # null means unlimited only when the payload actually carries
-        # usage state; a missing/empty usage object is unknown, and
-        # quota_known says which one this is.
-        "percent_used": _number(usage.get("percentUsed")),
-        "quota_known": bool(usage) and (
-            "percentUsed" in usage or bool(usage.get("state"))
-            or bool(usage.get("quotaStatus"))),
-        "resets_at": _number(usage.get("resetsAt")),
-        "quota_status": usage.get("quotaStatus"),
-        "period_label": sub.get("statusSubtitle") or payload.get("statusSubtitle"),
-        "extra_tokens_total": _number(sub.get("topupTotal")
-                                      if sub.get("topupTotal") is not None
-                                      else payload.get("topupTotal")),
-        "extra_tokens_balance": _number(sub.get("topupBalance")
-                                        if sub.get("topupBalance") is not None
-                                        else payload.get("topupBalance")),
-        "extra_tokens_left_label": sub.get("topupRowValueLabel")
-        or payload.get("topupRowValueLabel"),
+        "plan": plan,
+        "plan_code": plan_code,
+        "is_paid": is_paid,
+        "state": state,
+        "percent_used": percent,
+        "quota_known": quota_known,
+        "resets_at": _epoch(resets_raw),
+        "quota_status": quota_status,
+        "period_label": _text(period_label),
+        "extra_tokens_total": _number(extra_total),
+        "extra_tokens_balance": _number(extra_balance),
+        "extra_tokens_left_label": _text(extra_label),
+        "identity_name": identity_name,
+        "identity_email": identity_email,
         "checked_at": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
     }
 
 
+def _safe_keys(d):
+    if not isinstance(d, dict):
+        return []
+    return [k for k in d
+            if isinstance(k, str)
+            and re.fullmatch(r"[A-Za-z0-9_.\-]{1,64}", k)][:30]
+
+
+def _payload_shape(payload):
+    """Key names only (no values) to diagnose shape drift safely."""
+    sub = _find_subscription(payload) if isinstance(payload, dict) else {}
+    usage_dicts = _usage_dicts(sub, payload) if isinstance(payload, dict) else []
+    return {"payload_keys": _safe_keys(payload),
+            "subscription_keys": _safe_keys(sub),
+            "usage_keys": _safe_keys(usage_dicts[0]) if usage_dicts else []}
+
+
+def _candidate_score(payload):
+    if not isinstance(payload, dict):
+        return -1
+    sub = _find_subscription(payload)
+    if sub:
+        score = 3
+        if map_usage(payload).get("quota_known"):
+            score += 3
+        if payload.get("success") is True or payload.get("ok") is True:
+            score += 1
+        return score
+    if _payload_error_info(payload):
+        return 1
+    if payload.get("success") is True or payload.get("ok") is True:
+        return 2
+    return -1
+
+
+def parse_action_result(text):
+    """The subscription payload out of an RSC reply, or None.
+
+    Accepts RSC `N:{...}` lines, a bare JSON body, JSON nested under
+    data/result wrappers, a JSON-encoded string, and success=false
+    error payloads (returned so the caller can classify them). When
+    several lines parse, the one with known quota wins over a
+    plan-only or error line.
+    """
+    best, best_score = None, -1
+
+    def consider(obj, depth=0):
+        nonlocal best, best_score
+        if depth > 3:
+            return
+        if isinstance(obj, str):
+            stripped = obj.strip()
+            if stripped[:1] in "{[":
+                try:
+                    consider(json.loads(stripped), depth + 1)
+                except ValueError:
+                    pass
+            return
+        if isinstance(obj, list):
+            for item in obj[:20]:
+                consider(item, depth + 1)
+            return
+        if isinstance(obj, dict):
+            score = _candidate_score(obj)
+            if score > best_score:
+                best, best_score = obj, score
+
+    raw = str(text or "")
+    stripped = raw.strip()
+    if stripped[:1] in "{[":
+        try:
+            consider(json.loads(stripped))
+        except ValueError:
+            pass
+    for line in raw.split("\n"):
+        line = line.strip()
+        match = re.match(r"^[0-9A-Za-z]+:(.*)$", line)
+        body = match[1] if match else line
+        if body[:1] not in "{[\"":
+            continue
+        try:
+            consider(json.loads(body))
+        except ValueError:
+            continue
+    return best
+
+
+# -- action-id discovery ----------------------------------------------------
+
+def _quoted_strings(text):
+    """(offset, value) for single/double/backtick strings in JS text."""
+    out = []
+    pattern = re.compile(
+        r"""'(?:\\.|[^'\\\n])*'|"(?:\\.|[^"\\\n])*"|`(?:\\.|[^`\\])*`""")
+    for match in pattern.finditer(text):
+        raw = match.group(0)[1:-1]
+        value = raw.replace("\\/", "/").replace('\\"', '"') \
+            .replace("\\'", "'").replace("\\\\", "\\")
+        out.append((match.start(), value))
+    return out
+
+
+def _hash_like(value):
+    if not isinstance(value, str) or value == "fetchSubscriptionAction":
+        return False
+    if re.fullmatch(r"[0-9a-fA-F]{16,64}", value):
+        return True
+    return bool(re.fullmatch(r"[A-Za-z0-9_\-]{24,64}", value)
+                and any(c.isdigit() for c in value)
+                and any(c.isalpha() for c in value))
+
+
 def _extract_action_id(js):
-    match = re.search(r'createServerReference\)\("([0-9a-fA-F]+)"[^)]*?"fetchSubscriptionAction"', js)
-    return match.group(1) if match else None
+    """The fetchSubscriptionAction id from a chunk, across spellings.
+
+    Handles createServerReference("hash", ..., "fetchSubscriptionAction")
+    with any quote/spacing, the name before the hash, an
+    {id: "hash", name: "fetchSubscriptionAction"} object, and a hash
+    quoted near the name when createServerReference is in the window.
+    """
+    if not js:
+        return None
+    windows = []
+    for match in re.finditer(r"createServerReference", js):
+        windows.append(js[max(0, match.start() - 200):match.start() + 800])
+    if not windows:
+        for match in re.finditer(r"fetchSubscriptionAction", js):
+            windows.append(js[max(0, match.start() - 400):
+                              match.start() + 400])
+    for window in windows:
+        strings = _quoted_strings(window)
+        names = [pos for pos, value in strings
+                 if value == "fetchSubscriptionAction"]
+        if not names:
+            continue
+        hashes = [(pos, value) for pos, value in strings
+                  if _hash_like(value)]
+        if not hashes:
+            continue
+        name_pos = names[0]
+        # Closest hash to the action name; the id conventionally
+        # precedes it, so prefer a preceding one on a near tie.
+        hashes.sort(key=lambda item: (abs(item[0] - name_pos)
+                                      - (40 if item[0] < name_pos else 0)))
+        return hashes[0][1]
+    return None
+
+
+def _resolve_chunk_url(raw, dpl_suffix=""):
+    raw = str(raw or "").replace("\\/", "/").strip().split("#", 1)[0]
+    if not raw:
+        return None
+    if "://" not in raw and not raw.startswith(("//", "/")):
+        # A bare Next chunk reference: static/... and chunks/... are
+        # relative to /_next/, not to the page path.
+        path, sep, query = raw.partition("?")
+        bare = path
+        while bare.startswith(("./", "../")):
+            bare = bare.split("/", 1)[1]
+        if bare.startswith("static/"):
+            path = "/_next/" + bare
+        elif bare.startswith("_next/"):
+            path = "/" + bare
+        elif bare.startswith("chunks/"):
+            path = "/_next/static/" + bare
+        raw = path + (sep + query if sep else "")
+    url = urljoin(USAGE_URL, raw)
+    if urlsplit(url).scheme not in ("http", "https"):
+        return None
+    if dpl_suffix and "/immutable/" not in url and "dpl=" not in url:
+        url += ("&" if "?" in url else "?") + dpl_suffix.lstrip("?")
+    return url
 
 
 def _lazy_chunk_urls(js, dpl_suffix):
     out = []
-    for match in re.finditer(
-            r"""["']((?:/_next/)?static/(?:immutable/)?chunks/[0-9a-zA-Z._-]+\.js)["']""", js):
-        raw = match.group(1)
-        if not raw.startswith("/_next/"):
-            raw = "/_next/" + raw
-        suffix = "" if "/immutable/" in raw else dpl_suffix
-        out.append(MUSE_ORIGIN + raw + suffix)
+    for _pos, value in _quoted_strings(js or ""):
+        path = value.split("?", 1)[0].split("#", 1)[0]
+        if not path.endswith((".js", ".mjs")):
+            continue
+        if not any(marker in path for marker in
+                   ("chunks/", "static/", "_next/")):
+            continue
+        url = _resolve_chunk_url(value, dpl_suffix)
+        if url and url not in out:
+            out.append(url)
     return out
 
 
-def _usage_timed_out():
-    return UsageUnavailable("Muse usage request timed out")
+def _script_urls(html):
+    """Script/preload chunk URLs from the page, resolved and deduped.
+
+    Relative, root-relative, protocol-relative, absolute, query-string
+    and RSC-embedded spellings all resolve against the page URL.
+    """
+    out = []
+
+    def add(raw):
+        if not raw:
+            return
+        path = raw.split("?", 1)[0].split("#", 1)[0]
+        if not path.endswith((".js", ".mjs")):
+            return
+        url = _resolve_chunk_url(raw)
+        if url and url not in out:
+            out.append(url)
+
+    for match in re.finditer(
+            r"""<(?:script|link)\b[^>]*?\b(?:src|href)\s*=\s*"""
+            r"""(?:"([^"]+)"|'([^']+)'|([^\s>]+))""", html or "",
+            re.IGNORECASE):
+        add(next(group for group in match.groups() if group))
+    for _pos, value in _quoted_strings(html or ""):
+        if "chunks/" in value or "_next/static" in value:
+            add(value)
+    return out
 
 
-def _http_timeout(deadline, cap=HTTP_TIMEOUT):
+def _usage_timed_out(diag=None, stage="http"):
+    return UsageUnavailable(
+        "Muse usage request timed out", code="timeout", stage=stage,
+        status=None, detail=f"usage {stage} step exceeded the overall "
+                            "deadline",
+        diagnostics=_snapshot(diag) if diag else None)
+
+
+def _http_timeout(deadline, diag=None, stage="http", cap=HTTP_TIMEOUT):
     """HTTP timeout shrunk to the overall deadline's remainder."""
     remaining = deadline - time.monotonic()
     if remaining <= 0:
-        raise _usage_timed_out()
+        raise _usage_timed_out(diag, stage)
     return min(cap, remaining)
 
 
-def _check_deadline(deadline):
+def _check_deadline(deadline, diag=None, stage="http"):
     if deadline is not None and time.monotonic() > deadline:
-        raise _usage_timed_out()
+        raise _usage_timed_out(diag, stage)
 
 
-def _scan_chunks(http, urls, visited, lazy_out, dpl_suffix, deadline):
+def _scan_chunks(http, urls, visited, lazy_out, dpl_suffix, deadline,
+                 stats=None):
     queue = []
     for url in urls:
         if len(visited) >= MAX_SCANNED_CHUNKS:
@@ -242,6 +963,8 @@ def _scan_chunks(http, urls, visited, lazy_out, dpl_suffix, deadline):
         timeout = min(HTTP_TIMEOUT, deadline - time.monotonic())
         if timeout <= 0:
             return ""
+        if stats is not None:
+            stats["chunks_scanned"] = stats.get("chunks_scanned", 0) + 1
         try:
             status, text = http("GET", url,
                                 {"User-Agent": UA, "Referer": USAGE_URL},
@@ -267,28 +990,73 @@ def _scan_chunks(http, urls, visited, lazy_out, dpl_suffix, deadline):
     return None
 
 
-def _discover_uncached(http, cookies, deadline, hard_deadline=None):
-    # deadline bounds the scan itself; hard_deadline is the overall
-    # fetch deadline, past which this is a timeout, not a miss.
-    _check_deadline(hard_deadline)
+def _discovery_error(code, stage, status, detail, auth=False,
+                     rate_limited=False):
+    return {"action_id": None, "code": code, "stage": stage,
+            "status": status, "detail": detail, "auth": auth,
+            "rate_limited": rate_limited}
+
+
+def _discover_uncached(http, cookies, deadline, hard_deadline=None,
+                       stats=None):
+    """One discovery scan; returns a result dict, never raises for
+    HTTP/auth/network outcomes (the caller builds its own error with
+    its own cookie diagnostics, so a shared scan leaks nothing)."""
+    stats = stats if stats is not None else {}
+    stats.setdefault("chunks_scanned", 0)
+    stats.setdefault("script_count", 0)
+    stats.setdefault("page_status", None)
+
+    def result(payload):
+        return {**payload, "chunks_scanned": stats["chunks_scanned"],
+                "script_count": stats["script_count"],
+                "page_status": stats["page_status"]}
+
+    if hard_deadline is not None and time.monotonic() > hard_deadline:
+        return result(_discovery_error(
+            "timeout", "discovery", None,
+            "usage discovery exceeded the overall deadline"))
     timeout = min(HTTP_TIMEOUT, deadline - time.monotonic())
     if hard_deadline is not None:
         timeout = min(timeout, hard_deadline - time.monotonic())
     if timeout <= 0:
-        _check_deadline(hard_deadline)
-        return None
+        code = "timeout" if hard_deadline is not None \
+            and time.monotonic() > hard_deadline else "discovery_timeout"
+        return result(_discovery_error(
+            code, "discovery", None, "no time left for usage discovery"))
     try:
-        status, html = http("GET", USAGE_URL, _headers(cookies), None, timeout)
-    except Exception:
-        _check_deadline(hard_deadline)
-        raise
-    _check_deadline(hard_deadline)
+        status, html = http("GET", USAGE_URL, _headers(cookies), None,
+                            timeout)
+    except Exception as e:
+        if hard_deadline is not None and time.monotonic() > hard_deadline:
+            return result(_discovery_error(
+                "timeout", "discovery", None,
+                "usage discovery exceeded the overall deadline"))
+        return result(_discovery_error(
+            "network_error", "discovery", None,
+            f"{type(e).__name__} while loading the page for discovery"))
+    stats["page_status"] = status
+    if hard_deadline is not None and time.monotonic() > hard_deadline:
+        return result(_discovery_error(
+            "timeout", "discovery", status,
+            "usage discovery exceeded the overall deadline"))
     if status in (401, 403):
-        raise AuthError("Muse API unauthorized")
+        return result(_discovery_error(
+            "http_unauthorized" if status == 401 else "http_forbidden",
+            "discovery", status, "login refused while loading the page "
+            "for action discovery", auth=True))
+    if status == 429:
+        return result(_discovery_error(
+            "http_rate_limited", "discovery", status,
+            "rate-limited while loading the page for action discovery",
+            rate_limited=True))
     if status != 200:
-        return None
-    srcs = [m if m.startswith("http") else MUSE_ORIGIN + m
-            for m in re.findall(r"""<script[^>]+src=["']([^"']+\.js[^"']*)["']""", html)]
+        code = "http_server_error" if status >= 500 else "discovery_http_error"
+        return result(_discovery_error(
+            code, "discovery", status,
+            f"page load for action discovery failed with HTTP {status}"))
+    srcs = _script_urls(html)
+    stats["script_count"] = len(srcs)
     dpl = None
     for src in srcs:
         match = re.search(r"[?&]dpl=([^&#\"']+)", src)
@@ -296,9 +1064,8 @@ def _discover_uncached(http, cookies, deadline, hard_deadline=None):
             dpl = match.group(1)
             break
     if not dpl:
-        match = re.search(r"""data-dpl-id=["']([^"']+)["']""", html)
+        match = re.search(r"""data-dpl-id=["']([^"']+)["']""", html or "")
         dpl = match.group(1) if match else ""
-    from urllib.parse import quote
     dpl_suffix = "?dpl=" + quote(dpl, safe="") if dpl else ""
 
     visited = set()
@@ -307,24 +1074,40 @@ def _discover_uncached(http, cookies, deadline, hard_deadline=None):
         if not frontier or len(visited) >= MAX_SCANNED_CHUNKS:
             break
         next_lazy = [] if hop < MAX_LAZY_HOPS else None
-        hit = _scan_chunks(http, frontier, visited, next_lazy, dpl_suffix, deadline)
-        _check_deadline(hard_deadline)
+        hit = _scan_chunks(http, frontier, visited, next_lazy, dpl_suffix,
+                           deadline, stats)
+        if hard_deadline is not None and time.monotonic() > hard_deadline:
+            return result(_discovery_error(
+                "timeout", "discovery", status,
+                "usage discovery exceeded the overall deadline"))
         if hit:
-            return hit
+            return result({"action_id": hit, "code": None,
+                           "stage": "discovery", "status": status,
+                           "detail": None, "auth": False,
+                           "rate_limited": False})
         frontier = next_lazy or []
-    return None
+    if time.monotonic() >= deadline:
+        return result(_discovery_error(
+            "discovery_timeout", "discovery", status,
+            f"action discovery timed out after scanning "
+            f"{stats['chunks_scanned']} chunks"))
+    return result(_discovery_error(
+        "action_not_found", "discovery", status,
+        f"fetchSubscriptionAction not found in "
+        f"{stats['chunks_scanned']} scanned chunks "
+        f"({stats['script_count']} scripts on the page)"))
 
 
-def _discover(http, cookies, deadline=None):
-    """Singleflight: concurrent accounts share one chunk scan.
+def _discover_result(http, cookies, deadline, diag):
+    """Singleflight discovery: concurrent accounts share one chunk scan.
 
     Bounded by the caller's overall deadline: a waiter whose own
     deadline passes raises a timeout instead of waiting out the
-    owner's scan, and the scan itself leaves a reserve for the
-    final action POST.
+    owner's scan, and the scan itself leaves a reserve for the final
+    action POST. Returns the result dict; auth/rate-limit outcomes
+    are reported in it, not raised, so each caller raises with its
+    own diagnostics.
     """
-    if deadline is None:
-        deadline = time.monotonic() + USAGE_DEADLINE
     global _inflight_discovery
     with _discovery_lock:
         if _inflight_discovery is not None:
@@ -337,92 +1120,351 @@ def _discover(http, cookies, deadline=None):
     if not owner:
         remaining = deadline - time.monotonic()
         if remaining <= 0 or not done.wait(remaining):
-            raise _usage_timed_out()
-        if "error" in box:
-            raise box["error"]
-        _check_deadline(deadline)
-        return box.get("action_id")
-    try:
-        now = time.monotonic()
-        remaining = deadline - now
-        if remaining <= 0:
-            raise _usage_timed_out()
-        reserve = min(5, remaining / 5)
-        scan_deadline = min(now + DISCOVERY_TIMEOUT, deadline - reserve)
-        box["action_id"] = _discover_uncached(
-            http, cookies, scan_deadline, hard_deadline=deadline)
-        _check_deadline(deadline)
-        return box["action_id"]
-    except BaseException as e:
-        box["error"] = e
-        raise
-    finally:
-        with _discovery_lock:
-            _inflight_discovery = None
-        done.set()
-
-
-def _read_usage(http, cookies, config_dir, deadline):
-    candidates = []
-    for action_id in (_current_action_id(config_dir), DEFAULT_ACTION_ID):
-        if action_id not in candidates:
-            candidates.append(action_id)
-    last_status, last_ok = 0, False
-    index = 0
-    while index < len(candidates):
-        action_id = candidates[index]
-        index += 1
-        timeout = _http_timeout(deadline)
+            raise _usage_timed_out(diag, "discovery")
+        result = dict(box.get("result") or _discovery_error(
+            "discovery_failed", "discovery", None,
+            "shared action discovery produced no result"))
+    else:
         try:
-            status, text = http("POST", USAGE_URL,
-                                _headers(cookies, action_id),
-                                ACTION_BODY, timeout)
-        except Exception:
-            _check_deadline(deadline)
+            now = time.monotonic()
+            remaining = deadline - now
+            if remaining <= 0:
+                raise _usage_timed_out(diag, "discovery")
+            reserve = min(5, remaining / 5)
+            scan_deadline = min(now + DISCOVERY_TIMEOUT, deadline - reserve)
+            result = _discover_uncached(
+                http, cookies, scan_deadline, hard_deadline=deadline,
+                stats={})
+            box["result"] = result
+        except UsageUnavailable as e:
+            box["result"] = _discovery_error(
+                e.code, "discovery", e.status, e.detail)
             raise
-        _check_deadline(deadline)
-        if status in (401, 403):
-            raise AuthError("Muse API unauthorized")
-        payload = parse_action_result(text) if status == 200 else None
-        if status == 200 and payload:
-            if action_id != _current_action_id(config_dir):
+        except BaseException as e:  # never strand the waiters
+            box["result"] = _discovery_error(
+                "discovery_failed", "discovery", None,
+                f"{type(e).__name__} during action discovery")
+            raise
+        finally:
+            with _discovery_lock:
+                _inflight_discovery = None
+            done.set()
+    diag["chunks_scanned"] = max(diag.get("chunks_scanned", 0),
+                                 result.get("chunks_scanned") or 0)
+    diag["script_count"] = result.get("script_count") or 0
+    diag["discovery_status"] = result.get("page_status")
+    diag["discovery_code"] = result.get("code")
+    return result
+
+
+def _discover(http, cookies, deadline=None):
+    """Compat wrapper: the discovered id or None; AuthError if refused."""
+    if deadline is None:
+        deadline = time.monotonic() + USAGE_DEADLINE
+    diag = _new_diagnostics(cookies)
+    result = _discover_result(http, cookies, deadline, diag)
+    if result.get("auth"):
+        raise UsageAuthError(
+            "Muse API unauthorized", code=result["code"],
+            stage="discovery", status=result.get("status"),
+            detail=result.get("detail"), diagnostics=diag)
+    return result.get("action_id")
+
+
+# -- the fetch itself --------------------------------------------------------
+
+_DRIFT_CODES = {400: "http_bad_request", 404: "action_not_found",
+                409: "stale_action_id", 410: "stale_action_id",
+                422: "http_bad_request"}
+
+
+def _fallback_score(usage):
+    if not isinstance(usage, dict):
+        return -1
+    return sum(bool(usage.get(key)) for key in
+               ("plan", "plan_code", "identity_name", "identity_email",
+                "period_label", "quota_status", "state"))
+
+
+def _read_usage(http, cookies, config_dir, deadline, diag,
+                force_rediscover=False):
+    tried = set()
+    last_error = None
+    fallback = None
+
+    def note_fallback(usage):
+        nonlocal fallback
+        if isinstance(usage, dict) and (
+                fallback is None
+                or _fallback_score(usage) >= _fallback_score(fallback)):
+            fallback = usage
+
+    def finish(error):
+        error.diagnostics = _snapshot(diag)
+        if error.usage is None and fallback is not None:
+            error.usage = fallback
+        return error
+
+    def attempt(action_id, source):
+        """(usage, error): usage on known quota, else a drift error to
+        retry past; fatal outcomes (auth/429/5xx/network/timeout)
+        raise, with any earlier plan fallback attached."""
+        nonlocal last_error
+        tried.add(action_id)
+        diag["action_source"] = source
+        diag["action_id_prefix"] = _action_prefix(action_id)
+        record = {"source": source,
+                  "action_id_prefix": _action_prefix(action_id),
+                  "status": None, "outcome": None}
+        diag["attempts"].append(record)
+        try:
+            timeout = _http_timeout(deadline, diag, "http")
+            try:
+                status, text = http("POST", USAGE_URL,
+                                    _headers(cookies, action_id),
+                                    ACTION_BODY, timeout)
+            except UsageUnavailable:
+                raise
+            except Exception as e:
+                _check_deadline(deadline, diag, "http")
+                record["outcome"] = "network_error"
+                raise UsageUnavailable(
+                    "Muse usage request failed (network error)",
+                    code="network_error", stage="http", status=None,
+                    detail=f"{type(e).__name__} during the usage request",
+                    diagnostics=_snapshot(diag))
+            _check_deadline(deadline, diag, "http")
+            record["status"] = status
+            if status in (401, 403):
+                record["outcome"] = "auth_refused"
+                raise UsageAuthError(
+                    "Muse API unauthorized",
+                    code="http_unauthorized" if status == 401
+                    else "http_forbidden",
+                    stage="http", status=status,
+                    detail=f"login refused by the usage action "
+                           f"(HTTP {status}); sign in again and "
+                           "rescan/import the account",
+                    diagnostics=_snapshot(diag))
+            if status == 429:
+                record["outcome"] = "rate_limited"
+                raise UsageUnavailable(
+                    "Muse usage request failed (429)",
+                    code="http_rate_limited", stage="http", status=429,
+                    detail="rate-limited; wait before retrying quota",
+                    diagnostics=_snapshot(diag))
+            if status == 408:
+                record["outcome"] = "http_timeout"
+                raise UsageUnavailable(
+                    "Muse usage request failed (408)",
+                    code="http_timeout", stage="http", status=408,
+                    detail="usage action timed out on the server side",
+                    diagnostics=_snapshot(diag))
+            if status >= 500:
+                record["outcome"] = "server_error"
+                raise UsageUnavailable(
+                    f"Muse usage request failed ({status})",
+                    code="http_server_error", stage="http", status=status,
+                    detail=f"server error from the usage action "
+                           f"(HTTP {status})",
+                    diagnostics=_snapshot(diag))
+            if status != 200:
+                # 400/404/409/410/422/3xx and friends: the hash or the
+                # request shape drifted. Invalidate and move on to the
+                # next candidate / discovery, once.
+                record["outcome"] = f"http_{status}"
+                if _forget_action_id(config_dir, action_id):
+                    diag["cache_invalidated"] = True
+                code = _DRIFT_CODES.get(
+                    status, "http_redirect" if 300 <= status < 400
+                    else "http_error")
+                error = UsageUnavailable(
+                    f"Muse usage request failed ({status})",
+                    code=code, stage="http", status=status,
+                    detail=f"usage action answered HTTP {status}; the "
+                           "action id may be stale",
+                    diagnostics=_snapshot(diag))
+                last_error = error
+                return None, error
+            payload = parse_action_result(text)
+            if payload is None:
+                record["outcome"] = "parse_failed"
+                diag["response_kind"] = (
+                    "html" if str(text).lstrip().startswith("<")
+                    else "empty" if not str(text).strip() else "rsc")
+                if _forget_action_id(config_dir, action_id):
+                    diag["cache_invalidated"] = True
+                error = UsageUnavailable(
+                    "Muse usage response was not readable",
+                    code="response_unreadable", stage="parse", status=200,
+                    detail="HTTP 200 response carried no subscription "
+                           "payload; the action id or payload shape "
+                           "may have drifted",
+                    diagnostics=_snapshot(diag))
+                last_error = error
+                return None, error
+            diag.update(_payload_shape(payload))
+            usage = map_usage(payload)
+            problem = _payload_error_info(payload)
+            if problem:
+                record["outcome"] = problem["code"]
+                if _fallback_score(usage) > 0:
+                    note_fallback(usage)
+                if problem.get("auth"):
+                    raise UsageAuthError(
+                        "Muse API unauthorized", code=problem["code"],
+                        stage=problem["stage"], status=problem["status"],
+                        detail=problem["detail"],
+                        diagnostics=_snapshot(diag), usage=fallback)
+                if problem.get("rate_limited"):
+                    raise UsageUnavailable(
+                        "Muse usage request failed (429)",
+                        code=problem["code"], stage=problem["stage"],
+                        status=429, detail=problem["detail"],
+                        diagnostics=_snapshot(diag), usage=fallback)
+                if _forget_action_id(config_dir, action_id):
+                    diag["cache_invalidated"] = True
+                error = UsageUnavailable(
+                    "Muse usage response reported an error",
+                    code=problem["code"], stage=problem["stage"],
+                    status=problem["status"], detail=problem["detail"],
+                    diagnostics=_snapshot(diag), usage=fallback)
+                last_error = error
+                return None, error
+            if usage.get("quota_known"):
+                record["outcome"] = "ok"
+                # Only a known-quota success earns remembering; a
+                # parse/quota-unknown hash must never be cached.
                 _remember_action_id(config_dir, action_id)
-            return map_usage(payload)
-        # A rotated hash answers 409, or a 200 we cannot read: both are drift.
-        _forget_action_id(config_dir, action_id)
-        last_status, last_ok = status, status == 200
-        if index == len(candidates):
-            discovered = _discover(http, cookies, deadline)
-            if discovered and discovered not in candidates:
-                candidates.append(discovered)
-    if last_status and not last_ok:
-        raise UsageUnavailable(f"Muse usage request failed ({last_status})")
-    raise UsageUnavailable("Muse usage response was not readable")
+                return usage, None
+            record["outcome"] = "quota_unknown"
+            note_fallback(usage)
+            if _forget_action_id(config_dir, action_id):
+                diag["cache_invalidated"] = True
+            error = quota_unknown_error(usage, diagnostics=_snapshot(diag))
+            last_error = error
+            return None, error
+        except UsageUnavailable as e:
+            raise finish(e)
+
+    def discover():
+        diag["discovery_attempted"] = True
+        try:
+            result = _discover_result(http, cookies, deadline, diag)
+        except UsageUnavailable as e:
+            raise finish(e)
+        if result.get("auth") or result.get("rate_limited"):
+            error_cls = UsageAuthError if result.get("auth") \
+                else UsageUnavailable
+            message = "Muse API unauthorized" if result.get("auth") \
+                else f"Muse usage request failed ({result.get('status')})"
+            raise finish(error_cls(
+                message, code=result.get("code") or "discovery_failed",
+                stage="discovery", status=result.get("status"),
+                detail=result.get("detail"),
+                diagnostics=_snapshot(diag)))
+        return result
+
+    def discovery_error(result):
+        return UsageUnavailable(
+            "Muse usage action id could not be discovered",
+            code=result.get("code") or "action_not_found",
+            stage="discovery", status=result.get("status"),
+            detail=result.get("detail")
+            or "fetchSubscriptionAction not found in the page chunks",
+            diagnostics=_snapshot(diag))
+
+    if force_rediscover:
+        # Ctrl+U: never try the possibly-rotten cached hash. Drop it,
+        # discover first, and only then fall back to the built-in id.
+        if _invalidate_action_cache(config_dir):
+            diag["cache_invalidated"] = True
+        result = discover()
+        discovered = result.get("action_id")
+        if discovered:
+            usage, _error = attempt(discovered, "discovery")
+            if usage is not None:
+                return usage
+        if DEFAULT_ACTION_ID not in tried:
+            usage, _error = attempt(DEFAULT_ACTION_ID, "builtin")
+            if usage is not None:
+                return usage
+        raise finish(last_error or discovery_error(result))
+
+    candidates = []
+    cached_id = _cached_action_id(config_dir)
+    if cached_id:
+        candidates.append((cached_id, "cache"))
+    if DEFAULT_ACTION_ID not in [action_id for action_id, _s in candidates]:
+        candidates.append((DEFAULT_ACTION_ID, "builtin"))
+    for action_id, source in candidates:
+        usage, _error = attempt(action_id, source)
+        if usage is not None:
+            return usage
+    result = discover()
+    discovered = result.get("action_id")
+    if discovered and discovered not in tried:
+        usage, _error = attempt(discovered, "discovery")
+        if usage is not None:
+            return usage
+    elif discovered:
+        diag["discovery_code"] = diag.get("discovery_code") \
+            or "already_tried"
+    # Surface the most specific failure (quota unknown with its plan
+    # fallback, the drift status, the parse failure) enriched with
+    # the discovery diagnostics, not a generic discovery miss.
+    raise finish(last_error or discovery_error(result))
 
 
 def fetch_account_usage(account_id, cookies, config_dir, http=None,
-                        cache=True, timeout=None):
+                        cache=True, timeout=None, force_rediscover=False):
     """Plan usage for one account; AuthError if the login was refused.
 
     Bounded by USAGE_DEADLINE seconds overall (candidate POSTs plus
     action-id discovery included): HTTP timeouts shrink to the time
-    remaining and expiry raises UsageUnavailable("... timed out").
-    `cookies` is the account's cookie header string. `http` is
-    injectable for tests: http(method, url, headers, body, timeout)
-    -> (status, text). A quota-unknown payload is never cached, so
-    a retry really refetches instead of replaying "unknown".
+    remaining and expiry raises UsageUnavailable(code="timeout").
+    `cookies` is the account's cookie header string, kept whole; a
+    missing/empty hatch_sess raises UsageAuthError(stage="cookies")
+    before any fetch or cache read. `http` is injectable for tests:
+    http(method, url, headers, body, timeout) -> (status, text).
+
+    A quota-unknown payload is never cached and its hash is never
+    remembered: other candidates/discovery are tried, and if quota
+    stays unknown this raises UsageUnavailable(code="quota_unknown")
+    with the mapped plan/identity fallback on `.usage`.
+    `force_rediscover=True` (Ctrl+U) bypasses the usage cache and
+    the remembered/file action hash, invalidates that hash cache,
+    and discovers the current action id before any POST.
     """
+    diag = _new_diagnostics(cookies, force_rediscover)
+    if not diag["has_hatch_sess"]:
+        raise UsageAuthError(
+            "saved login has no hatch_sess cookie",
+            code="missing_hatch_sess", stage="cookies", status=None,
+            detail="saved login has no hatch_sess cookie; sign in "
+                   "again in the account's Chrome profile, then "
+                   "rescan/import it",
+            diagnostics=diag)
     key = (config_dir, account_id)
-    if cache:
+    if cache and not force_rediscover:
         hit = cached_usage(account_id, config_dir)
         if hit is not None:
-            return hit
+            diag["action_source"] = "usage_cache"
+            diag["attempts"] = [{"source": "usage_cache",
+                                 "action_id_prefix": None,
+                                 "status": None,
+                                 "outcome": "cache_hit"}]
+            return {**hit, "diagnostics": _snapshot(diag)}
     deadline = time.monotonic() + (
         USAGE_DEADLINE if timeout is None else timeout)
-    usage = _read_usage(http or _default_http, cookies, config_dir, deadline)
-    _check_deadline(deadline)
+    usage = _read_usage(http or _default_http, cookies, config_dir,
+                        deadline, diag,
+                        force_rediscover=force_rediscover)
+    _check_deadline(deadline, diag, "http")
     if cache and not (isinstance(usage, dict)
                       and usage.get("quota_known") is False):
         with _cache_lock:
-            _cache[key] = (time.time(), usage)
-    return usage
+            _cache[key] = (time.time(), dict(usage))
+    # Real fetch diagnostics ride along on success (action source,
+    # discovery scan, attempts); the cached copy stays plain.
+    return {**usage, "diagnostics": _snapshot(diag)}

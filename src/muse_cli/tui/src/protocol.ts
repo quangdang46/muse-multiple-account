@@ -3,6 +3,15 @@ export type Chat = { session_id: string | null; title: string; account_id?: stri
 /** One pasted/dropped image riding a send request (bridge validates size/mime). */
 export type SendAttachment = { filename: string; mime_type: string; data_base64: string }
 
+/** Safe, flat diagnostics the bridge may attach to a failed quota
+ *  fetch (stage timings, route-hash prefix, attempt count…). The TUI
+ *  re-filters keys/values before logging or showing them, so a stray
+ *  credential-shaped entry never reaches tui.log or the screen. */
+export type UsageDiagnostics =
+  | Record<string, string | number | boolean | null | string[]
+      | Array<Record<string, string | number | boolean | null>>>
+  | string[]
+
 /** Plan quota for one account; percent_used null means unlimited. */
 export type AccountUsage = {
   plan?: string | null
@@ -20,6 +29,19 @@ export type AccountUsage = {
   extra_tokens_balance?: number | null
   extra_tokens_left_label?: string | null
   checked_at?: number | string | null
+  /** Identity from the subscription payload, when it carries one
+   *  (plan fallback detail shows it even if the row has none). */
+  identity_name?: string | null
+  identity_email?: string | null
+  /** Why quota is unknown, when the bridge nests it in `usage`
+   *  (plan known, quota_known false). The same fields may instead
+   *  ride on the account_usage result row; the TUI reads both. */
+  error?: string | null
+  error_code?: string | null
+  error_status?: number | null
+  error_stage?: string | null
+  error_reason?: string | null
+  diagnostics?: UsageDiagnostics | null
 }
 
 /** What one account's agent is doing right now (bridge-derived). */
@@ -96,6 +118,19 @@ export type Account = {
   error_status?: number | null
   usage_error_code?: string | null
   usage_error_status?: number | null
+  /** Where the quota fetch failed ("hash", "auth", "parse",
+   *  "timeout", …), the bridge's short human reason, and its safe
+   *  diagnostics — from the account_usage row's error_stage /
+   *  error_reason / diagnostics. Drive the status-line short reason
+   *  ("quota ! 409 hash · Ctrl+U"), the detail overlay and tui.log. */
+  usage_error_stage?: string | null
+  usage_error_reason?: string | null
+  usage_error_diagnostics?: UsageDiagnostics | null
+  /** The same diagnostics under the row's own name, when an account
+   *  row carries them directly instead of via account_usage. */
+  error_stage?: string | null
+  error_reason?: string | null
+  diagnostics?: UsageDiagnostics | null
 }
 
 /** One account a Chrome-profile scan imported or refreshed (bridge shape). */
@@ -573,7 +608,19 @@ export type Methods = {
     { account_id?: string; policy: "off" | "safe" | "all" | "default"; global?: boolean; all_accounts?: boolean; scope?: string },
     { accounts: Account[]; active_account_id: string; auto_approve_default?: string | null; auto_approve_global?: string | null; global_auto_approve?: string | null; applied_account_ids?: string[] },
   ]
-  account_usage: [A, { account_id: string; label: string; usage: AccountUsage | null; error: string | null }]
+  // force_rediscover is sent only by an explicit retry (Ctrl+U,
+  // clicking a failed quota, palette): the bridge re-discovers the
+  // quota route/hash instead of reusing its cached discovery.
+  // Regular refreshes omit it. A failed fetch may still carry a
+  // usage object with plan + quota_known false alongside error and
+  // the structured error_*/diagnostics fields.
+  account_usage: [
+    A & { force_rediscover?: boolean },
+    { account_id: string; label: string; usage: AccountUsage | null; error: string | null;
+      error_code?: string | null; error_status?: number | null;
+      error_stage?: string | null; error_reason?: string | null;
+      diagnostics?: UsageDiagnostics | null },
+  ]
   accounts_sync_chrome: [{}, { accounts: Account[]; active_account_id?: string; summary: ChromeSyncSummary }]
   login_profiles: [A, { profiles: LoginProfile[] }]
   login_profile_import: [{ browser: string; profile: string; id?: string }, { ok?: boolean; accounts?: Account[]; active_account_id?: string; account?: Account; summary?: ChromeSyncSummary }]

@@ -7,7 +7,7 @@ import { accountAutoApprove, approvalAutoApproveReason } from "../auto-approve"
 import { approvalExpired, sameApprovalOption, type Controller } from "../controller"
 import { useApp, useDims, useNow, useRenderBlock, useS, useSyntaxStyle, useTick } from "../context"
 import type { Account, Approval, ApprovalOption } from "../protocol"
-import { accountPill, accountUsageError, accountUsagePercent, clock, cookieExpiry, fuzzyScore, meterBar, plural, quotePreview, truncate, usageBadge, usageLevel, whenAgo, width, windowOf } from "../format"
+import { accountPill, accountUsageError, accountUsagePercent, clock, cookieExpiry, fuzzyScore, hasUsageError, meterBar, plural, quotePreview, truncate, usageBadge, usageErrorShort, usageLevel, whenAgo, width, windowOf } from "../format"
 import { accountAlias, accountErrorReason, accountNeedsLogin, accountSourceLabel } from "../mentions"
 import { SIDEBAR_MIN, VIEWS, sidebarVisible, type AccountNotice, type DetailBody, type State } from "../store"
 import { theme } from "../theme"
@@ -90,7 +90,11 @@ export function paletteCommands(ctl: Controller, s: State, width = 120): Cmd[] {
     cmds.push({
       id: `usage-${a.id}`, group: "Accounts", icon: "◔",
       label: `Usage: ${a.label}${badge ? ` — ${badge}` : ""}`,
-      hint: a.usage?.plan ?? (a.usage_error ? "unavailable" : undefined),
+      hint: a.usage?.plan
+        ? (hasUsageError(a) && accountUsagePercent(a) === undefined
+          ? `${a.usage.plan} · quota unavailable${usageErrorShort(a) ? ` (${usageErrorShort(a)})` : ""}`
+          : a.usage.plan)
+        : (hasUsageError(a) ? "quota unavailable" : undefined),
       run: () => void ctl.showUsage(a.id),
     })
   })
@@ -844,8 +848,17 @@ export function AccountsOverview(props: { index?: number; notice?: AccountNotice
     const pct = accountUsagePercent(a)
     const level = usageLevel(a.usage ?? (pct !== undefined ? { percent_used: pct } : null))
     const meterColor = level === "crit" ? theme.red : level === "warn" ? theme.yellow : theme.metaBlue
-    const plan = a.usage?.plan ?? (a.usage_error ? accountUsageError(a) : "usage loading…")
-    const quota = pct === null ? "unlimited" : pct === undefined ? "" : `${Math.round(pct)}% used`
+    // Known plan + unknown quota is a settled fallback (plan ·
+    // quota unavailable (409 hash · Ctrl+U)), never "loading"; a
+    // known stale number stays with the failure beside it.
+    const usageFailed = hasUsageError(a)
+    const shortReason = usageFailed ? usageErrorShort(a) : ""
+    const plan = a.usage?.plan ?? (usageFailed ? accountUsageError(a) : "usage loading…")
+    const quota = pct === null ? "unlimited"
+      : pct === undefined
+        ? (usageFailed
+          ? `quota unavailable${shortReason ? ` (${shortReason} · Ctrl+U)` : " (Ctrl+U)"}` : "")
+        : `${Math.round(pct)}% used${usageFailed ? " stale" : ""}`
     const reset = a.usage?.resets_at ? `resets ${new Date(a.usage.resets_at * 1000).toLocaleDateString([], { month: "short", day: "numeric" })}` : ""
     const expiry = cookieExpiry(a, now)
     const kind = accountActivity(a)
@@ -898,7 +911,7 @@ export function AccountsOverview(props: { index?: number; notice?: AccountNotice
         </text>
         <box flexDirection="row">
           <text fg={meterColor} flexShrink={0}>{meterBar(pct)}</text>
-          <text fg={a.usage_error ? theme.yellow : theme.textSoft} wrapMode="word" flexShrink={1}>
+          <text fg={usageFailed ? theme.yellow : theme.textSoft} wrapMode="word" flexShrink={1}>
             {`  ${[quota, plan, reset].filter(Boolean).join(" · ")}`}
           </text>
         </box>

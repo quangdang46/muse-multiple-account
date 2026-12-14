@@ -292,14 +292,14 @@ muse-cli accounts refresh work                    # re-read work's login from it
 muse-cli accounts auto-approve work safe          # opt-in: auto-approve read-only permission cards (off|safe|all; money/delete/send/destructive always ask)
 muse-cli accounts auto-approve --all all          # set EVERY account + the global default in one command (only when you ask; nothing turns on by itself)
 muse-cli accounts auto-approve --global all       # global default: unset + newly imported accounts inherit it (explicit per-account off stays off; `accounts auto-approve work default` clears work back to inheriting). `accounts list`/`doctor`/`status --all` show each account's effective policy, its own setting (null = unset), source and the global default
-muse-cli doctor                                   # diagnose accounts/logins/browser/Bun as JSON (--no-probe: offline)
+muse-cli doctor                                   # diagnose accounts/logins/browser/Bun as JSON (--no-probe: offline; selected account also gets a usage/quota diagnostic)
 muse mcp                                      # MCP server over stdio for coding agents (--demo: fake accounts; docs/MCP.md)
 muse orchestrate goal add --title T --objective O --orchestrator personal  # one account directs the others (docs/ORCHESTRATOR.md)
 muse orchestrate task add --goal goal-1 --account work --title T --new-chat # pin a task to a worker + side chat (--session SID for an existing one)
 muse orchestrate status                      # board: goals, open tasks, inbox, kill switch (offline)
 muse orchestrate run                         # watchdog loop (--dry-run --once previews; machine must stay on)
 muse orchestrate pause                       # kill switch; resume undoes it
-muse-cli accounts usage                           # plan usage/quota per account (percent used, reset, extra tokens)
+muse-cli accounts usage                           # plan usage/quota per account (percent used, reset, extra tokens; --force-rediscover bypasses caches and rediscovers the action id; failure rows carry error_code/error_stage/error_status/diagnostics)
 muse-cli accounts import --label work < cookies.json  # import one account's cookies JSON from stdin
 muse-cli accounts import-connector                # import accounts from muse-ai-connector (~/.muse-bridge)
 muse-cli accounts remove work --purge             # remove any account (even default, if others remain); --purge deletes its files

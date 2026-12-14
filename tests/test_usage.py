@@ -12,7 +12,7 @@ from unittest.mock import patch
 from muse_cli import accounts as account_store, cli, usage
 from muse_cli.gateway import AuthError
 
-COOKIES = "sid=v"
+COOKIES = "hatch_sess=v; datr=d"
 
 RSC_UNLIMITED = (
     '0:{"a":"$@1","q":"","i":false}\n'
@@ -80,9 +80,9 @@ class UsageTest(unittest.TestCase):
 
         return calls, http
 
-    def fetch(self, http, account="a1", cache=False):
+    def fetch(self, http, account="a1", cache=False, **kw):
         return usage.fetch_account_usage(account, COOKIES, self.dir,
-                                         http=http, cache=cache)
+                                         http=http, cache=cache, **kw)
 
     def test_unlimited_parses_to_percent_none(self):
         u = self.fetch(rsc_http(RSC_UNLIMITED))
@@ -192,15 +192,27 @@ class UsageTest(unittest.TestCase):
                    '{"name":"Muse Free","tierCode":"HATCH_FREE"}}}\n')
 
         def http(method, url, headers, body, timeout):
-            calls.append(url)
+            calls.append((method, headers.get("Next-Action")))
+            if method == "GET":
+                return 200, "<html></html>"
             return 200, unknown
 
-        first = self.fetch(http, cache=True)
-        self.assertFalse(first["quota_known"])
-        self.assertIsNone(usage.cached_usage("a1", self.dir))
-        second = self.fetch(http, cache=True)
-        self.assertFalse(second["quota_known"])
-        self.assertEqual(len(calls), 2)   # retry really refetches
+        for _ in range(2):
+            with self.assertRaises(usage.UsageUnavailable) as ctx:
+                self.fetch(http, cache=True)
+            error = ctx.exception
+            self.assertEqual(error.code, "quota_unknown")
+            self.assertEqual(error.stage, "quota")
+            self.assertEqual(error.status, 200)
+            # The plan fallback rides on the error, not dropped.
+            self.assertEqual(error.usage["plan"], "Muse Free")
+            self.assertFalse(error.usage["quota_known"])
+            self.assertIsNone(usage.cached_usage("a1", self.dir))
+        # Retry really refetches (quota-unknown is never cached), and
+        # each fetch tries the built-in id then discovery once.
+        posts = [c for c in calls if c[0] == "POST"]
+        self.assertEqual(len(posts), 2)
+        self.assertTrue(error.diagnostics["discovery_attempted"])
 
     def test_overall_deadline_bounds_post_and_times_out(self):
         seen = []
@@ -296,6 +308,302 @@ class UsageTest(unittest.TestCase):
         self.assertIn("https://muse.ai/_next/static/immutable/chunks/settings_modal.js", seen)
         self.assertIn("https://muse.ai/_next/static/immutable/chunks/sub_action.js", seen)
 
+    def test_nested_payload_variants_map(self):
+        payload = {"data": {"result": {"subscription": {
+            "plan": {"displayName": "Muse Pro X", "code": "PRO_X",
+                     "is_paid": True},
+            "quota": {"limits": {"usage_percent": "42%",
+                                 "reset_at": "2030-01-01T00:00:00Z",
+                                 "status": "LOW"}},
+            "period_label": "Weekly",
+            "user": {"name": "Alejandro", "email": "a@example.com"}}}}}
+        u = usage.map_usage(payload)
+        self.assertEqual(u["plan"], "Muse Pro X")
+        self.assertEqual(u["plan_code"], "PRO_X")
+        self.assertTrue(u["is_paid"])
+        self.assertEqual(u["percent_used"], 42)
+        self.assertTrue(u["quota_known"])
+        self.assertEqual(u["quota_status"], "LOW")
+        self.assertIsNone(u["state"])
+        self.assertEqual(u["resets_at"], 1893456000.0)
+        self.assertEqual(u["identity_name"], "Alejandro")
+        # percent_used / periodEnd / tier-as-string / ms resets.
+        u = usage.map_usage({"result": {"subscription": {
+            "tier": "Muse Team",
+            "usage": {"percent_used": 7, "periodEnd": 1794082412000,
+                      "state": "metered"}}}})
+        self.assertEqual(u["plan"], "Muse Team")
+        self.assertEqual(u["percent_used"], 7)
+        self.assertEqual(u["resets_at"], 1794082412)
+        self.assertEqual(u["state"], "METERED")
+        self.assertIsNone(u["is_paid"])  # unknown, not fabricated free
+        # percent / remaining / explicit unlimited flag variants.
+        u = usage.map_usage({"subscription": {"usage": {"percent": 55}}})
+        self.assertEqual(u["percent_used"], 55)
+        u = usage.map_usage({"subscription": {
+            "limits": {"percentRemaining": 25}}})
+        self.assertEqual(u["percent_used"], 75)
+        u = usage.map_usage({"subscription": {
+            "quota": {"isUnlimited": True, "percentUsed": None}}})
+        self.assertTrue(u["quota_known"])
+        self.assertIsNone(u["percent_used"])
+        self.assertEqual(u["state"], "UNLIMITED")
+
+    def test_metered_percent_null_is_unknown_not_unlimited(self):
+        for usage_obj in ({"state": "METERED", "percentUsed": None},
+                          {"quotaStatus": "SUFFICIENT"},
+                          {"percentUsed": None}):
+            u = usage.map_usage({"subscription": {"usage": usage_obj}})
+            self.assertFalse(u["quota_known"], usage_obj)
+            self.assertIsNone(u["percent_used"])
+
+    def test_nested_rsc_and_bare_json_parse(self):
+        nested = ('0:{"a":"$@1"}\n'
+                  '1:{"data":{"subscription":{"tier":{"name":"Muse Pro"},'
+                  '"usage":{"percent_used":12,"quota_status":"SUFFICIENT"}}}}\n')
+        self.assertEqual(self.fetch(rsc_http(nested))["percent_used"], 12)
+        bare = json.dumps({"result": {"subscription": {
+            "planName": "Muse Free",
+            "limits": {"usagePercent": 3, "resetAt": 1794082412}}}})
+        u = self.fetch(rsc_http(bare))
+        self.assertEqual((u["plan"], u["percent_used"]), ("Muse Free", 3))
+
+    def test_missing_hatch_sess_fails_before_fetch(self):
+        calls = []
+
+        def http(method, url, headers, body, timeout):
+            calls.append(url)
+            return 200, RSC_METERED
+
+        with self.assertRaises(AuthError) as ctx:
+            usage.fetch_account_usage(
+                "a1", "datr=secret-value; other=x", self.dir, http=http)
+        error = ctx.exception
+        self.assertEqual(error.code, "missing_hatch_sess")
+        self.assertEqual(error.stage, "cookies")
+        self.assertIsNone(error.status)
+        self.assertEqual(calls, [])
+        diag = error.diagnostics
+        self.assertEqual(diag["cookie_names"], ["datr", "other"])
+        self.assertEqual(diag["cookie_count"], 2)
+        self.assertFalse(diag["has_hatch_sess"])
+        self.assertNotIn("secret-value", json.dumps(diag) + str(error))
+        # Empty hatch_sess counts as missing too.
+        with self.assertRaises(AuthError):
+            usage.fetch_account_usage("a1", "hatch_sess=; datr=d",
+                                      self.dir, http=http)
+
+    def test_http_classes_and_discovery_policy(self):
+        cases = [
+            (401, "http_unauthorized", AuthError),
+            (403, "http_forbidden", AuthError),
+            (429, "http_rate_limited", usage.UsageUnavailable),
+            (500, "http_server_error", usage.UsageUnavailable),
+            (503, "http_server_error", usage.UsageUnavailable),
+        ]
+        for status, code, exc_type in cases:
+            calls = []
+
+            def http(method, url, headers, body, timeout, status=status):
+                calls.append(method)
+                return status, "nope"
+
+            with self.assertRaises(exc_type) as ctx:
+                self.fetch(http)
+            error = ctx.exception
+            self.assertEqual(error.code, code, status)
+            self.assertEqual(error.stage, "http")
+            self.assertEqual(error.status, status)
+            # No useless discovery (and no second candidate) for
+            # auth / rate-limit / server errors.
+            self.assertEqual(calls, ["POST"], status)
+            self.assertFalse(error.diagnostics["discovery_attempted"])
+
+    def test_400_invalidates_and_discovers_once(self):
+        path = self.seed_cache(STALE)
+        calls = []
+
+        def http(method, url, headers, body, timeout):
+            action = headers.get("Next-Action")
+            calls.append((method, action))
+            if action:
+                return (200, RSC_METERED) if action == NEW_ID \
+                    else (400, "Bad Request")
+            if ".js" in url:
+                return 200, (f'(0,et.createServerReference)("{NEW_ID}",'
+                             'et.callServer,void 0,et.findSourceMapURL,'
+                             '"fetchSubscriptionAction")')
+            return 200, '<script src="/_next/static/chunks/x1.js"></script>'
+
+        u = self.fetch(http)
+        self.assertEqual(u["percent_used"], 28)
+        posts = [a for m, a in calls if m == "POST"]
+        self.assertEqual(posts, [STALE, usage.DEFAULT_ACTION_ID, NEW_ID])
+        self.assertEqual(self.cached_id(path), NEW_ID)
+
+    def test_force_rediscover_skips_caches_and_discovers_first(self):
+        path = self.seed_cache(STALE)
+        # Prime the usage cache with a known value.
+        self.fetch(rsc_http(RSC_METERED), cache=True)
+        self.assertIsNotNone(usage.cached_usage("a1", self.dir))
+        usage._remembered_action_id = STALE
+        calls = []
+
+        def http(method, url, headers, body, timeout):
+            action = headers.get("Next-Action")
+            calls.append((method, action))
+            if action:
+                return (200, RSC_METERED) if action == NEW_ID \
+                    else (409, "Conflict")
+            if ".js" in url:
+                return 200, (f"createServerReference('{NEW_ID}', call,"
+                             " void 0, find, 'fetchSubscriptionAction')")
+            return 200, '<script src="static/chunks/x1.js"></script>'
+
+        u = self.fetch(http, cache=True, force_rediscover=True)
+        self.assertEqual(u["percent_used"], 28)
+        self.assertEqual(u["diagnostics"]["action_source"], "discovery")
+        self.assertTrue(u["diagnostics"]["discovery_attempted"])
+        self.assertTrue(u["diagnostics"]["cache_invalidated"])
+        self.assertTrue(u["diagnostics"]["force_rediscover"])
+        # The cached copy stays plain; a cache hit reports its source.
+        self.assertNotIn("diagnostics", usage.cached_usage("a1", self.dir))
+        hit = self.fetch(http, cache=True)
+        self.assertEqual(hit["diagnostics"]["action_source"],
+                         "usage_cache")
+        # Discovery (GETs) ran before any POST, and the stale cached
+        # hash and the built-in id were never tried.
+        self.assertEqual(calls[0][0], "GET")
+        posts = [a for m, a in calls if m == "POST"]
+        self.assertEqual(posts, [NEW_ID])
+        self.assertEqual(self.cached_id(path), NEW_ID)
+
+    def test_force_rediscover_falls_back_to_builtin_not_cache(self):
+        path = self.seed_cache(STALE)
+        calls, http = self.drift_http(usage.DEFAULT_ACTION_ID,
+                                      chunk_id=STALE)
+        # Discovery returns the same id the cache held: as a freshly
+        # discovered id it is tried once (409), then builtin wins.
+        # The cached copy was invalidated up front either way.
+        u = self.fetch(http, force_rediscover=True)
+        self.assertEqual(u["percent_used"], 28)
+        self.assertEqual(calls[-1], usage.DEFAULT_ACTION_ID)
+        self.assertEqual(self.cached_id(path), usage.DEFAULT_ACTION_ID)
+
+    def test_parse_fail_invalidates_and_never_remembers(self):
+        path = self.seed_cache(STALE)
+
+        def http(method, url, headers, body, timeout):
+            action = headers.get("Next-Action")
+            if action:
+                return 200, '0:{"a":"$@1"}\n1:not json\n'
+            if ".js" in url:
+                return 200, (f'(0,et.createServerReference)("{NEW_ID}",'
+                             'et.callServer,void 0,et.findSourceMapURL,'
+                             '"fetchSubscriptionAction")')
+            return 200, '<script src="/_next/static/chunks/x1.js"></script>'
+
+        with self.assertRaises(usage.UsageUnavailable) as ctx:
+            self.fetch(http)
+        error = ctx.exception
+        self.assertEqual(error.code, "response_unreadable")
+        self.assertEqual(error.stage, "parse")
+        self.assertEqual(error.status, 200)
+        diag = error.diagnostics
+        self.assertTrue(diag["cache_invalidated"])
+        self.assertTrue(diag["discovery_attempted"])
+        self.assertGreaterEqual(diag["chunks_scanned"], 1)
+        self.assertEqual([a["outcome"] for a in diag["attempts"]],
+                         ["parse_failed"] * 3)
+        # Neither the stale nor the discovered-but-unreadable hash
+        # is remembered, and no full hash leaks into diagnostics.
+        self.assertIsNone(self.cached_id(path))
+        blob = json.dumps(diag) + str(error)
+        self.assertNotIn(STALE, blob)
+        self.assertNotIn(NEW_ID, blob)
+        self.assertEqual(diag["action_id_prefix"], NEW_ID[:8])
+
+    def test_quota_unknown_recovers_via_next_candidate(self):
+        self.seed_cache(STALE)
+        unknown = ('1:{"success":true,"subscription":{"tier":'
+                   '{"name":"Muse Free"}}}\n')
+
+        def http(method, url, headers, body, timeout):
+            action = headers.get("Next-Action")
+            if action == usage.DEFAULT_ACTION_ID:
+                return 200, RSC_METERED
+            return 200, unknown
+
+        u = self.fetch(http)
+        self.assertEqual(u["percent_used"], 28)
+
+    def test_success_false_payloads_classified(self):
+        auth = ('1:{"success":false,"error":{"code":"unauthorized",'
+                '"message":"hatch_sess=secret-value expired"}}\n')
+        calls = []
+
+        def http(method, url, headers, body, timeout):
+            calls.append(method)
+            return 200, auth
+
+        with self.assertRaises(AuthError) as ctx:
+            self.fetch(http)
+        self.assertEqual(ctx.exception.code, "payload_auth_refused")
+        self.assertEqual(calls, ["POST"])  # no discovery for auth
+        self.assertNotIn("secret-value", str(ctx.exception)
+                         + ctx.exception.detail)
+
+        generic = ('1:{"success":false,"error":{"code":"billing_down"}}\n')
+
+        def http2(method, url, headers, body, timeout):
+            if headers.get("Next-Action"):
+                return 200, generic
+            return 200, "<html></html>"
+
+        with self.assertRaises(usage.UsageUnavailable) as ctx:
+            self.fetch(http2)
+        self.assertEqual(ctx.exception.code, "payload_error")
+        self.assertEqual(ctx.exception.stage, "parse")
+        self.assertIn("billing_down", ctx.exception.detail)
+        self.assertTrue(ctx.exception.diagnostics["discovery_attempted"])
+
+    def test_discovery_spelling_variants(self):
+        h = "a" * 40
+        variants = [
+            f'(0,et.createServerReference)("{h}",et.callServer,void 0,'
+            'et.findSourceMapURL,"fetchSubscriptionAction")',
+            f"createServerReference( '{h}' , call , 'fetchSubscriptionAction' )",
+            f"createServerReference(`{h}`, call, `fetchSubscriptionAction`)",
+            f'createServerReference("fetchSubscriptionAction", "{h}")',
+            f'x.createServerReference({{id:"{h}",name:"fetchSubscriptionAction"}})',
+            f'createServerReference(\n  "{h}",\n  call,\n'
+            '  "fetchSubscriptionAction")',
+        ]
+        for js in variants:
+            self.assertEqual(usage._extract_action_id(js), h, js)
+        self.assertIsNone(usage._extract_action_id(
+            'createServerReference("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",'
+            'call,"otherAction")'))
+        scripts = usage._script_urls(
+            '<script src="//cdn.example.com/_next/static/chunks/a.js?x=1">'
+            '</script><script src=static/chunks/b.js></script>'
+            "<link rel=preload as=script href='./_next/static/chunks/c.js'>"
+            '<script src="/_next/static/chunks/d.js?dpl=z"></script>')
+        self.assertEqual(scripts, [
+            "https://cdn.example.com/_next/static/chunks/a.js?x=1",
+            "https://muse.ai/_next/static/chunks/b.js",
+            "https://muse.ai/_next/static/chunks/c.js",
+            "https://muse.ai/_next/static/chunks/d.js?dpl=z"])
+        lazy = usage._lazy_chunk_urls(
+            '"chunks/e.js" "./static/immutable/chunks/f.js?y=2" '
+            '"/_next/static/chunks/g.js" "static/chunks/h.js"',
+            "?dpl=z")
+        self.assertEqual(lazy, [
+            "https://muse.ai/_next/static/chunks/e.js?dpl=z",
+            "https://muse.ai/_next/static/immutable/chunks/f.js?y=2",
+            "https://muse.ai/_next/static/chunks/g.js?dpl=z",
+            "https://muse.ai/_next/static/chunks/h.js?dpl=z"])
+
 
 class CliUsageTest(unittest.TestCase):
     def setUp(self):
@@ -349,6 +657,162 @@ class CliUsageTest(unittest.TestCase):
             code, rows = self.run_cmd("main")
         self.assertEqual(code, 0)
         self.assertEqual([r["id"] for r in rows], ["main"])
+
+    def test_quota_unknown_row_keeps_plan_and_diagnostics(self):
+        # A real secret-shaped cookie value must never reach the row.
+        acct, _ = account_store.get_account(self.dir, "main")
+        path = account_store.account_paths(self.dir, acct)["cookies_file"]
+        with open(path, "w") as fh:
+            fh.write("hatch_sess=secret-value-123; datr=d\n")
+        fallback = {"plan": "Muse Free", "percent_used": None,
+                    "quota_known": False}
+        error = usage.quota_unknown_error(
+            fallback, cookies="hatch_sess=secret-value-123; datr=d")
+
+        def fake_fetch(account_id, cookies, config_dir, **kw):
+            raise error
+
+        with patch.object(cli.usage_store, "fetch_account_usage",
+                          fake_fetch):
+            code, rows = self.run_cmd("main")
+        self.assertEqual(code, 1)
+        row = rows[0]
+        self.assertEqual(row["usage"], fallback)
+        self.assertEqual(row["status"], "signed_in")
+        self.assertEqual(row["error_code"], "quota_unknown")
+        self.assertEqual(row["error_stage"], "quota")
+        self.assertEqual(row["error_status"], 200)
+        self.assertTrue(row["error_reason"])
+        self.assertEqual(row["diagnostics"]["cookie_names"],
+                         ["hatch_sess", "datr"])
+        self.assertTrue(row["diagnostics"]["has_hatch_sess"])
+        self.assertNotIn("secret-value-123", json.dumps(rows))
+
+    def test_force_rediscover_flag_reaches_fetch(self):
+        seen = {}
+
+        def fake_fetch(account_id, cookies, config_dir, **kw):
+            seen.update(kw)
+            return {"percent_used": 28, "quota_known": True}
+
+        buf = io.StringIO()
+        with patch.object(cli, "CONFIG_DIR", self.dir), \
+                patch.object(cli.usage_store, "fetch_account_usage",
+                             fake_fetch), redirect_stdout(buf):
+            cli.cmd_accounts_usage(argparse.Namespace(
+                id="main", force_rediscover=True))
+        self.assertEqual(seen, {"force_rediscover": True})
+        row = json.loads(buf.getvalue())[0]
+        self.assertTrue(row["diagnostics"]["force_rediscover"])
+        self.assertIsNone(row["error_code"])
+
+
+class DoctorUsageTest(unittest.TestCase):
+    def setUp(self):
+        self.dir = tempfile.mkdtemp()
+        usage.clear_usage_cache()
+        usage._remembered_action_id = None
+        account_store.add_account(self.dir, "Work")
+        for acct_id in ("default", "work"):
+            acct, _ = account_store.get_account(self.dir, acct_id)
+            path = account_store.account_paths(self.dir, acct)["cookies_file"]
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, "w") as fh:
+                fh.write("hatch_sess=secret-value-123\n")
+
+    def tearDown(self):
+        usage.clear_usage_cache()
+        usage._remembered_action_id = None
+
+    def run_doctor(self, account="work", no_probe=False, fetch=None):
+        class FakeGW:
+            vm_id = "vm-work"
+
+            def call_json(self, method, **kw):
+                return {"name": "Work"} if method == "identity" else {}
+
+            def close(self):
+                pass
+
+        buf = io.StringIO()
+        patches = [
+            patch.object(cli, "CONFIG_DIR", self.dir),
+            patch.object(cli, "connect", return_value=FakeGW()),
+            patch.object(cli, "selected_account_id", return_value=None),
+            patch.object(cli.browsers, "dedicated_browser_info",
+                         return_value={"available": True,
+                                       "browser": "chrome",
+                                       "kind": "chromium", "error": None}),
+            patch("muse_cli.tui.find_bun", return_value="/bin/bun"),
+            patch("muse_cli.tui.bun_version", return_value=(1, 3, 14)),
+        ]
+        if fetch is not None:
+            patches.append(patch.object(
+                cli.usage_store, "fetch_account_usage", fetch))
+        for p in patches:
+            p.start()
+        try:
+            with redirect_stdout(buf):
+                try:
+                    cli.cmd_doctor(argparse.Namespace(
+                        doctor_account=account, no_probe=no_probe))
+                    code = 0
+                except SystemExit as e:
+                    code = e.code
+        finally:
+            for p in reversed(patches):
+                p.stop()
+        return code, json.loads(buf.getvalue()), buf.getvalue()
+
+    def test_selected_account_usage_diagnostic_warning(self):
+        fallback = {"plan": "Muse Free", "percent_used": None,
+                    "quota_known": False}
+
+        def fetch(account_id, cookies, config_dir, **kw):
+            raise usage.quota_unknown_error(fallback, cookies=cookies)
+
+        code, report, raw = self.run_doctor(fetch=fetch)
+        self.assertEqual(code, 0)  # warning only, doctor still ok
+        self.assertTrue(report["ok"])
+        row = report["accounts"][0]
+        self.assertEqual(row["usage"], fallback)
+        self.assertEqual(row["usage_error_code"], "quota_unknown")
+        self.assertEqual(row["usage_error_stage"], "quota")
+        self.assertEqual(row["usage_error_status"], 200)
+        self.assertTrue(row["usage_diagnostic"]["checked"])
+        self.assertFalse(row["usage_diagnostic"]["ok"])
+        codes = {p["code"] for p in report["problems"]}
+        self.assertIn("usage_unavailable", codes)
+        self.assertNotIn("secret-value-123", raw)
+
+    def test_no_probe_never_fetches_usage(self):
+        calls = []
+
+        def fetch(*args, **kw):
+            calls.append(args)
+            return {"percent_used": 1, "quota_known": True}
+
+        code, report, _raw = self.run_doctor(no_probe=True, fetch=fetch)
+        self.assertEqual(calls, [])
+        row = report["accounts"][0]
+        self.assertIsNone(row["usage"])
+        self.assertFalse(row["usage_diagnostic"]["checked"])
+        self.assertEqual(row["usage_diagnostic"]["reason"], "no_probe")
+
+    def test_unselected_accounts_do_not_fetch_usage(self):
+        calls = []
+
+        def fetch(*args, **kw):
+            calls.append(args)
+            return {"percent_used": 1, "quota_known": True}
+
+        code, report, _raw = self.run_doctor(account=None, fetch=fetch)
+        self.assertEqual(calls, [])
+        self.assertEqual(len(report["accounts"]), 2)
+        for row in report["accounts"]:
+            self.assertFalse(row["usage_diagnostic"]["checked"])
+            self.assertEqual(row["usage_diagnostic"]["reason"],
+                             "not_selected")
 
 
 if __name__ == "__main__":

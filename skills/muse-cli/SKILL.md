@@ -200,8 +200,8 @@ muse-cli accounts refresh work               # re-read login from work's dedicat
 muse-cli accounts auto-approve work safe     # opt-in per account: off | safe (read-only cards) | all (except money/delete/send/credentials/destructive, which always ask) | default (inherit global)
 muse-cli accounts auto-approve --all all     # every account + global default at once (explicit only)
 muse-cli accounts auto-approve --global all  # global default unset/newly imported accounts inherit (off until set; explicit per-account off is never overridden). Account rows show auto_approve (effective), auto_approve_set (null = unset), auto_approve_source, auto_approve_default
-muse-cli doctor [--account work] [--no-probe] # JSON diagnosis + problems[] (exit 1 on missing cookies/signed_out)
-muse-cli accounts usage                      # plan usage/quota per account (exit 1 if any row errors)
+muse-cli doctor [--account work] [--no-probe] # JSON diagnosis + problems[] (exit 1 on missing cookies/signed_out; selected/sole account gets usage + usage_diagnostic, warning problem usage_unavailable on quota failure, --no-probe never fetches usage)
+muse-cli accounts usage [--force-rediscover] # plan usage/quota per account (exit 1 if any row errors; quota-unknown rows keep the plan in usage with error_code=quota_unknown, failure rows carry error_stage/error_status/diagnostics with cookie names only)
 muse-cli accounts use work                   # make it the default account
 muse-cli --account work status               # any command on one account
 MUSE_CLI_ACCOUNT=work muse-cli threads       # same, via the environment

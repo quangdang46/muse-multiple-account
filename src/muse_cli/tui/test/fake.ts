@@ -12,8 +12,15 @@ export type FakeOptions = {
   failFirstSend?: boolean
   voiceCallFails?: boolean | "auth"
   voiceStopStale?: boolean
-  /** account_usage answers by account id; null usage + error simulates failure. */
-  usage?: Record<string, { usage: any; error: string | null }>
+  /** account_usage answers by account id; null usage + error simulates
+   *  failure. A row may carry usage (plan, quota_known false) plus
+   *  error/error_code/error_status/error_stage/error_reason/
+   *  diagnostics, exactly like the real bridge; force_rediscover
+   *  arrives in params for tests to assert on. */
+  usage?: Record<string, { usage: any; error: string | null;
+    error_code?: string | null; error_status?: number | null;
+    error_stage?: string | null; error_reason?: string | null;
+    diagnostics?: Record<string, string | number | boolean | null> | string[] | null }>
   usageFails?: boolean
   /** Extra response delay per bridge method, to simulate a slow bridge. */
   methodDelayMs?: Record<string, number>
@@ -432,7 +439,11 @@ export function createFakeTransport(opts: FakeOptions = {}): Transport & { sent:
         return { accounts, active_account_id: accountId }
       }
       case "account_usage": {
-        if (opts.usageFails) return { account_id: acct, label: acct, usage: null, error: "usage service unavailable" }
+        if (opts.usageFails) return { account_id: acct, label: acct, usage: null,
+          error: "usage service unavailable", error_code: "usage_unavailable",
+          error_status: 503, error_stage: "gateway",
+          error_reason: "usage service unavailable",
+          diagnostics: { attempt: 1, route: "account_usage" } }
         const resets = Math.floor(Date.now() / 1000) + 3 * 24 * 3600
         const byId: Record<string, any> = opts.usage ?? {
           personal: { usage: { plan: "Plus", plan_code: "plus", is_paid: true, state: "active",
