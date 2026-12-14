@@ -44,7 +44,9 @@ export function accountActivity(account: Account): AccountActivity {
   return "connecting"
 }
 
-/** "45s" / "2m" / "1h05m" / "2d3h" — how long the current work has run. */
+/** "45s" / "2m" / "1h05m" / "3h05m" — how long the current work has
+ *  run. No cap: the bridge expires stale working evidence, so a long
+ *  elapsed here is a genuinely long turn and reads as one. */
 export function workingDuration(sinceMs: number | null | undefined, now = Date.now()): string {
   if (!sinceMs || !Number.isFinite(sinceMs)) return ""
   const s = Math.max(0, Math.floor((now - sinceMs) / 1000))
@@ -52,9 +54,6 @@ export function workingDuration(sinceMs: number | null | undefined, now = Date.n
   const m = Math.floor(s / 60)
   if (m < 60) return `${m}m`
   const h = Math.floor(m / 60)
-  // Cap: evidence older than 2h is expired bridge-side, so a longer
-  // elapsed is stale data, not a 3-day turn — never display it.
-  if (h >= 2) return "2h+"
   return `${h}h${String(m % 60).padStart(2, "0")}m`
 }
 

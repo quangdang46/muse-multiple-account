@@ -560,6 +560,59 @@ class SupervisorTest(unittest.TestCase):
                 finally:
                     sup.close()
 
+    def test_account_usage_bypasses_runtime_queue_and_coalesces(self):
+        backend = make_backend("default", FakeGW("vm-default"))
+        sup = bridge.Supervisor(lambda n, d: None, backends=[backend],
+                                active_id="default")
+        try:
+            # Occupy the account runtime worker (a slow poll/login).
+            entered, release = threading.Event(), threading.Event()
+
+            def slow_status(_p):
+                entered.set()
+                release.wait(5)
+                return {"vm_id": "vm-default"}
+            backend.m_status = slow_status
+            blocked = threading.Thread(
+                target=sup.dispatch, args=("status", {"account_id": "default"}))
+            blocked.start()
+            self.assertTrue(entered.wait(2))
+
+            calls = []
+
+            def slow_usage(_p):
+                calls.append(1)
+                time.sleep(0.2)
+                return {"account_id": "default", "label": "Default",
+                        "usage": {"percent_used": 28}, "error": None}
+            backend.m_account_usage = slow_usage
+            start = time.monotonic()
+            row = sup.dispatch("account_usage", {"account_id": "default"})
+            # Answered on the request thread while the runtime is busy.
+            self.assertEqual(row["usage"]["percent_used"], 28)
+            self.assertLess(time.monotonic() - start, 1)
+            self.assertTrue(blocked.is_alive())
+            release.set()
+            blocked.join(2)
+            self.assertFalse(blocked.is_alive())
+
+            # Concurrent duplicates share one fetch.
+            calls.clear()
+            results = []
+            threads = [threading.Thread(
+                target=lambda: results.append(sup.dispatch(
+                    "account_usage", {"account_id": "default"})))
+                for _ in range(3)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join(2)
+            self.assertEqual(len(calls), 1)
+            self.assertEqual(
+                [r["usage"]["percent_used"] for r in results], [28, 28, 28])
+        finally:
+            sup.close()
+
     def test_after_events_stay_with_their_account(self):
         backends = [make_backend("personal", FakeGW("vm-personal")),
                     make_backend("work", FakeGW("vm-work"))]

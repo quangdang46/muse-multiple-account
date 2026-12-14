@@ -1141,12 +1141,193 @@ class AccountStatusTest(unittest.TestCase):
             [ev(1, role="user"), ev(2, status=None, text="")],
             now_ms=now_ms, session_updated_ms=old)
         self.assertFalse(state["working"])
-        # Fresh evidence works, since clamped to the 2h cap.
+        # Evidence unchanged for over 45 minutes expires, even with a
+        # fresh session update; 46-minute-old draft/card/unanswered
+        # evidence is stale, not a two-hour turn.
+        stale = now_ms - bridge.WORKING_ACTIVITY_FRESH_MS - 60_000
+        for events in (
+                [ev(1, role="user", at=stale)],
+                [ev(1, role="user", at=stale - 1000),
+                 ev(2, status=None, text="", at=stale)],
+                [ev(1, role="user", at=stale - 1000),
+                 ev(2, status=None, text="half", at=stale)]):
+            state = bridge.scan_events(
+                events, now_ms=now_ms, session_updated_ms=now_ms)
+            self.assertFalse(state["working"], events)
+            self.assertFalse(state["draft"] or state["unanswered"])
+        card = widget(2, "browser_task", text="Book a table",
+                      data={"display_state": "running"})
+        card["occurred_at_ms"] = stale
+        state = bridge.scan_events(
+            [ev(1, role="user", at=stale - 1000), card],
+            now_ms=now_ms, session_updated_ms=now_ms)
+        self.assertFalse(state["working"])
+        self.assertIsNone(state["card_activity"])
+        # Fresh activity in a genuinely long turn still works, and
+        # since_ms is the actual start with no age clamp.
         state = bridge.scan_events(
             [ev(1, role="user", at=old),
              ev(2, status=None, text="", at=now_ms)], now_ms=now_ms)
+        self.assertTrue(state["working"] and state["unanswered"])
+        self.assertEqual(state["since_ms"], old)
+        started = now_ms - 3 * 3600_000
+        state = bridge.scan_events(
+            [ev(1, role="user", at=started),
+             ev(2, status=None, text="still going", at=now_ms)],
+            now_ms=now_ms)
         self.assertTrue(state["working"])
-        self.assertGreaterEqual(state["since_ms"], now_ms - 2 * 3600_000)
+        self.assertEqual(state["since_ms"], started)
+
+    def test_unchanged_tracker_evidence_expires_after_45_minutes(self):
+        # Empty draft, draft text, active card and a bare unanswered
+        # user message: re-observing the identical evidence on every
+        # poll must not refresh its freshness window.
+        start = 1_800_000_000.0
+        start_ms = int(start * 1000)
+        card = widget(4, "browser_task", text="Book a table",
+                      data={"display_state": "running",
+                            "current_site": {"domain": "example.com"}})
+        card["occurred_at_ms"] = start_ms
+        scenarios = {
+            "empty draft": [ev(3, role="user", at=start_ms),
+                            ev(4, status=None, text="", at=start_ms)],
+            "draft text": [ev(3, role="user", at=start_ms),
+                           ev(4, status=None, text="half", at=start_ms)],
+            "card": [ev(3, role="user", at=start_ms), card],
+            "unanswered": [ev(3, role="user", at=start_ms)],
+        }
+        for label, events in scenarios.items():
+            with self.subTest(label=label):
+                now = [start]
+                with patch("muse_cli.bridge.time.time",
+                           side_effect=lambda: now[0]):
+                    tracker = bridge.Tracker(lambda n, d: None)
+                    tracker.open(None, [
+                        ev(1, role="user", at=start_ms - 2000),
+                        ev(2, text="done", at=start_ms - 1000)])
+                    tracker.update(events, 0)
+                    self.assertTrue(tracker.work_state()["working"])
+                    now[0] += 44 * 60
+                    tracker.update(events, 44 * 60)
+                    self.assertTrue(tracker.work_state()["working"])
+                    now[0] += 2 * 60   # 46 minutes, unchanged
+                    tracker.update(events, 46 * 60)
+                    state = tracker.work_state()
+                    self.assertFalse(state["working"])
+                    self.assertFalse(state["draft"])
+                    self.assertFalse(state["unanswered"])
+                    self.assertIsNone(state["card_activity"])
+                    self.assertIsNone(state["since_ms"])
+
+    def test_unchanged_empty_draft_does_not_extend_send_deadline(self):
+        start = 1_800_000_000.0
+        start_ms = int(start * 1000)
+        now = [start]
+        with patch("muse_cli.bridge.time.time", side_effect=lambda: now[0]):
+            tracker = bridge.Tracker(lambda n, d: None)
+            tracker.open(None, [ev(1, role="user", at=start_ms),
+                                ev(2, text="done", at=start_ms)])
+            tracker.start_send(2, 0)
+            events = [ev(3, status=None, text="", at=start_ms)]
+            tracker.update(events, 0)
+            tracker.deadline = 5
+            tracker.update(events, 4)   # identical poll
+            self.assertEqual(tracker.deadline, 5)
+
+    def test_fresh_activity_at_three_hours_keeps_actual_since(self):
+        start = 1_800_000_000.0
+        start_ms = int(start * 1000)
+        now = [start]
+        with patch("muse_cli.bridge.time.time", side_effect=lambda: now[0]):
+            b, gw, clock, events = make()
+            gw.events = [ev(1, role="user", at=start_ms),
+                         ev(2, status=None, text="", at=start_ms)]
+            b.dispatch("connect", {})
+            b.dispatch("open", {"session_id": None})
+            self.assertEqual(b.account_row()["working_since"], start_ms)
+            now[0] += 3 * 3600
+            gw.events[-1] = ev(2, status=None, text="still going",
+                               at=int(now[0] * 1000))
+            clock.t += 4   # idle cadence poll reads the changed draft
+            b.tick()
+            row = b.account_row()
+            self.assertTrue(row["working"])
+            self.assertEqual(row["working_since"], start_ms)
+
+    def test_session_probe_unchanged_evidence_does_not_extend_grace(self):
+        now = [1_800_000_000.0]
+        with patch("muse_cli.bridge.time.time", side_effect=lambda: now[0]):
+            b, gw, clock, events = make()
+            gw.events = [ev(1, role="user"), ev(2, text="done")]
+            activity_ms = int(now[0] * 1000) - 44 * 60_000
+            gw.events_by_session["side"] = [
+                ev(1, role="user", text="go", at=activity_ms,
+                   session_id="side")]
+            b.dispatch("connect", {})
+            b.dispatch("open", {"session_id": None})
+            b._probe_session("side", {"updated_at_ms": int(now[0] * 1000)})
+            self.assertTrue(b.account_row()["working"])
+            grace = b._session_work["side"]["grace_until_ms"]
+            # Grace is capped at activity + 45m, not probe + 2m here.
+            self.assertEqual(
+                grace, activity_ms + bridge.WORKING_ACTIVITY_FRESH_MS)
+            now[0] += 30
+            b._probe_session("side", {"updated_at_ms": int(now[0] * 1000)})
+            self.assertEqual(b._session_work["side"]["grace_until_ms"], grace)
+            self.assertTrue(b.account_row()["working"])
+            now[0] += 31   # evidence now unchanged for over 45 minutes
+            b._probe_session("side", {"updated_at_ms": int(now[0] * 1000)})
+            self.assertEqual(b._session_work["side"]["grace_until_ms"], grace)
+            self.assertFalse(b.account_row()["working"])
+
+    def test_explicit_session_status_unchanged_expires(self):
+        now = [1_800_000_000.0]
+        with patch("muse_cli.bridge.time.time", side_effect=lambda: now[0]):
+            b, gw, clock, events = make()
+            now_ms = int(now[0] * 1000)
+            gw.events = [ev(1, role="user", at=now_ms - 2000),
+                         ev(2, text="done", at=now_ms - 1000)]
+            gw.events_by_session["side"] = [
+                ev(1, role="user", text="old", at=now_ms - 2000,
+                   session_id="side"),
+                ev(2, text="answered", at=now_ms - 1000,
+                   session_id="side")]
+            gw.sessions = [{"session_id": "side", "is_thread": True,
+                            "updated_at_ms": now_ms, "snippet": "working",
+                            "status": "running", "unread_count": 0}]
+            b.dispatch("connect", {})
+            b.dispatch("open", {"session_id": None})
+            b.poll_sessions()
+            self.assertTrue(b.account_row()["working"])
+            state = b._session_work["side"]
+            activity = state["session_status_activity_at_ms"]
+            grace = state["session_status_grace_until_ms"]
+            now[0] += 44 * 60
+            gw.sessions[0]["updated_at_ms"] = int(now[0] * 1000)
+            b.poll_sessions()   # same status/snippet, fresh updated_at
+            self.assertTrue(b.account_row()["working"])
+            state = b._session_work["side"]
+            self.assertEqual(state["session_status_activity_at_ms"], activity)
+            self.assertEqual(state["session_status_grace_until_ms"], grace)
+            now[0] += 2 * 60
+            gw.sessions[0]["updated_at_ms"] = int(now[0] * 1000)
+            b.poll_sessions()
+            self.assertFalse(b.account_row()["working"])
+            self.assertEqual(b.account_row()["activity"], "idle")
+
+    def test_account_usage_quota_unknown_is_error_and_logged(self):
+        b, gw, clock, events = make()
+        log = io.StringIO()
+        with patch.object(bridge, "load_cookies", return_value="sid=secret"), \
+                patch.object(bridge.usage_store, "fetch_account_usage",
+                             return_value={"quota_known": False,
+                                           "percent_used": None}), \
+                patch("sys.stderr", log):
+            row = b.dispatch("account_usage", {})
+        self.assertIsNone(row["usage"])
+        self.assertIn("quota unknown", row["error"])
+        self.assertIn("account_usage failed for default", log.getvalue())
+        self.assertNotIn("secret", log.getvalue())
 
 
 class SwitchCacheTest(unittest.TestCase):
@@ -2625,6 +2806,25 @@ class LiveSubscriptionTest(unittest.TestCase):
             seqs = [d["status_seq"] for d in self.statuses(events)]
             self.assertEqual(seqs, sorted(seqs))
             self.assertEqual(len(set(seqs)), len(seqs))
+        finally:
+            b.drop_gw()
+
+    def test_duplicate_delta_record_does_not_resurrect_working(self):
+        b, gw, clock, events = self.make_live()
+        try:
+            gw.on_record({"event": "delta.text_append", "seq": 41,
+                          "payload": {"message_seq": 7, "text": "hi"}})
+            self.assertTrue(b.account_row()["working"])
+            gw.on_record({"event": "agent.status", "seq": 42,
+                          "payload": {"activity_code": "idle"}})
+            self.assertFalse(b.account_row()["working"])
+            # Replay behind the cursor: not new activity.
+            gw.on_record({"event": "delta.text_append", "seq": 41,
+                          "payload": {"message_seq": 7, "text": "hi"}})
+            self.assertFalse(b.account_row()["working"])
+            gw.on_record({"event": "delta.text_append", "seq": 43,
+                          "payload": {"message_seq": 8, "text": "again"}})
+            self.assertTrue(b.account_row()["working"])
         finally:
             b.drop_gw()
 

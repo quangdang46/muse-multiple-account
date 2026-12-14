@@ -1,10 +1,11 @@
 import { TextAttributes, type Renderable, type ScrollBoxRenderable, type Selection } from "@opentui/core"
 import { useKeyboard, useRenderer, useTerminalDimensions } from "@opentui/react"
-import { useEffect, useRef } from "react"
+import { useEffect, useRef, type ReactNode } from "react"
 import { isPasteImageKey } from "./attach"
 import { copyOnSelectEnabled, copyText, isCopyKey } from "./clipboard"
 import { DimsContext, useApp, useS } from "./context"
-import { plural, truncate } from "./format"
+import { plural, truncate, width as textWidth } from "./format"
+import { footerHints, kbdWidth } from "./status-line"
 import { SIDEBAR_MIN, VIEWS, sidebarVisible, type View } from "./store"
 import { theme } from "./theme"
 import { Kbd } from "./components/common"
@@ -40,39 +41,68 @@ function StatusBar(props: { width: number; inlineSend: boolean; aligned: boolean
   const tiny = props.width < (showSend ? 72 : 54)
   const compactBar = props.width < 80 || props.aligned
   // The quota status strip lives in this footer row, directly under
-  // the composer, so it costs no transcript height. It gets the
-  // space the key hints do not need; hints yield first when narrow.
+  // the composer, so it costs no transcript height. Hints yield
+  // first: footerHints drops their labels (then the call/Tab hints)
+  // as the row narrows and reserves only what the remaining hints
+  // actually render, so quota/activity are never truncated for a
+  // hint label.
   const showStatus = view === "chat" || view === "orchestrator"
-  const statusReserve = tiny ? 30 : props.aligned ? 38 : props.width >= 150 ? 62 : 60
-  const statusBudget = showStatus ? Math.max(0, props.width - statusReserve) : 0
+  const extras: { node: ReactNode; width: number }[] = []
+  const extra = (node: ReactNode, width: number) => extras.push({ node, width })
+  if (showSend && props.width >= 110) {
+    if (awaiting) extra(<text key="send" fg={theme.link}>Replying…</text>, textWidth("Replying…"))
+    else extra(<Kbd key="send" k="↵" label="Send" dim />, kbdWidth("↵", "Send"))
+  }
+  if (composing && props.width >= 132) extra(<Kbd key="cmds" k="/" label="Commands" dim />, kbdWidth("/", "Commands"))
+  if (composing && props.width >= 150) extra(<Kbd key="nl" k="Shift+↵" label="New line" dim />, kbdWidth("Shift+↵", "New line"))
+  if (composing && props.width >= 132) extra(<Kbd key="quote" k="Ctrl+R" label="Quote" dim />, kbdWidth("Ctrl+R", "Quote"))
+  if (panel && props.width >= 80 && (!showStatus || props.width >= 100)) {
+    extra(<Kbd key="move" k="↑↓" label="Move" dim />, kbdWidth("↑↓", "Move"))
+  }
+  if (panel && props.width >= (view === "files" ? 38 : 56)) {
+    for (const [key, label] of props.width >= 110 ? panel : panel.slice(0, 2)) {
+      extra(<Kbd key={key} k={key} label={label} dim />, kbdWidth(key, label))
+    }
+  }
+  if (panel && focus === "list" && !store.get().orchForm && props.width >= 70 &&
+      (!showStatus || props.width >= 100)) {
+    extra(<Kbd key="refresh" k="r" label="Refresh" dim />, kbdWidth("r", "Refresh"))
+  }
+  const tabLabelText = focus === "sidebar" ? "Back" : view === "orchestrator" ? "Region" : "Chats"
+  const hints = footerHints(props.width, {
+    showStatus,
+    chat: view === "chat",
+    callActive: call !== "idle",
+    callEnding: call === "ending",
+    callText: `📞 ${call === "connecting" ? "Connecting…" : call === "installing" ? "Installing voice…" : call === "ending" ? "Hanging up…" : "On call"}`,
+    approvals,
+    tabAvailable: props.width >= SIDEBAR_MIN,
+    tabLabelText,
+    gap: tiny ? 1 : 2,
+    extraWidths: extras.map((e) => e.width),
+  })
   return (
     <box height={compactBar ? 1 : 2} flexDirection="row" alignItems="center" backgroundColor={theme.bg} paddingX={2} border={compactBar ? [] : ["top"]} borderColor={compactBar ? undefined : theme.divider} flexShrink={0} gap={tiny ? 1 : 2}>
-      {showStatus ? <StatusLine budget={statusBudget} /> : null}
-      {showSend && props.width >= 110 ? awaiting ? <text fg={theme.link}>Replying…</text> : <Kbd k="↵" label="Send" dim /> : null}
-      {composing && props.width >= 132 ? <Kbd k="/" label="Commands" dim /> : null}
-      {composing && props.width >= 150 ? <Kbd k="Shift+↵" label="New line" dim /> : null}
-      {composing && props.width >= 132 ? <Kbd k="Ctrl+R" label="Quote" dim /> : null}
-      {panel && props.width >= 80 ? <Kbd k="↑↓" label="Move" dim /> : null}
-      {panel && props.width >= (view === "files" ? 38 : 56) ? (props.width >= 110 ? panel : panel.slice(0, 2)).map(([key, label]) => <Kbd key={key} k={key} label={label} dim />) : null}
-      {panel && focus === "list" && !store.get().orchForm && props.width >= 70 ? <Kbd k="r" label="Refresh" dim /> : null}
+      {showStatus ? <StatusLine budget={hints.budget} /> : null}
+      {extras.map((e) => e.node)}
       <box flexGrow={1} />
       {call !== "idle" ? (
-        <box flexDirection="row" flexShrink={0} gap={tiny ? 1 : 2} onMouseDown={call !== "ending" ? () => void ctl.stopVoiceCall() : undefined}>
+        <box flexDirection="row" flexShrink={0} gap={1} onMouseDown={call !== "ending" ? () => void ctl.stopVoiceCall() : undefined}>
           <text fg={call === "active" ? theme.green : theme.yellow} flexShrink={0} selectable={false}>
-            📞 {call === "connecting" ? "Connecting…" : call === "installing" ? "Installing voice…" : call === "ending" ? "Hanging up…" : "On call"}
+            {hints.callText}
           </text>
-          {call !== "ending" ? <Kbd k="Ctrl+T" label={tiny ? "" : "Hang up"} dim /> : null}
+          {call !== "ending" ? <Kbd k="Ctrl+T" label={hints.hangupLabel ? "Hang up" : ""} dim /> : null}
         </box>
-      ) : view === "chat" ? (
+      ) : hints.showCall ? (
         <box flexDirection="row" flexShrink={0} gap={1} onMouseDown={() => void ctl.startVoiceCall()}>
-          <text fg={theme.link} flexShrink={0} selectable={false} wrapMode="none">{tiny ? "📞" : "📞 Call Muse"}</text>
+          <text fg={theme.link} flexShrink={0} selectable={false} wrapMode="none">{hints.callText}</text>
           <Kbd k="Ctrl+T" dim />
         </box>
       ) : null}
-      {approvals ? <Kbd k="F2" label={tiny ? "" : plural(approvals, "approval")} dim /> : null}
-      <Kbd k="Ctrl+K" label={tiny || (panel && props.width < 70) || (showStatus && props.width < 150) ? "Palette" : "Command palette"} dim />
-      {props.width >= SIDEBAR_MIN && !(showStatus && props.width < 130) ? <Kbd k="Tab" label={focus === "sidebar" ? "Back" : view === "orchestrator" ? "Region" : "Chats"} dim /> : null}
-      <Kbd k="F1" label={tiny || (showStatus && props.width < 130) ? "" : "Help"} dim />
+      {approvals ? <Kbd k="F2" label={hints.approvalsLabel ? plural(approvals, "approval") : ""} dim /> : null}
+      <Kbd k="Ctrl+K" label={panel && props.width < 70 && !showStatus ? "Palette" : hints.paletteLabel} dim />
+      {hints.showTab ? <Kbd k="Tab" label={hints.tabLabel ? tabLabelText : ""} dim /> : null}
+      <Kbd k="F1" label={hints.f1Label ? "Help" : ""} dim />
     </box>
   )
 }
@@ -548,6 +578,12 @@ export function App() {
     if (key.ctrl && name === "t") {
       if (s.voiceCall !== "idle") return done(), void ctl.stopVoiceCall()
       if (!s.overlay && s.view === "chat") return done(), void ctl.startVoiceCall()
+    }
+    // Ctrl+U force-retries the focused account's quota refresh,
+    // clearing any failure backoff (the "quota ! Ctrl+U" segment).
+    if (key.ctrl && name === "u") {
+      return done(), void ctl.retryUsage(
+        s.view === "orchestrator" ? s.orchestrator.data?.orchestrator_account ?? undefined : undefined)
     }
     if (s.overlay) {
       // The login picker owns Esc (cancel-wait first, then close).

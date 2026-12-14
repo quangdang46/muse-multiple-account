@@ -1,7 +1,7 @@
 import { ATTACH_MAX_COUNT, attachmentFromBytes, imagePathFromPaste, mimeFromName, type Attachment } from "./attach"
 import { Bridge, BridgeError } from "./bridge"
 import { readClipboardImage } from "./clipboard"
-import { sortTasks, usageDetail } from "./format"
+import { accountUsagePercent, sortTasks, usageDetail } from "./format"
 import {
   accountAlias, loginProfileView, mentionCandidates, parseAliasArg, parseGoalArg,
   parseNeedsReply, type Mention,
@@ -156,9 +156,16 @@ export class Controller {
    *  refresh timers, so send/reply triggers cannot hammer usage. */
   private usageAttemptAt = new Map<string, number>()
   private usageRefreshTimers = new Map<string, ReturnType<typeof setTimeout>>()
+  /** When each pending usage timer fires, so a later schedule never
+   *  replaces (and loses) an earlier retry. */
+  private usageRefreshDue = new Map<string, number>()
   private usageFailures = new Map<string, number>()
   /** Minimum gap between account_usage attempts per account. Tests shrink it. */
   usageMinIntervalMs = 20_000
+  /** account_usage deadline: the bridge's own total budget for the
+   *  call is ~50 s, so a shorter client timeout abandoned requests
+   *  the bridge was about to answer and left quota loading. */
+  usageTimeoutMs = 50_000
   private syncPromise: Promise<{ sum: ChromeSyncSummary | null; error?: string }> | null = null
   /** Echoes that already retired a bubble; history reloads must not
    *  spend the same echo on a later pending send. */
@@ -675,13 +682,22 @@ export class Controller {
       this.usagePending.add(id)
       this.usageAttemptAt.set(id, Date.now())
       try {
-        const res = await this.bridge.request("account_usage", { account_id: id }, 30_000)
+        const res = await this.bridge.request("account_usage", { account_id: id }, this.usageTimeoutMs)
+        // A payload without usage state (quota_known false) is a
+        // failure even when the bridge sent no error string: record
+        // a short reason so the status line shows "quota ! Ctrl+U"
+        // instead of loading forever.
+        const reason = res.error ??
+          (res.usage?.quota_known === false ? "quota unknown"
+            : !res.usage ? "usage unavailable" : null)
         this.patchAccount(id, res.usage
-          ? { usage: res.usage, usage_error: res.error ?? null }
-          : { usage_error: res.error ?? "usage unavailable" })
-        // Unknown quota (error or payload without usage state) retries
-        // with backoff instead of sitting at "quota ?" until the 5m tick.
-        if (!res.usage || res.error || res.usage.quota_known === false) {
+          ? { usage: res.usage, usage_error: reason }
+          : { usage_error: reason })
+        if (reason) {
+          // console.error lands in tui.log (stderr is redirected).
+          console.error(`[usage] account ${id} quota refresh failed: ${reason}`)
+          // Unknown/failed quota retries with backoff instead of
+          // sitting at "quota !" until the 5m tick.
           const fails = (this.usageFailures.get(id) ?? 0) + 1
           this.usageFailures.set(id, fails)
           this.scheduleUsageRefresh(id, Math.min(30_000 * 2 ** (fails - 1), 240_000))
@@ -689,7 +705,9 @@ export class Controller {
           this.usageFailures.delete(id)
         }
       } catch (e) {
-        this.patchAccount(id, { usage_error: errText(e) })
+        const reason = errText(e)
+        console.error(`[usage] account ${id} quota refresh failed: ${reason}`)
+        this.patchAccount(id, { usage_error: reason })
         const fails = (this.usageFailures.get(id) ?? 0) + 1
         this.usageFailures.set(id, fails)
         this.scheduleUsageRefresh(id, Math.min(30_000 * 2 ** (fails - 1), 240_000))
@@ -699,6 +717,36 @@ export class Controller {
     }))
   }
 
+  /** Force an immediate quota refresh for one account (Ctrl+U, or
+   *  clicking a loading/failed quota segment): clears any pending
+   *  retry timer and failure backoff first. A refresh already in
+   *  flight is reported instead of doubled. */
+  async retryUsage(accountId?: string) {
+    const id = accountId ?? this.s.activeAccountId
+    if (!id) return
+    if (this.usagePending.has(id)) {
+      console.error(`[usage] account ${id} quota retry skipped: refresh already pending`)
+      this.toast("Quota refresh already running")
+      return
+    }
+    const timer = this.usageRefreshTimers.get(id)
+    if (timer) clearTimeout(timer)
+    this.usageRefreshTimers.delete(id)
+    this.usageRefreshDue.delete(id)
+    this.usageFailures.delete(id)
+    this.usageAttemptAt.delete(id)
+    // Unknown quota reads as loading while the retry runs; a known
+    // (stale) number stays until the retry replaces it.
+    const account = this.s.accounts.find((a) => a.id === id)
+    if (account && accountUsagePercent(account) === undefined) {
+      this.patchAccount(id, { usage_error: null })
+    }
+    await this.refreshUsage([id])
+    const after = this.s.accounts.find((a) => a.id === id)
+    if (after?.usage_error) this.toast(`Quota refresh failed: ${after.usage_error}`, "error")
+    else this.toast("Quota updated", "success")
+  }
+
   /** Refresh one account's quota soon (after a send lands or a reply
    *  finishes), throttled to one attempt per 20 s per account: a
    *  burst of turns coalesces into a single trailing refresh. */
@@ -706,14 +754,35 @@ export class Controller {
     if (!accountId) return
     const since = Date.now() - (this.usageAttemptAt.get(accountId) ?? 0)
     const wait = Math.max(delayMs, this.usageMinIntervalMs - since)
+    const due = Date.now() + wait
+    // An already-pending earlier retry wins: replacing it with a
+    // later one (e.g. a post-turn schedule landing over a failure
+    // backoff, or vice versa) must not lose or delay the retry.
+    const pendingDue = this.usageRefreshDue.get(accountId)
+    if (pendingDue !== undefined && pendingDue <= due) return
     const old = this.usageRefreshTimers.get(accountId)
     if (old) clearTimeout(old)
+    this.armUsageTimer(accountId, wait)
+  }
+
+  private armUsageTimer(accountId: string, wait: number) {
     const timer = setTimeout(() => {
       this.usageRefreshTimers.delete(accountId)
-      if (this.s.phase === "ready") void this.refreshUsage([accountId])
+      this.usageRefreshDue.delete(accountId)
+      if (!this.s.accounts.some((a) => a.id === accountId)) return
+      if (this.s.phase === "fatal") return
+      if (this.s.phase !== "ready") {
+        // Not booted yet: re-arm instead of dropping the retry. (A
+        // refresh already in flight needs no re-arm — its own
+        // outcome schedules the backoff or clears it.)
+        this.armUsageTimer(accountId, 5_000)
+        return
+      }
+      if (!this.usagePending.has(accountId)) void this.refreshUsage([accountId])
     }, wait)
     ;(timer as any)?.unref?.()
     this.usageRefreshTimers.set(accountId, timer)
+    this.usageRefreshDue.set(accountId, Date.now() + wait)
   }
 
   private startUsageTimer() {
@@ -2528,6 +2597,7 @@ export class Controller {
     clearInterval(this.usageTimer)
     for (const t of this.usageRefreshTimers.values()) clearTimeout(t)
     this.usageRefreshTimers.clear()
+    this.usageRefreshDue.clear()
     for (const u of this.unsubs) u()
   }
 }

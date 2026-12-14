@@ -14,8 +14,9 @@ const LEVEL_COLOR: Record<StatusSegment["level"], string> = {
 
 /** Quota/account status strip shown in the footer row directly under
  *  the composer (chat: focused account; orchestrator: the
- *  orchestrator account). One line, fitted to `budget` cells; the
- *  quota segment opens the usage detail on click. */
+ *  orchestrator account). One line, fitted to `budget` cells; a known
+ *  quota opens the usage detail on click, a loading/failed one
+ *  force-retries the refresh instead. */
 export function StatusLine(props: { budget: number }) {
   const { ctl } = useApp()
   const view = useS((s) => s.view)
@@ -41,7 +42,9 @@ export function StatusLine(props: { budget: number }) {
         <box
           key={s.key}
           flexShrink={0}
-          onMouseDown={s.key === "quota" ? () => void ctl.showUsage(account.id) : undefined}
+          onMouseDown={s.key === "quota"
+            ? () => void (s.quotaState === "known" ? ctl.showUsage(account.id) : ctl.retryUsage(account.id))
+            : undefined}
         >
           <text fg={LEVEL_COLOR[s.level]} selectable={false} wrapMode="none">
             {`${i ? " · " : ""}${s.text}`}
