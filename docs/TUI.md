@@ -170,10 +170,14 @@ Accounts, goals and tasks carry short `@alias` tags (from the
 bridge `alias` field / board `account_aliases`, derived locally
 when absent) shown beside long names in lists, chat and
 autocomplete; `/alias @old new` in the orchestrator composer
-renames one (bridge action `set_alias`). Typing `@` in the
-orchestrator composer autocompletes accounts (alias + name +
-status + policy), goals, open tasks and Needs-You items; `↑↓`,
-`Tab`/`Enter` or click inserts `@alias`, and known mentions are
+renames one (bridge action `set_alias`). Typing `@` in either
+composer (main chat or orchestrator, at any cursor position, and
+from any Orchestrator panel, which seeds the chat box) opens
+suggestions immediately — accounts first (alias + name + status +
+policy, from the account list even with an empty board or no
+orchestrator picked yet), then Needs-You items, goals and open
+tasks; `↑↓`, `Tab`/`Enter` or click inserts `@alias` keeping the
+text after the cursor, `Esc` closes, and known mentions are
 highlighted in the transcript. `/goal @<account> <ask>` shows a
 "→ worker" chip naming the tagged worker before sending.
 Needs-You items are two-line summaries with stable codes

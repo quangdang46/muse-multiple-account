@@ -5,8 +5,8 @@ import { Bridge } from "../src/bridge"
 import { AppContext } from "../src/context"
 import { Controller } from "../src/controller"
 import {
-  aliasBase, loginProfileView, mentionSegments, needsCodes, parseAliasArg,
-  parseGoalArg, parseNeedsReply, questionViews, specView,
+  aliasBase, applyMention, loginProfileView, mentionSegments, mentionToken,
+  needsCodes, parseAliasArg, parseGoalArg, parseNeedsReply, questionViews, specView,
 } from "../src/mentions"
 import { Store } from "../src/store"
 import { createFakeTransport, type FakeOptions } from "./fake"
@@ -90,7 +90,63 @@ describe("mentions helpers", () => {
   })
 })
 
+describe("mention token positions", () => {
+  test("@ triggers at start, after space/punct, mid-text at cursor", () => {
+    expect(mentionToken("@")).toEqual({ query: "", start: 0, end: 1 })
+    expect(mentionToken("hi @wr")).toEqual({ query: "wr", start: 3, end: 6 })
+    expect(mentionToken("/goal @")).toEqual({ query: "", start: 6, end: 7 })
+    expect(mentionToken("(@wr) tail", 4)).toEqual({ query: "wr", start: 1, end: 4 })
+    expect(mentionToken("mail a@b")).toBeNull()
+    expect(mentionToken("done @wrk ")).toBeNull()
+    const token = mentionToken("ping @wr please", 8)!
+    expect(applyMention("ping @wr please", token, "wrk"))
+      .toEqual({ text: "ping @wrk please", cursor: 9 })
+    expect(applyMention("@", mentionToken("@")!, "wrk"))
+      .toEqual({ text: "@wrk ", cursor: 5 })
+  })
+})
+
 describe("orchestrator mentions + alias + needs reply", () => {
+  test("@ from a panel seeds the composer and opens suggestions", async () => {
+    const { frame, openOrch, setup: s } = await mount()
+    await openOrch()
+    await s.mockInput.typeText("@")
+    const menu = await frame((x) => x.includes("@wrk") && x.includes("Work"))
+    expect(menu).toContain("choose")
+    s.mockInput.pressEscape()
+    await frame((x) => !x.includes("Tab/Enter/click tag"))
+  })
+
+  test("bare @ in the composer lists accounts/goals/tasks/needs", async () => {
+    const { frame, openOrch, setup: s } = await mount()
+    await openOrch()
+    s.mockInput.pressKey("i")
+    await frame((x) => x.includes("▸ CHAT"))
+    await s.mockInput.typeText("@")
+    const menu = await frame((x) => x.includes("@n1") && x.includes("@per"))
+    expect(menu).toContain("Personal")
+  })
+
+  test("@ works before an orchestrator is picked (board empty)", async () => {
+    const { frame, openOrch, setup: s } = await mount(160, 50, { orchNoAccount: true })
+    await openOrch()
+    await s.mockInput.typeText("@")
+    const menu = await frame((x) => x.includes("@wrk") && x.includes("Work"))
+    expect(menu).toContain("choose")
+  })
+
+  test("main composer: @ suggests accounts and inserts the alias", async () => {
+    const { frame, setup: s } = await mount()
+    await frame((x) => x.includes("Message your Muse"))
+    await s.mockInput.typeText("ping @")
+    const menu = await frame((x) => x.includes("@wrk") && x.includes("Work"))
+    expect(menu).toContain("choose")
+    await s.mockInput.typeText("wr")
+    await frame((x) => x.includes("@wrk"))
+    s.mockInput.pressTab()
+    await frame((x) => x.includes("ping @wrk"))
+  })
+
   test("@ autocomplete inserts @alias; /goal @worker chip + wire payload", async () => {
     const { chatSends, frame, openOrch, setup: s } = await mount()
     await openOrch()

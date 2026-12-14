@@ -93,9 +93,9 @@ export function needsCodes(
   return codes
 }
 
-/** Every @mention the orchestrator composer can complete, in the order
- *  the menu shows them for an empty query: needs-you first (most urgent),
- *  then accounts, goals, tasks. Aliases are unique across kinds. */
+/** Every @mention a composer can complete, in the order the menu shows
+ *  them for an empty query: accounts first (what @ usually means), then
+ *  needs-you, goals, tasks. Aliases are unique across kinds. */
 export function mentionCandidates(
   accounts: Account[], board: OrchestratorBoard | null | undefined,
   approvals: Approval[], inbox: OrchInboxItem[],
@@ -103,6 +103,15 @@ export function mentionCandidates(
   const out: Mention[] = []
   const taken = new Set<string>()
   const codes = needsCodes(approvals, inbox)
+  for (const a of accounts) {
+    const alias = unique(accountAlias(a, board), taken)
+    out.push({
+      kind: "account", alias, account_id: a.id, label: a.label,
+      detail: accountActivity(a).replace(/_/g, " ") +
+        (board?.orchestrator_account === a.id ? " · orchestrator" : "") +
+        ` · auto-approve ${a.auto_approve ?? "off"}`,
+    })
+  }
   for (const a of approvals) {
     const code = codes.get(a.id)!
     taken.add(code)
@@ -121,15 +130,6 @@ export function mentionCandidates(
       account_id: item.account_id ?? undefined,
       label: oneLine(item.title || item.text),
       detail: item.kind.replace(/_/g, " "),
-    })
-  }
-  for (const a of accounts) {
-    const alias = unique(accountAlias(a, board), taken)
-    out.push({
-      kind: "account", alias, account_id: a.id, label: a.label,
-      detail: accountActivity(a).replace(/_/g, " ") +
-        (board?.orchestrator_account === a.id ? " · orchestrator" : "") +
-        ` · auto-approve ${a.auto_approve ?? "off"}`,
     })
   }
   ;(board?.goals ?? []).forEach((g, i) => {
@@ -169,12 +169,32 @@ export function mentionMatches(candidates: Mention[], query: string): Mention[] 
     .map((x) => x.m)
 }
 
-/** The @token at the end of the composer text, if one is being typed.
- *  Returns the token start so picking a row can replace exactly it. */
-export function mentionToken(text: string): { query: string; start: number } | null {
-  const m = text.match(/(^|\s)@([a-zA-Z0-9_-]*)$/)
+export type MentionToken = { query: string; start: number; end: number }
+
+/** The @token ending at the cursor, if one is being typed there. Any
+ *  position counts — start of text, after whitespace or opening
+ *  punctuation, mid-message with text after the cursor — so typing @
+ *  always offers suggestions, not only at the very end. */
+export function mentionToken(text: string, cursor = text.length): MentionToken | null {
+  const at = Math.max(0, Math.min(cursor, text.length))
+  const m = text.slice(0, at).match(/(^|[\s([{<"':;,])@([a-zA-Z0-9_-]*)$/)
   if (!m) return null
-  return { query: m[2]!, start: text.length - m[2]!.length - 1 }
+  return { query: m[2]!, start: at - m[2]!.length - 1, end: at }
+}
+
+/** Replace the @token with "@alias", keeping the text after the cursor.
+ *  A separating space is added unless one (or closing punctuation)
+ *  already follows. Returns the new text and cursor position. */
+export function applyMention(
+  text: string, token: MentionToken, alias: string,
+): { text: string; cursor: number } {
+  const suffix = text.slice(token.end)
+  const space = suffix && !/^[\s)\]}>"'.,;:!?]/.test(suffix) ? " " : suffix ? "" : " "
+  const inserted = `@${alias}${space}`
+  return {
+    text: text.slice(0, token.start) + inserted + suffix,
+    cursor: token.start + inserted.length,
+  }
 }
 
 /** All @aliases mentioned in a text, in order, deduped. */

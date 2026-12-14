@@ -2272,17 +2272,17 @@ export class Controller {
     else void this.loadOrchChat()
   }
 
-  /** Focus the chat composer (or the account picker when none is set).
+  /** Focus the chat composer. Even with no orchestrator picked yet the
+   *  composer takes focus (the picker above it is driven with ↑↓ +
+   *  Enter on an empty box), so typing @ always offers mentions.
    *  The chat is the center panel, so focusing it leaves any detail. */
   focusOrchChat(seed?: string) {
-    const hasOrchestrator = !!this.s.orchestrator.data?.orchestrator_account ||
-      !!this.s.orchChat.data?.account_id
     this.store.set({
       orchRegion: "chat",
       orchDetail: null,
       orchForm: null,
       orchNeedsDetail: null,
-      focus: hasOrchestrator ? "composer" : "list",
+      focus: "composer",
       ...(seed ? { orchComposerSeed: { text: seed, nonce: Date.now() } } : {}),
     })
   }

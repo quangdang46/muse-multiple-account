@@ -6,10 +6,11 @@ import type { Controller } from "../controller"
 import { useApp, useDims, useNow, useS, useTick } from "../context"
 import { accountUsagePercent, ago, oneLine, timestampMs, truncate, width } from "../format"
 import {
-  accountAlias, aliasTag, goalAlias, mentionCandidates, mentionMatches,
+  accountAlias, aliasTag, applyMention, goalAlias, mentionCandidates, mentionMatches,
   mentionSegments, mentionToken, needsCodes, parseGoalArg, questionViews,
   specView, taskAlias, type Mention,
 } from "../mentions"
+import { MentionMenu } from "./MentionMenu"
 import type { Account, Approval, OrchGoal, OrchInboxItem, OrchSpec, OrchTask } from "../protocol"
 import { orchSlashSuggestions } from "../slash-complete"
 import type { OrchRegion, State } from "../store"
@@ -430,6 +431,7 @@ function OrchComposer(props: { focused: boolean; disabled: boolean; hint: string
   const ta = useRef<TextareaRenderable>(null)
   const seeded = useRef(0)
   const [text, setText] = useState("")
+  const [cursor, setCursor] = useState(0)
   const [lines, setLines] = useState(1)
   const [pick, setPick] = useState(0)
   const [dismissed, setDismissed] = useState<string | null>(null)
@@ -438,11 +440,13 @@ function OrchComposer(props: { focused: boolean; disabled: boolean; hint: string
   const approvals = useS((s) => s.approvals)
   const matches = useMemo(() => orchSlashSuggestions(text), [text])
   const selected = Math.min(pick, Math.max(0, matches.length - 1))
-  const menuOpen = props.focused && !props.disabled && dismissed !== text && matches.length > 0 &&
+  const menuOpen = props.focused && dismissed !== text && matches.length > 0 &&
     !(matches.length === 1 && matches[0]!.label === text)
-  // @mention menu: an @token being typed at the end of the text. It wins
-  // over the slash menu ("/goal @wr" is a mention, not a command).
-  const token = mentionToken(text)
+  // @mention menu: an @token ending at the cursor, anywhere in the
+  // text. It wins over the slash menu ("/goal @wr" is a mention, not a
+  // command) and works before an orchestrator account is picked —
+  // candidates come from the account list, board or no board.
+  const token = mentionToken(text, cursor)
   const candidates = useMemo(() => {
     const covered = new Set(approvals.map((a) => a.id))
     const inbox = (board?.inbox ?? []).filter((i) =>
@@ -453,10 +457,10 @@ function OrchComposer(props: { focused: boolean; disabled: boolean; hint: string
     () => (token ? mentionMatches(candidates, token.query).slice(0, 8) : []),
     [candidates, token?.query]) // eslint-disable-line react-hooks/exhaustive-deps
   const mentionSel = Math.min(pick, Math.max(0, mentionList.length - 1))
-  const mentionOpen = props.focused && !props.disabled && !!token &&
+  const mentionOpen = props.focused && !!token &&
     dismissed !== text && mentionList.length > 0 &&
     !(mentionList.length === 1 && mentionList[0]!.alias === token.query.toLowerCase())
-  const surface = props.focused && !props.disabled ? theme.card : theme.surface
+  const surface = props.focused ? theme.card : theme.surface
   // "/goal @wrk …" — show exactly which worker is tagged, before sending.
   const goalTag = useMemo(() => {
     const m = text.match(/^\/goal\b\s*(.*)$/s)
@@ -472,6 +476,7 @@ function OrchComposer(props: { focused: boolean; disabled: boolean; hint: string
     const t = ta.current
     if (!t) return
     setText(t.plainText)
+    setCursor(t.editBuffer.cellOffsetToStringIndex(t.cursorOffset))
     // Only ever flip to non-empty here: onContentChange can lag a fast
     // "@n1" and a stale empty read would re-arm the question card's
     // number keys mid-token. Empty is set explicitly on submit/clear.
@@ -483,14 +488,16 @@ function OrchComposer(props: { focused: boolean; disabled: boolean; hint: string
 
   function pickMention(m: Mention) {
     if (!token) return
-    setValue(`${text.slice(0, token.start)}@${m.alias} `)
+    const next = applyMention(text, token, m.alias)
+    setValue(next.text, next.cursor)
   }
 
-  function setValue(v: string) {
+  function setValue(v: string, at?: number) {
     const t = ta.current
     if (!t) return
     t.setText(v)
-    t.gotoBufferEnd()
+    if (at == null) t.gotoBufferEnd()
+    else t.cursorOffset = t.editBuffer.stringIndexToCellOffset(at)
     store.set({ orchComposerEmpty: !v.trim() })
     sync()
     setTimeout(sync, 16)
@@ -507,9 +514,18 @@ function OrchComposer(props: { focused: boolean; disabled: boolean; hint: string
 
   function submit() {
     const t = ta.current
-    if (!t || props.disabled) return
+    if (!t) return
     let value = t.plainText
     if (mentionOpen) return pickMention(mentionList[mentionSel]!)
+    if (props.disabled) {
+      // No orchestrator yet: Enter on an empty box picks the highlighted
+      // account above; with text, say what is missing instead of silence.
+      if (!value.trim()) {
+        const account = accounts[Math.min(store.get().orchPickerIndex, accounts.length - 1)]
+        if (account) void ctl.setOrchestrator(account.id)
+      } else ctl.toast("Pick an orchestrator account above first (↑↓ + Enter on an empty box)", "info")
+      return
+    }
     if (menuOpen) {
       const c = matches[selected]!
       if (!c.submit) return setValue(c.insert)
@@ -528,7 +544,7 @@ function OrchComposer(props: { focused: boolean; disabled: boolean; hint: string
   }
 
   useKeyboard((key) => {
-    if (!props.focused || props.disabled) return
+    if (!props.focused) return
     // A printable key means the box is about to be non-empty; flip the
     // flag synchronously so a fast "@n1" digit is not eaten by the
     // question card's number-key answers before onContentChange syncs.
@@ -560,21 +576,17 @@ function OrchComposer(props: { focused: boolean; disabled: boolean; hint: string
       const n = mentionOpen ? mentionList.length : matches.length
       const d = key.name === "up" ? -1 : 1
       setPick((p) => (Math.min(p, n - 1) + d + n) % n)
+      return
+    }
+    // No orchestrator yet and no menu open: ↑↓ move the account picker.
+    if (props.disabled && !text && (key.name === "up" || key.name === "down")) {
+      key.preventDefault()
+      const cur = Math.min(store.get().orchPickerIndex, Math.max(0, accounts.length - 1))
+      const next = Math.max(0, Math.min(accounts.length - 1, cur + (key.name === "up" ? -1 : 1)))
+      store.set({ orchPickerIndex: next })
     }
   })
 
-  if (props.disabled) {
-    return (
-      <box flexShrink={0} backgroundColor={theme.surface} border={["left"]}
-        borderStyle="single" borderColor={theme.divider} paddingX={1} height={1}>
-        <text fg={theme.textFaint} wrapMode="none" selectable={false}>
-          {truncate(props.hint, Math.max(10, props.width - 4))}
-        </text>
-      </box>
-    )
-  }
-  const kindIcon = (m: Mention) =>
-    m.kind === "account" ? "◆" : m.kind === "goal" ? "◎" : m.kind === "task" ? "▸" : "⚠"
   return (
     <box flexDirection="column" flexShrink={0}>
       {goalTag ? (
@@ -591,34 +603,9 @@ function OrchComposer(props: { focused: boolean; disabled: boolean; hint: string
         </box>
       ) : null}
       {mentionOpen ? (
-        <box flexDirection="column" marginBottom={1} border={["left"]} borderColor={theme.metaBlue}
-          backgroundColor={theme.surface} paddingX={1}>
-          {mentionList.map((m, i) => {
-            const on = i === mentionSel
-            return (
-              <box key={`${m.kind}-${m.alias}`} flexDirection="row" height={1} paddingX={1} gap={1}
-                backgroundColor={on ? theme.selection : undefined}
-                onMouseDown={() => pickMention(m)}>
-                <text fg={m.kind === "needs" ? theme.red : theme.link} selectable={false} wrapMode="none">
-                  {kindIcon(m)}
-                </text>
-                <text selectable={false} wrapMode="none">
-                  <span fg={on ? "#FFFFFF" : theme.link} attributes={TextAttributes.BOLD}>{`@${m.alias}`}</span>
-                  <span fg={theme.text}>{` ${truncate(m.label, Math.max(10, props.width - m.alias.length - m.detail.length - 14))}`}</span>
-                </text>
-                <box flexGrow={1} />
-                <text fg={on ? theme.text : theme.textMuted} selectable={false} wrapMode="none">
-                  {truncate(m.detail, 34)}
-                </text>
-              </box>
-            )
-          })}
-          <box flexDirection="row" height={1} paddingX={1}>
-            <text fg={theme.textFaint} selectable={false} wrapMode="none">
-              ↑↓ choose · Tab/Enter/click tag · @n1 + text replies to Needs You · Esc close
-            </text>
-          </box>
-        </box>
+        <MentionMenu list={mentionList} selected={mentionSel} width={props.width}
+          footer="↑↓ choose · Tab/Enter/click tag · @n1 + text replies to Needs You · Esc close"
+          onPick={pickMention} />
       ) : null}
       {menuOpen && !mentionOpen ? (
         <box flexDirection="column" marginBottom={1} border={["left"]} borderColor={theme.divider}
@@ -653,7 +640,9 @@ function OrchComposer(props: { focused: boolean; disabled: boolean; hint: string
           <textarea
             ref={ta}
             focused={props.focused}
-            placeholder=" Message the orchestrator — @mention, /goal, /login, /status"
+            placeholder={props.disabled
+              ? ` ${props.hint} — @mention still works`
+              : " Message the orchestrator — @mention, /goal, /login, /status"}
             placeholderColor={props.focused ? theme.textSoft : theme.textFaint}
             textColor={theme.text}
             focusedTextColor="#FFFFFF"
@@ -666,6 +655,7 @@ function OrchComposer(props: { focused: boolean; disabled: boolean; hint: string
             keyBindings={COMPOSER_KEYS}
             onSubmit={submit}
             onContentChange={sync}
+            onCursorChange={sync}
             flexGrow={1}
           />
           <box flexShrink={0} onMouseDown={() => submit()}>
@@ -1720,7 +1710,8 @@ export function Orchestrator(props: { width: number }) {
       ]} />
       {accounts.map((a, i) => {
         const mark = workerMark(a, tick)
-        const on = region === "chat" && focused && i === Math.min(pickerIndex, Math.max(0, accounts.length - 1))
+        const on = region === "chat" && (focused || focus === "composer") && !overlay &&
+          i === Math.min(pickerIndex, Math.max(0, accounts.length - 1))
         return (
           <box key={a.id} flexDirection="row" gap={1} paddingLeft={1} flexShrink={0}
             backgroundColor={on ? theme.selection : undefined}

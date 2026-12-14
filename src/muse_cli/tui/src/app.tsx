@@ -371,6 +371,7 @@ export function App() {
       if (name === "tab") return ctl.focusOrchChat(), true
       if (name === "i") return ctl.focusOrchChat(), true
       if (name === "/") return ctl.focusOrchChat("/"), true
+      if (name === "@") return ctl.focusOrchChat("@"), true
       if (name === "up" || name === "k") return set(cur - 1), true
       if (name === "down" || name === "j") return set(cur + 1), true
       // No g=home here: g is Send instruction in the task detail.
@@ -424,6 +425,8 @@ export function App() {
     }
     // No orchestrator account yet: the chat region is the account picker.
     if (region === "chat") {
+      if (name === "@") return ctl.focusOrchChat("@"), true
+      if (name === "i") return ctl.focusOrchChat(), true
       const n = s.accounts.length
       const cur = Math.min(s.orchPickerIndex, Math.max(0, n - 1))
       if (name === "tab") return cycle(shift ? -1 : 1)
@@ -451,6 +454,7 @@ export function App() {
     if (name === "left" || name === "h") return cycle(-1)
     if (name === "i") return ctl.focusOrchChat(), true
     if (name === "/") return ctl.focusOrchChat("/"), true
+    if (name === "@") return ctl.focusOrchChat("@"), true
     if (name === "up" || name === "k") return set(cur - 1), true
     if (name === "down" || name === "j") return set(cur + 1), true
     if (name === "home") return set(0), true
@@ -587,6 +591,8 @@ export function App() {
     // keyboard (Tab/Esc/slash menu/fields); globals above still apply.
     // The Needs-You reply box owns it too (Esc there backs out).
     if (s.view === "orchestrator" && (s.focus === "composer" || s.orchForm || s.orchNeedsDetail)) return
+    if (s.view === "orchestrator" && s.focus === "list" && (name === "@" || (key.shift && name === "2")))
+      return done(), void orchKey("@", key.shift)
     const digit = /^[1-9]$/.test(name) && Number(name) <= VIEWS.length ? Number(name) : 0
     if (digit && (key.meta || key.option || s.focus !== "composer")) return done(), ctl.go(VIEWS[digit - 1]!.id)
     // Tab completes a slash command; the composer handles that itself.

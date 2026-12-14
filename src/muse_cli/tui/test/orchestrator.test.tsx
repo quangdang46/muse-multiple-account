@@ -340,7 +340,9 @@ describe("Orchestrator chat", () => {
     // Tab goals -> needs -> chat (the picker).
     s.mockInput.pressTab(); s.mockInput.pressTab()
     await frame((x) => x.includes("▸ CHAT") && x.includes("[↵] Make orchestrator"))
-    expect(store.get().focus).toBe("list")
+    // The composer takes focus even before an orchestrator is picked
+    // (so @mentions work); ↑↓ + Enter on the empty box drives the picker.
+    expect(store.get().focus).toBe("composer")
     s.mockInput.pressArrow("down") // Personal -> Work
     s.mockInput.pressEnter()
     const g = await frame((x) => x.includes("I am your orchestrator now"))
