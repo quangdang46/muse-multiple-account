@@ -96,11 +96,11 @@ class DemoMcpTest(unittest.TestCase):
                                     "approval_accounts", "approvals",
                                     "idle")},
             {"working": 1, "thinking": 1, "approval_accounts": 1,
-             "approvals": 1, "idle": 1})
+             "approvals": 6, "idle": 1})
         rows = {r["id"]: r for r in structured["accounts"]}
         self.assertEqual(rows["personal"]["activity"], "idle")
         self.assertEqual(rows["work"]["activity"], "approval")
-        self.assertEqual(rows["work"]["pending_approvals"], 1)
+        self.assertEqual(rows["work"]["pending_approvals"], 6)
         self.assertTrue(rows["research"]["working"])
         self.assertEqual(rows["research"]["activity_label"], "working")
         self.assertIsNotNone(rows["research"]["working_since"])
@@ -159,7 +159,7 @@ class DemoMcpTest(unittest.TestCase):
     def test_approvals_and_decide(self):
         result = call(self.server, "muse_approvals")
         pending = result["structuredContent"]["pending"]
-        self.assertEqual(len(pending), 1)
+        self.assertEqual(len(pending), 6)
         self.assertEqual(pending[0]["account_id"], "work")
         decided = call(self.server, "muse_approval_decide", {
             "account": "Work", "approval_id": pending[0]["id"],
@@ -168,7 +168,10 @@ class DemoMcpTest(unittest.TestCase):
         self.assertEqual(decided["structuredContent"]["option"]["kind"],
                          "deny")
         again = call(self.server, "muse_approvals", {"account": "work"})
-        self.assertEqual(again["structuredContent"]["pending"], [])
+        self.assertEqual(len(again["structuredContent"]["pending"]), 5)
+        self.assertNotIn(pending[0]["id"],
+                         [r["id"] for r in
+                          again["structuredContent"]["pending"]])
 
     def test_usage_all_accounts(self):
         result = call(self.server, "muse_usage")

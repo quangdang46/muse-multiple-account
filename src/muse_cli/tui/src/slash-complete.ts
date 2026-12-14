@@ -19,6 +19,8 @@ export const SLASH = [
   { cmd: "/rename-account", args: "[name|number]", desc: "Rename an account" },
   { cmd: "/remove-account", args: "[name|number]", desc: "Remove an account" },
   { cmd: "/auto-approve", args: "[off|safe|all] [account]", desc: "Auto-approve permissions" },
+  { cmd: "/login", args: "", desc: "Pick a browser profile to sign in / import" },
+  { cmd: "/alias", args: "@old new", desc: "Rename an account @alias" },
   { cmd: "/rescan", args: "", desc: "Auto-import accounts from Chrome profiles" },
   { cmd: "/paste-image", args: "", desc: "Attach the clipboard image (Ctrl+V)" },
   { cmd: "/attach", args: "<path>", desc: "Attach an image file" },
@@ -234,8 +236,10 @@ export function slashSuggestions(text: string, accounts: Account[], activeAccoun
 /** Orchestrator chat commands: /goal asks for a proposal, the rest are
  *  handled locally by the controller (board summary, kill switch). */
 export const ORCH_SLASH = [
-  { cmd: "/goal", args: "<description>", desc: "Ask the orchestrator to propose a goal" },
+  { cmd: "/goal", args: "[--fast] [@worker] <description>", desc: "Propose a goal (--fast skips questions)" },
   { cmd: "/status", args: "", desc: "Board summary, right here in chat" },
+  { cmd: "/login", args: "", desc: "Pick a browser profile to sign in / import" },
+  { cmd: "/alias", args: "@old new", desc: "Rename an @alias (account, goal, task)" },
   { cmd: "/pause", args: "", desc: "Pause all orchestration (kill switch)" },
   { cmd: "/resume", args: "", desc: "Resume orchestration" },
 ]

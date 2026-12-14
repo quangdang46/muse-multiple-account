@@ -106,7 +106,7 @@ python -m muse_cli.bridge  (muse_cli/bridge.py)  ── owns the Gateway
   refreshes, `Esc` closes, and `F2` reopens. Known deadlines clear requests
   locally even if the approval service is unavailable or Muse disconnects.
 - The account list is one line per account: a status icon, the label, then
-  usage, unread, `^N`, `✎` rename and `✕` remove. The icon is an animated
+  usage, unread, the auto-approve badge `aa:off|safe|all`, `^N`, `✎` rename and `✕` remove (long labels also carry their `@alias`). The icon is an animated
   braille spinner with elapsed time while working (tool/browser tasks spin
   too), `⚠` waiting for approval, `●` idle, `✕` offline, `!` sign-in needed,
   `◌` connecting; the label truncates before the icon or the right-hand
@@ -149,31 +149,81 @@ approvals handed back to a human), and whether the kill switch
 the tab reflects changes made by the watchdog
 (`muse orchestrate run`), the CLI, or an MCP client alike, and
 finished tasks drop out of the open list instead of being re-reported.
-Layout: a summary bar (pursuing / working / needs-you / budget, kill
-switch), bordered GOALS, WORKERS and NEEDS YOU panels, and a CHAT
-panel across the bottom — the focused panel has a blue border, the
-selected row is highlighted, and the footer hints follow the focused
-region. `Tab` cycles goals → workers → needs-you → chat, `↑↓`
-selects, `Enter`/click on a goal, task or worker opens its detail
-view (breadcrumb + `Esc` back, selection preserved); `p` pauses or
-resumes a goal, `n` nudges a task, Needs-You cards take `a`/`d`
-(approve/deny), `n` (nudge) and `r` (resolved), `x` closes a task,
-and `Shift+P` is the kill switch. Narrow terminals stack the panels
-in one scroll with the composer pinned at the bottom.
+Layout is chat-centric: the CHAT panel is the largest, in the
+center, with a GOALS rail on the left and a compact NEEDS YOU
+column on the right (≥118 columns); at 84–117 the goals/needs
+stack in one side column beside the chat, and below that
+everything stacks with the composer pinned. The summary-bar chips
+are clickable toggles. Goals default to active only (pursuing,
+drafting, or holding a working/waiting task) — `f` shows all,
+`g` (or clicking the header/strip) collapses the rail. The
+WORKERS panel is hidden by default; `w` shows it (each row shows
+the account's auto-approve policy, `aa:off|safe|all`, as does the
+sidebar account row and the `/accounts` overview). `Tab` cycles
+goals → needs-you → chat (workers join the cycle while shown),
+`↑↓` selects, `Enter`/click on a goal, task or worker opens its
+detail view (breadcrumb + `Esc` back, selection preserved); `p`
+pauses or resumes a goal, `n` nudges a task, `x` closes a task,
+and `Shift+P` is the kill switch. The footer hints follow the
+focused region.
+Accounts, goals and tasks carry short `@alias` tags (from the
+bridge `alias` field / board `account_aliases`, derived locally
+when absent) shown beside long names in lists, chat and
+autocomplete; `/alias @old new` in the orchestrator composer
+renames one (bridge action `set_alias`). Typing `@` in the
+orchestrator composer autocompletes accounts (alias + name +
+status + policy), goals, open tasks and Needs-You items; `↑↓`,
+`Tab`/`Enter` or click inserts `@alias`, and known mentions are
+highlighted in the transcript. `/goal @<account> <ask>` shows a
+"→ worker" chip naming the tagged worker before sending.
+Needs-You items are two-line summaries with stable codes
+(`@n1`, `@n2`, …; bridge `code` when present). `Enter`/click
+opens the full wrapped, scrollable detail: inbox items get a
+reply box (or type `@n1 <text>` in chat to reply to that item),
+approvals keep Approve/Deny (`a`/`d` in the list, buttons in the
+detail) and show `auto_approve_blocked_reason` ("Không tự
+duyệt: …") when the bridge provides it; `n` nudges, `r` resolves.
 The CHAT panel talks to the orchestrator account in its pinned
 session (never its main chat): `i` or `/` jumps into the composer,
-`Esc` returns to the panels, and `/goal <description>`, `/status`,
-`/pause` and `/resume` autocomplete like the main composer. Watchdog
-decision prompts/JSON are filtered out of the transcript, your
-messages show unwrapped, the audit log renders as short activity
-lines, and a goal the orchestrator proposes shows as a confirm card
+`Esc` returns to the panels, and `/goal [--fast] [@worker]
+<description>`, `/status`, `/login`, `/alias`, `/pause` and
+`/resume` autocomplete like the main composer. Ask→Goal: a
+drafting goal (badge `✎ drafting`) can carry a question card (at
+most 4 questions; options clickable or number-keyed while the
+composer is empty, free-text box per question, recommended option
+marked `★ khuyến nghị`) and a spec card (objective, scope in/out,
+criteria, constraints, assumptions split Bạn/AI, open questions)
+with **Duyệt / Sửa / Huỷ** buttons; answers and decisions go back
+as bridge actions (`answer_questions`, `approve_spec`,
+`cancel_spec`; proposal-backed cards reuse
+`create_goal_proposal`/`dismiss_proposal`, and Sửa seeds the
+composer with an edit request). `/goal --fast` skips the
+questions and marks the spec fast. Watchdog decision
+prompts/JSON are filtered out of the transcript, your messages
+show unwrapped, the audit log renders as short activity lines,
+and a goal the orchestrator proposes shows as a confirm card
 (`Enter` creates it on the board, `Esc` dismisses — nothing is
-created until you confirm). With no orchestrator account configured,
-the chat panel is an account picker that saves the choice to the
-board. Detail views carry the actions: goal pause/resume, add task
-(worker + new or existing session), edit budget, close goal; task
-open-worker-chat in its exact session, nudge, send instruction,
-close with evidence; worker quota, held tasks and open chat.
+created until you confirm). With no orchestrator account
+configured, the chat panel is an account picker that saves the
+choice to the board. Detail views carry the actions: goal
+pause/resume, add task (worker + new or existing session), edit
+budget, close goal; task open-worker-chat in its exact session,
+nudge, send instruction, close with evidence; worker quota, held
+tasks and open chat.
+`/login` (main or orchestrator composer, or the palette) opens a
+browser-profile picker: each profile shows its browser, name,
+whether it is signed in to muse.ai and the matching account
+(`@alias Label`). Picking a signed-in profile imports it
+(`login_profile_import`); picking a signed-out one opens it for
+sign-in (`login_profile_open`) and waits, with Rescan (auto-imports
+once the login lands; the picker also re-checks every 4 s) and
+Cancel (`login_profile_cancel`). The sidebar `⟳ Import` auto-scan
+is unchanged, and on a bridge without the `login_profile_*`
+methods the picker says so and offers that fallback. All new
+fields (`alias`, `code`, `drafting`, `spec`, `questions`, login
+profiles) are optional on the wire: the TUI derives aliases/codes
+locally and hides cards it has no data for, so an older bridge
+still renders.
 Bridge methods: `orchestrate_board`, `orchestrate_chat`,
 `orchestrate_chat_send`, `orchestrate_detail`, `orchestrate_action`
 (see the methods table). Design, CLI and policy:
@@ -387,8 +437,11 @@ because every account's main chat is `session_id: null`.
 | `account_rename` | `{"account_id", "label"}` | `{"accounts", "active_account_id"}`; renames in the registry and live runtime (demo: in memory) |
 | `account_auto_approve` | `{"account_id", "policy": "off"\|"safe"\|"all"}` | sets that account's opt-in approval automation (registry `auto_approve`, default off) and applies it to waiting cards. safe = read-only-looking cards; all = everything except the never-list (money, delete, send/post, credentials/permissions, destructive shell), which always asks. Auto-decisions use `allow_once` only (never a persistent scope), emit `auto_approved` + a log toast, and are kept in the backend's approval history |
 | `account_usage` | `{"account_id"?}` | `{"account_id", "label", "usage": Usage\|null, "error": str\|null}`; plan usage/quota for that account (see PROTOCOL.md), cached 5 minutes per account. Never raises: failures come back in `error`. Account rows also carry `usage_percent` when a fresh cached value exists (null = unlimited or not checked yet); rows never fetch |
-| `login_profiles` | `{"account_id"?}` | `{"profiles": [{"browser", "profile", "expires"}]}`; browser profiles holding a muse.ai login (no cookie values, nothing decrypted), for the sign-in picker. Demo mode returns an empty list |
+| `login_profiles` | `{"account_id"?}` | `{"profiles": [{"browser", "profile", "name"?, "logged_in"?, "account_id"?, "account_label"?, "account_alias"?, "expires"?}]}`; browser profiles for the `/login` picker (no cookie values, nothing decrypted). `logged_in` (aliases `has_login`/`signed_in`) says whether the profile holds a muse.ai login and the `account_*` fields name the matching account when known; the TUI tolerates rows without them |
 | `login` | `{"account_id"?, "browser"?, "profile"?}` | `{"ok": bool, "log": str, "accounts", "active_account_id"}`; runs `auth export` for that account with its output captured, reconnects on success. `browser`/`profile` pick the exact browser profile holding this account's login (from `login_profiles`); omitted keeps the auto newest-login choice, which for a second account usually lands on the first account and is refused as a duplicate. `browser: "dedicated"` opens a browser window on the account's own profile (`accounts/<id>/browser-profile`, kept and reused) and waits up to 10 minutes for sign-in at muse.ai there, then exports — the picker's first row |
+| `login_profile_import` | `{"browser", "profile", "id"?}` | `{"ok", "accounts"?, "active_account_id"?, "account"?}`; import the signed-in profile as an account (the `/login` picker's Enter on a signed-in row) |
+| `login_profile_open` | `{"browser", "profile", "id"?}` | `{"ok", "waiting"?}`; open the signed-out profile in its browser for muse.ai sign-in; the picker waits and re-lists via `login_profiles` (Rescan), auto-importing once `logged_in` flips |
+| `login_profile_cancel` | `{"browser", "profile", "id"?}` | `{"ok"}`; best-effort cancel of a waiting sign-in (picker Cancel/Esc) |
 | `sessions` | `{"archived": false}` | `{"sessions": [Session]}`; main chat first, then pinned, then by `updated_at_ms` desc. `archived: true` also lists archived chats |
 | `open` | `{"session_id": str\|null, "title": str, "limit": 40}` | `{"chat": Chat, "messages": [Message], "cached"?}`; sets the active chat and saves `chat.json`. With `"cached": true`, a chat with cached history (kept current by background polls) returns immediately with `"cached": true` and refreshes via poll events; `"refresh": true` forces a history fetch. `not_found` for a deleted chat |
 | `history` | `{"limit": 40, "before_seq": int?}` | `{"messages": [Message]}` for the active chat |
@@ -418,11 +471,11 @@ because every account's main chat is `session_id: null`.
 | `image_preview` | `{"path"}` | `{"data": base64, "mime", "bytes"}`; PNG/JPEG/GIF/WebP only, capped at 8 MiB, cached per account runtime. The TUI renders it inline (see Images) |
 | `dictation_start` | `{"recording_id": str}` | `{"starting": true}`; starts asynchronous setup and reports the outcome in `dictation` events |
 | `dictation_stop` | `{"recording_id": str, "cancel"?: bool}` | `{"stopping": true}` after stopping the recorder, while the worker drains PCM and waits for the final transcript. `cancel: true` abandons that recording and returns `{"stopping": false}` |
-| `orchestrate_board` | `{}` | `{"board", "accounts"}`; board = `{paused, orchestrator_account, orchestrator_session_id, goals, tasks, inbox}` |
+| `orchestrate_board` | `{}` | `{"board", "accounts"}`; board = `{paused, orchestrator_account, orchestrator_session_id, goals, tasks, inbox, account_aliases?}`; optional alias/spec fields: account/goal/task `alias`, goal `status: "drafting"` + `spec`/`questions`, inbox `code` (`"n1"`), `title`, `detail`, `auto_approve_blocked_reason` (also on approvals) |
 | `orchestrate_chat` | `{}` | `{"board", "accounts", "chat": {"account_id", "session_id", "messages": [{"seq", "role", "text", "at_ms", "final"}], "activity": [{"ts_ms", "text"}], "proposal": {"hash", "goal", "tasks"} \| null}}`; decision prompts/JSON and the board-context wrapper are filtered out; viewing never creates the session |
 | `orchestrate_chat_send` | `{"text"}` | `{"ok", "baseline", "session_id", "account_id", "board"}`; creates+pins the orchestrator session on first send, wraps the text with a pursuing/open-only snapshot plus account ids/labels |
 | `orchestrate_detail` | `{"kind": "goal"\|"task"\|"worker", "id"}` | `{"board", "accounts", "detail": {"kind", "goal"?, "task"?, "account"?, "tasks", "audit": [{"ts_ms", "text"}], "latest_reply": {"text", "at_ms", "seq"} \| null, "sessions": [{"session_id", "title"}]}}` |
-| `orchestrate_action` | `{"action", …}` | `{"ok": true, "board", …}`; actions: `pause_all`, `resume_all`, `pause_goal`, `resume_goal`, `resolve_inbox`, `close_task` (evidence), `nudge_task`, `set_orchestrator`, `create_goal_proposal` (`proposal`, returns `goal_id`), `dismiss_proposal` (`hash`), `add_task` (returns `task_id`), `update_goal_budget`, `close_goal`, `add_goal` (returns `goal_id`) |
+| `orchestrate_action` | `{"action", …}` | `{"ok": true, "board", …}`; actions: `pause_all`, `resume_all`, `pause_goal`, `resume_goal`, `resolve_inbox`, `close_task` (evidence), `nudge_task`, `set_orchestrator`, `create_goal_proposal` (`proposal`, returns `goal_id`), `dismiss_proposal` (`hash`), `add_task` (returns `task_id`), `update_goal_budget`, `close_goal`, `add_goal` (returns `goal_id`), `set_alias` (`kind: "account"|"goal"|"task"`, the matching `account_id`/`goal_id`/`task_id`, `alias`), `reply_inbox` (`inbox_id`, `code`, `text`), `answer_questions` (`goal_id`?, `answers: [{question_id, question, answer}]`, `text`), `approve_spec`/`cancel_spec` (`goal_id`?, `spec`?, `hash`?), `edit_spec` |
 | `ping` | `{}` | `{"pong": true}` |
 | `shutdown` | `{}` | `{}`, then the bridge closes every gateway and exits 0 |
 

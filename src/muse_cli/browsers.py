@@ -10,6 +10,7 @@ app-bound encryption that only the browser itself can undo.)
 
 Nothing here needs Node.js or a debugging port, and the browser can stay closed.
 """
+import configparser
 import ctypes
 import glob
 import hashlib
@@ -1032,3 +1033,362 @@ def read_dedicated_profile(profile_dir, timeout=30, poll=DEDICATED_POLL,
         if cdp is not None:
             cdp.close()
         _close_browser(proc)
+
+
+# -- login picker: every profile, signed in or not ---------------------------
+# login_profiles() above only lists profiles already holding a login (the
+# old picker's rows). The picker also needs the signed-out profiles so the
+# user can pick one, open muse.ai in exactly that profile, sign in there,
+# and have the login imported when it lands. Listing never decrypts and
+# never returns cookie values; on an OS where a Chromium profile cannot be
+# read back (anything but macOS) the row says so instead of guessing.
+
+BROWSER_LABELS = {
+    "chrome": "Chrome", "chromium": "Chromium", "brave": "Brave",
+    "edge": "Edge", "arc": "Arc", "firefox": "Firefox",
+}
+_BROWSER_ORDER = ("chrome", "chromium", "brave", "edge", "arc", "firefox")
+
+# Chromium user-data dirs off macOS (macOS uses BROWSERS under SUPPORT).
+_CHROMIUM_LINUX_DIRS = {
+    "chrome": ".config/google-chrome",
+    "chromium": ".config/chromium",
+    "brave": ".config/BraveSoftware/Brave-Browser",
+    "edge": ".config/microsoft-edge",
+    "arc": ".config/Arc/User Data",
+}
+_CHROMIUM_WINDOWS_DIRS = {
+    "chrome": r"Google\Chrome\User Data",
+    "chromium": r"Chromium\User Data",
+    "brave": r"BraveSoftware\Brave-Browser\User Data",
+    "edge": r"Microsoft\Edge\User Data",
+    "arc": r"Arc\User Data",
+}
+
+FIREFOX_APPS = _app_paths("Firefox.app", "firefox") + (
+    r"C:\Program Files\Mozilla Firefox\firefox.exe",
+    r"C:\Program Files (x86)\Mozilla Firefox\firefox.exe")
+FIREFOX_COMMANDS = ("firefox", "firefox-esr")
+
+
+class LoginWaitCancelled(BrowserCookieError):
+    """The user cancelled waiting for a profile sign-in."""
+
+
+def _chromium_data_dir(browser):
+    if supported() or sys.platform == "darwin":
+        return os.path.join(SUPPORT, BROWSERS[browser][0])
+    if sys.platform == "win32":
+        return os.path.join(os.environ.get("LOCALAPPDATA", ""),
+                            _CHROMIUM_WINDOWS_DIRS[browser])
+    return os.path.join(os.path.expanduser("~"), _CHROMIUM_LINUX_DIRS[browser])
+
+
+def _json_name(path, *keys):
+    try:
+        with open(path, encoding="utf-8", errors="replace") as fh:
+            node = json.load(fh)
+        for key in keys:
+            node = node[key]
+        return node.strip() if isinstance(node, str) and node.strip() else None
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+
+
+def _chromium_profile_name(data_dir, profile):
+    # Local State caches every profile's display name; Preferences is the
+    # profile's own copy. Either beats showing "Profile 3".
+    return (_json_name(os.path.join(data_dir, "Local State"),
+                       "profile", "info_cache", profile, "name")
+            or _json_name(os.path.join(data_dir, profile, "Preferences"),
+                          "profile", "name")
+            or profile)
+
+
+def _firefox_profile_names():
+    """{profile dir basename: display name} from profiles.ini, if present."""
+    names = {}
+    for root in firefox_roots():
+        for ini in (os.path.join(root, "profiles.ini"),
+                    os.path.join(os.path.dirname(root), "profiles.ini")):
+            parser = configparser.ConfigParser(interpolation=None)
+            try:
+                if not parser.read(ini, encoding="utf-8"):
+                    continue
+            except (OSError, configparser.Error):
+                continue
+            for section in parser.sections():
+                path = parser.get(section, "Path", fallback=None)
+                name = parser.get(section, "Name", fallback=None)
+                if path and name:
+                    names[os.path.basename(path.rstrip("/\\"))] = name
+    return names
+
+
+def _profile_row(browser, profile, profile_name, path, cookie_path):
+    return {"id": f"{browser}:{profile}", "browser": browser,
+            "browser_label": BROWSER_LABELS[browser], "profile": profile,
+            "profile_dir": profile, "profile_name": profile_name,
+            "name": profile_name, "path": path, "_cookie_path": cookie_path}
+
+
+def _discover_profiles():
+    """Every browser profile on disk (internal rows, paths included)."""
+    rows = []
+    for browser in _BROWSER_ORDER:
+        if browser == "firefox":
+            names = _firefox_profile_names()
+            seen = set()
+            for root in firefox_roots():
+                try:
+                    entries = sorted(os.listdir(root))
+                except OSError:
+                    continue
+                for profile in entries:
+                    path = os.path.join(root, profile)
+                    if profile in seen or not os.path.isdir(path):
+                        continue
+                    if not any(os.path.isfile(os.path.join(path, marker))
+                               for marker in ("cookies.sqlite", "prefs.js",
+                                              "times.json")):
+                        continue
+                    seen.add(profile)
+                    rows.append(_profile_row(
+                        browser, profile, names.get(profile, profile), path,
+                        os.path.join(path, "cookies.sqlite")))
+            continue
+        data_dir = _chromium_data_dir(browser)
+        try:
+            entries = sorted(os.listdir(data_dir))
+        except OSError:
+            continue
+        for profile in entries:
+            if profile != "Default" and not profile.startswith("Profile "):
+                continue
+            path = os.path.join(data_dir, profile)
+            if not os.path.isdir(path):
+                continue
+            cookie_path = None
+            for rel in ("Network/Cookies", "Cookies"):
+                candidate = os.path.join(path, rel)
+                if os.path.isfile(candidate):
+                    cookie_path = candidate
+                    break
+            if cookie_path is None and not os.path.isfile(
+                    os.path.join(path, "Preferences")):
+                continue   # a stray directory, not a profile
+            rows.append(_profile_row(
+                browser, profile,
+                _chromium_profile_name(data_dir, profile), path, cookie_path))
+    return rows
+
+
+def _login_state(row):
+    """(login_state, expires, readable, error) for one discovered profile.
+
+    login_state is signed_in | signed_out | unknown. Unknown means this OS
+    cannot read the profile back (Chromium off macOS) or its cookie store
+    could not be read; the error says which, so the picker can show it
+    instead of offering an import that would fail.
+    """
+    browser, cookie_path = row["browser"], row["_cookie_path"]
+    if browser != "firefox" and not supported():
+        return ("unknown", None, False,
+                f"reading {BROWSER_LABELS[browser]} profiles directly is "
+                f"macOS-only (this is {sys.platform}); sign in with Firefox "
+                "or use the dedicated sign-in window instead")
+    if not cookie_path or not os.path.isfile(cookie_path):
+        return "signed_out", None, True, None
+    now = time.time()
+    try:
+        if browser == "firefox":
+            sess = [_firefox_expires(e)
+                    for _h, name, _p, _s, e, value
+                    in _muse_rows(cookie_path, FIREFOX_SQL)
+                    if name == "hatch_sess" and value]
+        else:
+            sess = [_expires(r[4]) for r in _muse_rows(cookie_path)
+                    if r[1] == "hatch_sess" and (r[5] or r[6])]
+    except BrowserCookieError as e:
+        return "unknown", None, False, str(e)
+    live = [e for e in sess if not e or e > now]
+    if live:
+        return "signed_in", max(live), True, None
+    if sess:
+        return ("signed_out", max(sess), True,
+                "muse.ai login in this profile has expired")
+    return "signed_out", None, True, None
+
+
+def all_browser_profiles():
+    """Every Chrome/Chromium/Brave/Edge/Arc/Firefox profile, for the picker.
+
+    Rows carry browser, profile dir + display name, whether a muse.ai
+    login is present (signed_in/signed_out/unknown), its expiry, and
+    whether this OS can read the profile back (readable/can_import) with
+    the reason when it cannot. No cookie values, nothing decrypted.
+    """
+    rows = []
+    for row in _discover_profiles():
+        state, expires, readable, error = _login_state(row)
+        rows.append({
+            "id": row["id"], "browser": row["browser"],
+            "browser_label": row["browser_label"], "profile": row["profile"],
+            "profile_dir": row["profile_dir"],
+            "profile_name": row["profile_name"], "name": row["name"],
+            "label": row["profile_name"],
+            "signed_in": (True if state == "signed_in"
+                          else False if state == "signed_out" else None),
+            "has_login": (True if state == "signed_in"
+                          else False if state == "signed_out" else None),
+            "logged_in": (True if state == "signed_in"
+                          else False if state == "signed_out" else None),
+            "login_state": state, "expires": expires,
+            "readable": readable,
+            "can_import": bool(readable and state == "signed_in"),
+            "can_open": bool(readable),
+            "error": error})
+    order = {name: i for i, name in enumerate(_BROWSER_ORDER)}
+    rows.sort(key=lambda r: (order[r["browser"]], r["profile_name"].lower(),
+                             r["profile_dir"]))
+    return rows
+
+
+def find_browser_profile(browser, profile):
+    """The picker row for one profile, or a clear BrowserCookieError."""
+    if browser not in BROWSER_LABELS:
+        raise BrowserCookieError(
+            f"unknown browser '{browser}'; choose from: "
+            + ", ".join(_BROWSER_ORDER))
+    for row in all_browser_profiles():
+        if row["browser"] == browser and row["profile"] == profile:
+            return row
+    raise BrowserCookieError(
+        f"no {BROWSER_LABELS[browser]} profile named '{profile}' on this "
+        "machine; rescan the profile list and pick one that exists")
+
+
+def read_profile_login(browser, profile):
+    """(jar, source) for exactly this profile; never prints cookie values."""
+    row = find_browser_profile(browser, profile)
+    if not row["readable"]:
+        raise BrowserCookieError(row["error"] or
+                                 f"cannot read {browser} profile '{profile}'")
+    if browser == "firefox":
+        return read_firefox_cookies(profile)
+    return _read_chromium(browser, _safe_storage_key, _aes_cbc_decrypt,
+                          profile)
+
+
+def _browser_executable(browser):
+    """Executable for one named browser, or None (never a substitute)."""
+    if browser == "firefox":
+        apps, commands = FIREFOX_APPS, FIREFOX_COMMANDS
+    else:
+        apps = CHROMIUM_APPS.get(browser, ())
+        commands = CHROMIUM_COMMANDS.get(browser, ())
+    for exe in apps:
+        if os.path.isfile(exe) and os.access(exe, os.X_OK):
+            return exe
+    for command in commands:
+        exe = shutil.which(command)
+        if exe:
+            return exe
+    return None
+
+
+def open_browser_profile(browser, profile, url=LOGIN_URL,
+                         launch=subprocess.Popen):
+    """Open `url` in exactly this browser profile; return what was opened.
+
+    Chromium gets --profile-directory=<dir> (forwarded to the running
+    instance, which opens the window in that profile); Firefox gets
+    -P <profiles.ini name>, falling back to --profile <path> for a
+    profile Firefox does not know by name. Raises BrowserCookieError
+    when the profile or the browser executable cannot be found, or the
+    launch itself fails.
+    """
+    row = find_browser_profile(browser, profile)
+    exe = _browser_executable(browser)
+    if not exe:
+        raise BrowserCookieError(
+            f"{BROWSER_LABELS[browser]} was not found on this machine, so "
+            f"profile '{row['profile_name']}' cannot be opened; install "
+            f"{BROWSER_LABELS[browser]} or pick another profile")
+    if browser == "firefox":
+        internal = next((r for r in _discover_profiles()
+                         if r["browser"] == browser
+                         and r["profile"] == profile), None)
+        if internal and row["profile_name"] != profile:
+            argv = [exe, "-P", row["profile_name"], url]
+        elif internal:
+            argv = [exe, "--profile", internal["path"], url]
+        else:
+            argv = [exe, "-P", profile, url]
+    else:
+        argv = [exe, f"--profile-directory={profile}", "--new-window", url]
+    _sign_in_log("profile", f"opening {url} in {browser} "
+                            f"profile {profile!r} argv={argv!r}")
+    try:
+        proc = launch(argv, stdout=subprocess.DEVNULL,
+                      stderr=subprocess.DEVNULL)
+    except OSError as e:
+        raise BrowserCookieError(
+            f"could not open {BROWSER_LABELS[browser]} profile "
+            f"'{row['profile_name']}': {e}") from None
+    return {"browser": browser, "profile": profile,
+            "profile_name": row["profile_name"], "url": url, "opened": True,
+            "pid": getattr(proc, "pid", None)}
+
+
+def wait_for_profile_login(browser, profile, timeout=600, poll=2.0,
+                           cancel=None, sleep=time.sleep,
+                           clock=time.monotonic, read=None,
+                           baseline_fingerprint=None):
+    """Poll one profile until its muse.ai login lands; return (jar, source).
+
+    `cancel` is a threading.Event or a callable returning True. With
+    `baseline_fingerprint` (from _sess_fingerprint of a jar read before
+    opening) an already-signed-in profile only counts once the login
+    changes, so re-signing-in as another account is what gets imported.
+    Raises LoginWaitCancelled, or BrowserCookieError on timeout / an
+    unreadable profile (immediately, not after the whole timeout).
+    """
+    row = find_browser_profile(browser, profile)
+    if not row["readable"]:
+        raise BrowserCookieError(row["error"] or
+                                 f"cannot read {browser} profile '{profile}'")
+    if read is None:
+        # Direct read of the one profile: rediscovering every profile on
+        # each poll would copy every browser's cookie DB every 2 s.
+        def read(b, p):
+            if b == "firefox":
+                return read_firefox_cookies(p)
+            return _read_chromium(b, _safe_storage_key, _aes_cbc_decrypt, p)
+    deadline = clock() + max(0.0, float(timeout))
+    while True:
+        cancelled = cancel() if callable(cancel) else (
+            cancel.is_set() if cancel is not None else False)
+        if cancelled:
+            raise LoginWaitCancelled(
+                f"waiting for sign-in in {BROWSER_LABELS[browser]} profile "
+                f"'{row['profile_name']}' was cancelled; nothing was imported")
+        try:
+            jar, source = read(browser, profile)
+        except BrowserCookieError as e:
+            if "no muse.ai login" not in str(e) and "has expired" not in str(e):
+                raise
+        else:
+            fingerprint = _sess_fingerprint(jar)
+            if fingerprint and fingerprint != baseline_fingerprint:
+                _sign_in_log("profile", f"sign-in detected in {source}; "
+                                        "importing")
+                return jar, source
+        remaining = deadline - clock()
+        if remaining <= 0:
+            raise BrowserCookieError(
+                f"timed out after {int(timeout)}s waiting for sign-in at "
+                f"{LOGIN_URL} in {BROWSER_LABELS[browser]} profile "
+                f"'{row['profile_name']}'; nothing was imported. Sign in "
+                "there, then rescan/import the profile")
+        sleep(min(float(poll), remaining))

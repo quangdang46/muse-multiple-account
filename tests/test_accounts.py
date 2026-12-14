@@ -598,11 +598,17 @@ class SupervisorTest(unittest.TestCase):
             self.assertEqual(res["vm_id"], "demo-vm-work")
             self.assertEqual(res["identity"]["name"], "Muse Work")
             pending = sup.dispatch("approvals", {"account_id": "work"})["pending"]
-            self.assertEqual(len(pending), 1)
+            self.assertEqual(len(pending), 6)
             self.assertEqual(sup.dispatch("approvals", {"account_id": "personal"})["pending"], [])
             self.assertEqual(
-                sup.dispatch("login_profiles", {"account_id": "work"}),
-                {"profiles": []})
+                [(r["browser"], r["profile"], r["login_state"]) for r in
+                 sup.dispatch("login_profiles",
+                              {"account_id": "work"})["profiles"]],
+                [("chrome", "Default", "signed_in"),
+                 ("chrome", "Profile 1", "signed_in"),
+                 ("firefox", "research.default-release", "signed_out"),
+                 ("brave", "Profile 2", "signed_out"),
+                 ("edge", "Default", "unknown")])
             usage = {aid: sup.dispatch("account_usage", {"account_id": aid})
                      for aid in ("personal", "work", "research")}
             self.assertEqual(usage["personal"]["usage"]["percent_used"], 28)
@@ -1092,6 +1098,365 @@ class SyncChromeTest(unittest.TestCase):
                     sup.dispatch("connect", {"account_id": "default"})
                     time.sleep(0.1)
                     self.assertEqual(scan.call_count, 1)
+                finally:
+                    sup.close()
+
+
+class LoginPickerSupervisorTest(unittest.TestCase):
+    """login_profiles_list / import / open through the supervisor."""
+
+    def profile(self, browser="chrome", profile="Profile 1", name="Work",
+                state="signed_in", readable=True, error=None):
+        signed_in = {"signed_in": True, "signed_out": False}.get(state)
+        return {"id": f"{browser}:{profile}", "browser": browser,
+                "browser_label": browser.title(), "profile": profile,
+                "profile_dir": profile, "profile_name": name, "name": name,
+                "signed_in": signed_in, "has_login": signed_in,
+                "login_state": state,
+                "expires": 4102444800 if state == "signed_in" else None,
+                "readable": readable,
+                "can_import": bool(readable and state == "signed_in"),
+                "can_open": readable, "error": error}
+
+    def jar(self, value="secret-value"):
+        return [{"name": "hatch_sess", "value": value,
+                 "domain": ".muse.ai", "path": "/", "secure": True,
+                 "expires": 4102444800}]
+
+    def supervisor(self, tmp, events):
+        default = make_backend("default", FakeGW("vm-default"))
+        default.cfg["config_dir"] = tmp
+        return bridge.Supervisor(lambda n, d: events.append((n, d)),
+                                 backends=[default], active_id="default")
+
+    def test_list_matches_by_source_and_vm_probe(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            work = accounts.add_account(tmp, "Work")
+            accounts.mark_checked(tmp, "work", status="signed_in",
+                                  vm_id="vm-work")
+            accounts.update_account(tmp, "work", login_browser="chrome",
+                                    login_profile="Profile 1")
+            events = []
+            rows = [self.profile(),
+                    self.profile("chrome", "Profile 7", "Trading"),
+                    self.profile("firefox", "plain.default", "Plain",
+                                 state="signed_out"),
+                    self.profile("edge", "Default", "Default",
+                                 state="unknown", readable=False,
+                                 error="reading Edge profiles directly "
+                                       "is macOS-only")]
+            with patch.object(cli, "CONFIG_DIR", tmp), \
+                    patch.object(cli, "COOKIES_FILE",
+                                 os.path.join(tmp, "cookies.txt")), \
+                    patch.object(bridge.browsers, "all_browser_profiles",
+                                 return_value=[dict(r) for r in rows]), \
+                    patch.object(bridge.browsers, "read_profile_login",
+                                 return_value=(self.jar(), "chrome")) as read, \
+                    patch.object(cli, "fetch_session_info",
+                                 return_value={"vm_id": "vm-trading",
+                                               "name": "Trading"}):
+                sup = self.supervisor(tmp, events)
+                try:
+                    res = sup.dispatch("login_profiles_list", {})
+                    by_id = {r["id"]: r for r in res["profiles"]}
+                    # Source match needs no decrypt/probe.
+                    self.assertEqual(
+                        (by_id["chrome:Profile 1"]["account_id"],
+                         by_id["chrome:Profile 1"]["vm_id"],
+                         by_id["chrome:Profile 1"]["imported"]),
+                        ("work", "vm-work", True))
+                    # Unknown signed-in profile matched by vm probe.
+                    self.assertEqual(by_id["chrome:Profile 7"]["vm_id"],
+                                     "vm-trading")
+                    self.assertFalse(by_id["chrome:Profile 7"]["imported"])
+                    self.assertEqual(
+                        by_id["firefox:plain.default"]["login_state"],
+                        "signed_out")
+                    self.assertIn("macOS-only",
+                                  by_id["edge:Default"]["error"])
+                    self.assertNotIn("secret-value", json.dumps(res))
+                    # probe=false is the fast rescan: no profile reads.
+                    read.reset_mock()
+                    sup.dispatch("login_profiles_list", {"probe": False})
+                    read.assert_not_called()
+                finally:
+                    sup.close()
+
+    def test_import_dedupes_by_vm_and_records_source(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            accounts.add_account(tmp, "Work")
+            accounts.mark_checked(tmp, "work", status="signed_in",
+                                  vm_id="vm-work")
+            events = []
+            rows = [self.profile(),
+                    self.profile("chrome", "Profile 7", "Trading")]
+            sessions = {"work-secret": {"vm_id": "vm-work", "name": "Work"},
+                        "trading-secret": {"vm_id": "vm-trading",
+                                           "name": "Trading"}}
+            def fetch(cookies):
+                for marker, info in sessions.items():
+                    if marker in cookies:
+                        return info
+                raise AuthError("401")
+            def read(browser, profile):
+                value = ("work-secret" if profile == "Profile 1"
+                         else "trading-secret")
+                return self.jar(value), f"{browser} ({profile})"
+            with patch.object(cli, "CONFIG_DIR", tmp), \
+                    patch.object(cli, "COOKIES_FILE",
+                                 os.path.join(tmp, "cookies.txt")), \
+                    patch.object(bridge.browsers, "all_browser_profiles",
+                                 return_value=[dict(r) for r in rows]), \
+                    patch.object(bridge.browsers, "find_browser_profile",
+                                 side_effect=lambda b, p: next(
+                                     dict(r) for r in rows
+                                     if r["browser"] == b
+                                     and r["profile"] == p)), \
+                    patch.object(bridge.browsers, "read_profile_login",
+                                 side_effect=read), \
+                    patch.object(cli, "fetch_session_info",
+                                 side_effect=fetch), \
+                    patch.object(
+                        cli, "connect",
+                        side_effect=lambda cfg: FakeGW(
+                            "vm-" + cfg["account_id"])):
+                sup = self.supervisor(tmp, events)
+                try:
+                    updated = sup.dispatch(
+                        "login_profile_import",
+                        {"profile_id": "chrome:Profile 1"})
+                    self.assertEqual(updated["action"], "updated")
+                    self.assertEqual(updated["account"]["id"], "work")
+                    self.assertNotIn("work-secret", json.dumps(updated))
+                    imported = sup.dispatch(
+                        "login_profile_import",
+                        {"browser": "chrome", "profile": "Profile 7"})
+                    self.assertEqual(imported["action"], "imported")
+                    self.assertEqual(imported["account"]["id"], "trading")
+                    self.assertIn("trading", sup.runtimes)
+                    acct, _ = accounts.get_account(tmp, "trading")
+                    self.assertEqual(
+                        (acct["login_browser"], acct["login_profile"],
+                         acct["vm_id"]),
+                        ("chrome", "Profile 7", "vm-trading"))
+                    # Importing the same profile again updates, never
+                    # registers a duplicate.
+                    again = sup.dispatch(
+                        "login_profile_import",
+                        {"browser": "chrome", "profile": "Profile 7"})
+                    self.assertEqual(again["action"], "updated")
+                    self.assertEqual(len(accounts.list_accounts(tmp)[0]), 3)
+                    updated_events = [d for n, d in events
+                                      if n == "accounts_updated"]
+                    self.assertEqual(len(updated_events), 3)
+                finally:
+                    sup.close()
+
+    def test_import_signed_out_or_unreadable_is_clear_error(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            events = []
+            rows = [self.profile("firefox", "plain.default", "Plain",
+                                 state="signed_out"),
+                    self.profile("edge", "Default", "Default",
+                                 state="unknown", readable=False,
+                                 error="reading Edge profiles directly "
+                                       "is macOS-only")]
+            with patch.object(cli, "CONFIG_DIR", tmp), \
+                    patch.object(bridge.browsers, "find_browser_profile",
+                                 side_effect=lambda b, p: next(
+                                     dict(r) for r in rows
+                                     if r["browser"] == b
+                                     and r["profile"] == p)):
+                sup = self.supervisor(tmp, events)
+                try:
+                    with self.assertRaisesRegex(
+                            bridge.BadRequest, "no muse.ai login yet"):
+                        sup.dispatch("login_profile_import",
+                                     {"browser": "firefox",
+                                      "profile": "plain.default"})
+                    with self.assertRaisesRegex(
+                            bridge.BadRequest, "macOS-only"):
+                        sup.dispatch("login_profile_open",
+                                     {"browser": "edge",
+                                      "profile": "Default"})
+                finally:
+                    sup.close()
+
+    def test_open_waits_imports_and_emits(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            events = []
+            row = self.profile("firefox", "plain.default", "Plain",
+                               state="signed_out")
+            with patch.object(cli, "CONFIG_DIR", tmp), \
+                    patch.object(cli, "COOKIES_FILE",
+                                 os.path.join(tmp, "cookies.txt")), \
+                    patch.object(bridge.browsers, "find_browser_profile",
+                                 return_value=dict(row)), \
+                    patch.object(bridge.browsers, "open_browser_profile",
+                                 return_value={"opened": True,
+                                               "url": "https://muse.ai/"}) as opened, \
+                    patch.object(bridge.browsers, "wait_for_profile_login",
+                                 return_value=(self.jar("fresh"),
+                                               "firefox")) as waited, \
+                    patch.object(cli, "fetch_session_info",
+                                 return_value={"vm_id": "vm-plain",
+                                               "name": "Plain"}), \
+                    patch.object(cli, "connect",
+                                 return_value=FakeGW("vm-plain")):
+                sup = self.supervisor(tmp, events)
+                try:
+                    res = sup.dispatch(
+                        "login_profile_open",
+                        {"browser": "firefox", "profile": "plain.default",
+                         "wait": True, "timeout_s": 120, "poll_s": 1})
+                    self.assertEqual((res["action"], res["opened"],
+                                      res["waiting"]),
+                                     ("imported", True, False))
+                    opened.assert_called_once_with("firefox",
+                                                   "plain.default")
+                    self.assertEqual(waited.call_args.kwargs["timeout"], 120)
+                    self.assertIn("accounts_updated",
+                                  [n for n, _d in events])
+                    self.assertIn("login_profile", [n for n, _d in events])
+                finally:
+                    sup.close()
+
+    def test_open_async_cancel_and_timeout(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            events = []
+            row = self.profile("firefox", "plain.default", "Plain",
+                               state="signed_out")
+
+            def wait_cancel(browser, profile, timeout=None, poll=None,
+                            cancel=None, baseline_fingerprint=None):
+                cancel.wait(5)
+                raise browsers.LoginWaitCancelled("cancelled by user")
+
+            with patch.object(cli, "CONFIG_DIR", tmp), \
+                    patch.object(bridge.browsers, "find_browser_profile",
+                                 return_value=dict(row)), \
+                    patch.object(bridge.browsers, "open_browser_profile",
+                                 return_value={"opened": True,
+                                               "url": "https://muse.ai/"}), \
+                    patch.object(bridge.browsers, "wait_for_profile_login",
+                                 side_effect=wait_cancel):
+                sup = self.supervisor(tmp, events)
+                try:
+                    res = sup.dispatch(
+                        "login_profile_open",
+                        {"browser": "firefox", "profile": "plain.default"})
+                    self.assertTrue(res["waiting"])
+                    cancelled = sup.dispatch(
+                        "login_profile_open_cancel",
+                        {"browser": "firefox", "profile": "plain.default"})
+                    self.assertTrue(cancelled["cancelled"])
+                    deadline = time.monotonic() + 5
+                    while time.monotonic() < deadline and not any(
+                            n == "login_profile"
+                            and d.get("state") == "cancelled"
+                            for n, d in events):
+                        time.sleep(0.02)
+                    self.assertTrue(any(
+                        n == "login_profile" and d.get("state") == "cancelled"
+                        for n, d in events))
+                finally:
+                    sup.close()
+
+            with patch.object(cli, "CONFIG_DIR", tmp), \
+                    patch.object(bridge.browsers, "find_browser_profile",
+                                 return_value=dict(row)), \
+                    patch.object(bridge.browsers, "open_browser_profile",
+                                 return_value={"opened": True,
+                                               "url": "https://muse.ai/"}), \
+                    patch.object(
+                        bridge.browsers, "wait_for_profile_login",
+                        side_effect=browsers.BrowserCookieError(
+                            "timed out after 5s waiting for sign-in")):
+                sup = self.supervisor(tmp, events)
+                try:
+                    with self.assertRaisesRegex(bridge.BadRequest,
+                                                "timed out"):
+                        sup.dispatch(
+                            "login_profile_open",
+                            {"browser": "firefox",
+                             "profile": "plain.default", "wait": True,
+                             "timeout_s": 5})
+                finally:
+                    sup.close()
+
+    def test_demo_login_picker(self):
+        events = []
+        with patch.dict(os.environ, {"MUSE_CLI_DEMO_SPEED": "20"}):
+            sup = bridge.make_backend(
+                True, lambda n, d: events.append((n, d)))
+        try:
+            rows = sup.dispatch("login_profiles_list", {})["profiles"]
+            self.assertEqual(
+                [(r["id"], r["login_state"], r["account_id"]) for r in rows],
+                [("chrome:Default", "signed_in", "personal"),
+                 ("chrome:Profile 1", "signed_in", "work"),
+                 ("firefox:research.default-release", "signed_out", None),
+                 ("brave:Profile 2", "signed_out", None),
+                 ("edge:Default", "unknown", None)])
+            updated = sup.dispatch("login_profile_import",
+                                   {"profile_id": "chrome:Default"})
+            self.assertEqual((updated["action"],
+                              updated["account"]["id"]),
+                             ("updated", "personal"))
+            opened = sup.dispatch(
+                "login_profile_open",
+                {"browser": "firefox",
+                 "profile": "research.default-release", "wait": True})
+            self.assertEqual((opened["action"], opened["account"]["id"]),
+                             ("updated", "research"))
+            with self.assertRaisesRegex(bridge.BadRequest, "macOS-only"):
+                sup.dispatch("login_profile_open",
+                             {"browser": "edge", "profile": "Default"})
+            self.assertIn("accounts_updated", [n for n, _d in events])
+        finally:
+            sup.close()
+
+    def test_auto_approve_policy_persists_and_applies_to_background(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            accounts.add_account(tmp, "Work")
+            events = []
+            work_gw = FakeGW("vm-work")
+            work_gw.approvals = {"pending": [
+                {"approval_id": "a1",
+                 "reason": "Run a shell command: pytest -q",
+                 "message_revision": 1}]}
+            # FakeGW in this module answers egress.approvals with [].
+            orig = work_gw.call_json
+            def call_json(method, path_params=None, body=None, query=None,
+                          timeout=30):
+                if method == "egress.approvals":
+                    return work_gw.approvals
+                return orig(method, path_params, body, query, timeout)
+            work_gw.call_json = call_json
+            backends = [make_backend("default", FakeGW("vm-default")),
+                        make_backend("work", work_gw)]
+            for b in backends:
+                b.cfg["config_dir"] = tmp
+            with patch.object(cli, "CONFIG_DIR", tmp):
+                sup = bridge.Supervisor(
+                    lambda n, d: events.append((n, d)), backends=backends,
+                    active_id="default")
+                try:
+                    res = sup.dispatch(
+                        "account_auto_approve",
+                        {"account_id": "work", "policy": "all"})
+                    row = next(r for r in res["accounts"]
+                               if r["id"] == "work")
+                    self.assertEqual(row["auto_approve"], "all")
+                    acct, _ = accounts.get_account(tmp, "work")
+                    self.assertEqual(acct["auto_approve"], "all")
+                    self.assertTrue(
+                        sup.runtimes["work"].backend.background)
+                    # The queued approvals refresh decides the waiting
+                    # card on the background account.
+                    pending = sup.dispatch(
+                        "approvals", {"account_id": "work"})["pending"]
+                    self.assertEqual(pending, [])
                 finally:
                     sup.close()
 

@@ -25,6 +25,8 @@ export type FakeOptions = {
   orchFails?: boolean
   /** No orchestrator account on the board yet (chat shows the picker). */
   orchNoAccount?: boolean
+  /** login_* bridge methods are unknown, like an older bridge. */
+  loginFails?: boolean
 }
 
 const now = Date.now()
@@ -57,14 +59,14 @@ export function fakeData() {
 
 export function createFakeTransport(opts: FakeOptions = {}): Transport & { sent: any[]; emitEvent: (event: string, data: unknown) => void; setApprovals: (rows: any[], accountId?: string) => void } {
   const accounts: any[] = [
-    { id: "personal", label: "Personal", status: "signed_in", connection: "online", has_cookies: true,
+    { id: "personal", label: "Personal", alias: "per", auto_approve: "off", status: "signed_in", connection: "online", has_cookies: true,
       identity_name: "Test Muse", vm_id: "vm-personal", unread: 2, approvals: 0, pending_approvals: 0,
       thinking: false, working: false, working_since: null, last_activity_at: now - 2 * min,
       activity: "idle", activity_label: "idle",
       last_used_at: new Date(now - 5 * min).toISOString(),
       last_checked_at: Math.floor((now - 12 * min) / 1000),
       cookie_expires_at: Math.floor(now / 1000) + 3 * 24 * 3600, usage_percent: 28 },
-    { id: "work", label: "Work", status: "signed_in", connection: "online", has_cookies: true,
+    { id: "work", label: "Work", alias: "wrk", auto_approve: "all", status: "signed_in", connection: "online", has_cookies: true,
       identity_name: "Work Muse", vm_id: "vm-work", unread: 1, approvals: 1, pending_approvals: 1,
       thinking: true, working: true, working_since: now - 5 * min, last_activity_at: now - min,
       activity: "approval", activity_label: "approval",
@@ -85,54 +87,113 @@ export function createFakeTransport(opts: FakeOptions = {}): Transport & { sent:
     paused: false,
     orchestrator_account: opts.orchNoAccount ? null : "personal",
     orchestrator_session_id: opts.orchNoAccount ? null : "s-orch",
+    account_aliases: { personal: "per", work: "wrk", research: "res" },
     goals: [
-      { id: "og1", title: "Ship the release", objective: "Get v2 out the door", done_criteria: "Release tagged and notes posted",
+      { id: "og1", alias: "ship", title: "Ship the release", objective: "Get v2 out the door", done_criteria: "Release tagged and notes posted",
         status: "pursuing", budget: { max_nudges: 12, max_rounds: 6, max_minutes: 240, quota_percent: 80 },
         usage: { nudges: 3, rounds: 2, started_at: now - 42 * min }, orchestrator_account: "personal",
         created_at: now - 60 * min, updated_at: now - 2 * min, closed_at: null, close_reason: null },
-      { id: "og2", title: "Clean the inbox", objective: "Zero unread", done_criteria: "Inbox empty",
+      { id: "og5", alias: "docs", title: "Launch the new documentation site for the whole product line",
+        objective: "Publish the rewritten docs and announce them to existing users",
+        done_criteria: "Docs live at the public URL, announcement posted, old links redirect",
+        status: "drafting", budget: { max_nudges: 12, max_rounds: 6, max_minutes: 240, quota_percent: 80 },
+        usage: { nudges: 0, rounds: 1, started_at: now - 6 * min }, orchestrator_account: "personal",
+        created_at: now - 6 * min, updated_at: now - 2 * min, closed_at: null, close_reason: null,
+        spec: {
+          objective: "Publish the rewritten docs and announce them to existing users",
+          scope_in: ["New docs site build + deploy", "Redirects from old URLs", "Launch announcement"],
+          scope_out: ["Rewriting API reference content", "Paid promotion"],
+          acceptance_criteria: ["Docs live at the public URL", "Old links redirect", "Announcement posted"],
+          constraints: ["No downtime for the current site", "Finish before Friday"],
+          assumptions: [
+            { text: "Existing users get the announcement in-app", source: "user" },
+            { text: "Work account owns the deploy", source: "ai_proposed" },
+          ],
+          open_questions: ["Custom domain or project subdomain?"],
+          status: "draft", fast: false,
+        },
+        questions: [
+          { id: "q1", question: "Deploy docs ở domain nào?",
+            options: [
+              { label: "docs.example.com", recommended: true },
+              { label: "example.com/docs" },
+              { label: "Subdomain tạm rồi chuyển sau" },
+            ] },
+          { id: "q2", question: "Ai viết announcement?",
+            options: ["@wrk Work", "@per Personal", "Orchestrator tự viết"] },
+        ] },
+      { id: "og2", alias: "clean", title: "Clean the inbox", objective: "Zero unread", done_criteria: "Inbox empty",
         status: "paused", budget: { max_nudges: 5, max_rounds: 3, max_minutes: 60, quota_percent: 50 },
         usage: { nudges: 1, rounds: 1, started_at: now - 90 * min }, orchestrator_account: "personal",
         created_at: now - 120 * min, updated_at: now - 30 * min, closed_at: null, close_reason: null },
-      { id: "og3", title: "Book the venue", objective: "Find a hall", done_criteria: "Contract signed",
+      { id: "og3", alias: "venue", title: "Book the venue", objective: "Find a hall", done_criteria: "Contract signed",
         status: "achieved", budget: { max_nudges: 8, max_rounds: 4, max_minutes: 120, quota_percent: 60 },
         usage: { nudges: 2, rounds: 2, started_at: now - 300 * min }, orchestrator_account: "personal",
         created_at: now - 400 * min, updated_at: now - 200 * min, closed_at: now - 200 * min, close_reason: "done" },
-      { id: "og4", title: "Research competitors", objective: "Survey the market", done_criteria: "Report written",
+      { id: "og4", alias: "comp", title: "Research competitors", objective: "Survey the market", done_criteria: "Report written",
         status: "budget_limited", budget: { max_nudges: 4, max_rounds: 2, max_minutes: 45, quota_percent: 40 },
         usage: { nudges: 4, rounds: 2, started_at: now - 50 * min }, orchestrator_account: "personal",
         created_at: now - 80 * min, updated_at: now - 5 * min, closed_at: null, close_reason: null },
     ],
     tasks: [
-      { id: "ot1", goal_id: "og1", account_id: "work", session_id: "s-sprint", title: "Draft release notes",
+      { id: "ot1", alias: "notes", goal_id: "og1", account_id: "work", session_id: "s-sprint", title: "Draft release notes",
         status: "working", evidence: null, note: null, nudge_count: 1, last_nudge_at: now - 10 * min,
         last_activity_at: now - min, last_seen_seq: 42, created_at: now - 40 * min, updated_at: now - min, closed_at: null },
-      { id: "ot2", goal_id: "og1", account_id: "work", session_id: null, title: "Post the announcement",
+      { id: "ot2", alias: "ann", goal_id: "og1", account_id: "work", session_id: null, title: "Post the announcement",
         status: "waiting_approval", evidence: null, note: null, nudge_count: 0, last_nudge_at: null,
         last_activity_at: now - 3 * min, last_seen_seq: 7, created_at: now - 35 * min, updated_at: now - 3 * min, closed_at: null },
-      { id: "ot3", goal_id: "og1", account_id: "personal", session_id: null, title: "Tag the build",
+      { id: "ot3", alias: "tag", goal_id: "og1", account_id: "personal", session_id: null, title: "Tag the build",
         status: "open", evidence: null, note: null, nudge_count: 0, last_nudge_at: null,
         last_activity_at: null, last_seen_seq: null, created_at: now - 30 * min, updated_at: now - 30 * min, closed_at: null },
-      { id: "ot4", goal_id: "og2", account_id: "work", session_id: null, title: "Archive old threads",
+      { id: "ot4", alias: "arch", goal_id: "og2", account_id: "work", session_id: null, title: "Archive old threads",
         status: "blocked", evidence: null, note: "Waiting on a label decision", nudge_count: 2, last_nudge_at: now - 20 * min,
         last_activity_at: now - 25 * min, last_seen_seq: 3, created_at: now - 90 * min, updated_at: now - 25 * min, closed_at: null },
-      { id: "ot5", goal_id: "og3", account_id: "personal", session_id: null, title: "Sign the contract",
+      { id: "ot5", alias: "sign", goal_id: "og3", account_id: "personal", session_id: null, title: "Sign the contract",
         status: "done", evidence: "Signed copy in Drive", note: null, nudge_count: 0, last_nudge_at: null,
         last_activity_at: now - 200 * min, last_seen_seq: 9, created_at: now - 300 * min, updated_at: now - 200 * min, closed_at: now - 200 * min },
-      { id: "ot6", goal_id: "og4", account_id: "research", session_id: null, title: "Scrape pricing pages",
+      { id: "ot6", alias: "scrape", goal_id: "og4", account_id: "research", session_id: null, title: "Scrape pricing pages",
         status: "failed", evidence: null, note: "Site blocked the crawler", nudge_count: 3, last_nudge_at: now - 15 * min,
         last_activity_at: now - 12 * min, last_seen_seq: 5, created_at: now - 70 * min, updated_at: now - 12 * min, closed_at: now - 12 * min },
     ],
     inbox: [
-      { id: "oi1", kind: "ask_user", text: "Which label scheme should archiving use?", goal_id: "og2",
+      { id: "oi1", code: "n1", kind: "ask_user",
+        title: "Which label scheme should archiving use?",
+        text: "Which label scheme should archiving use? @wrk found three schemes in the mailbox: " +
+          "year-based (2024/, 2025/), project-based (release/, docs/), and sender-based. " +
+          "Year-based is reversible and matches the existing folders, but project-based is what " +
+          "you asked for in March. Archiving is blocked until you pick one — reply here or type " +
+          "\"@n1 <scheme>\" in the orchestrator chat and @arch will continue immediately.",
+        detail: "Counts: year-based would move 1,240 threads, project-based 986, sender-based 1,402. " +
+          "Nothing is deleted either way; labels only. The worker already dry-ran all three and " +
+          "the numbers above are from that dry run, so picking one is the only remaining step.",
+        goal_id: "og2",
         task_id: "ot4", account_id: "work", approval_id: null, created_at: now - 4 * min, resolved_at: null },
-      { id: "oi2", kind: "idle", text: "Research went quiet on release notes", goal_id: "og1",
+      { id: "oi2", code: "n2", kind: "idle", text: "Research went quiet on release notes", goal_id: "og1",
         task_id: "ot1", account_id: "research", approval_id: null, created_at: now - 8 * min, resolved_at: null },
+      { id: "oi4", code: "n3", kind: "approval",
+        text: "Post the announcement to the public channel",
+        auto_approve_blocked_reason: "gửi tin ra ngoài (never-list) — auto-approve all vẫn phải hỏi",
+        goal_id: "og1", task_id: "ot2", account_id: "work", approval_id: null,
+        created_at: now - 2 * min, resolved_at: null },
       { id: "oi3", kind: "done", text: "Venue booked", goal_id: "og3", task_id: "ot5",
         account_id: "personal", approval_id: null, created_at: now - 200 * min, resolved_at: now - 190 * min },
     ],
   }
   const boardCopy = () => JSON.parse(JSON.stringify(board))
+
+  // /login picker seed: signed-in profiles (one matched, one new) and
+  // one signed-out profile that "signs in" after login_profile_open +
+  // the next list (the picker's Rescan/poll).
+  const loginProfiles: any[] = [
+    { browser: "chrome", profile: "Default", name: "Default", logged_in: true,
+      account_id: "personal", account_label: "Personal", account_alias: "per" },
+    { browser: "chrome", profile: "Profile 7", name: "Profile 7 · Research", logged_in: true,
+      account_id: "research", account_label: "Research", account_alias: "res" },
+    { browser: "brave", profile: "Profile 1", name: "Profile 1 · Work", logged_in: true,
+      account_id: "work", account_label: "Work", account_alias: "wrk" },
+    { browser: "chrome", profile: "Profile 9", name: "Profile 9 · New account", logged_in: false },
+  ]
+  let loginOpenedKey: string | null = null
 
   // Orchestrator chat seed: a short conversation, activity lines and a
   // proposal waiting for Create/Dismiss.
@@ -141,24 +202,47 @@ export function createFakeTransport(opts: FakeOptions = {}): Transport & { sent:
     account_id: opts.orchNoAccount ? null : "personal",
     session_id: opts.orchNoAccount ? null : "s-orch",
     messages: opts.orchNoAccount ? [] : [
-      { seq: 501, role: "user", text: "How is the release going?", at_ms: now - 12 * min, final: true },
-      { seq: 502, role: "assistant", text: "On track: release notes are being drafted by Work, the announcement is waiting on your approval, and tagging is queued for Personal.",
+      { seq: 501, role: "user", text: "How is the release going? (@ship — ping @wrk if @notes slips)", at_ms: now - 12 * min, final: true },
+      { seq: 502, role: "assistant", text: "On track: release notes (@notes) are being drafted by @wrk, @ann waits on your approval (@n3), and @tag is queued for @per. @docs is drafting — chốt 2 câu bên dưới nhé.",
         at_ms: now - 11 * min, final: true },
     ],
     activity: opts.orchNoAccount ? [] : [
       { ts_ms: now - 10 * min, text: "Sent to worker Work: Draft release notes" },
       { ts_ms: now - 4 * min, text: "Work is waiting on your approval" },
     ],
+    questions: opts.orchNoAccount ? null : [
+      { id: "q1", question: "Deploy docs ở domain nào?",
+        options: [
+          { label: "docs.example.com", recommended: true },
+          { label: "example.com/docs" },
+          { label: "Subdomain tạm rồi chuyển sau" },
+        ] },
+      { id: "q2", question: "Ai viết announcement?",
+        options: ["@wrk Work", "@per Personal", "Orchestrator tự viết"] },
+    ],
     proposal: opts.orchNoAccount ? null : {
       hash: "prop-1",
-      goal: { title: "Launch the docs site", objective: "Publish the new docs and announce them",
+      goal: { alias: "docs", title: "Launch the docs site", objective: "Publish the new docs and announce them",
         done_criteria: "Docs live at the public URL and announcement posted" },
       tasks: [
-        { account_id: "work", title: "Build and deploy the docs site",
+        { alias: "deploy", account_id: "work", title: "Build and deploy the docs site",
           initial_message: "Build the docs site and deploy it, then report the public URL." },
-        { account_id: "personal", title: "Write the launch announcement",
+        { alias: "post", account_id: "personal", title: "Write the launch announcement",
           initial_message: "Draft a short launch announcement for the docs site." },
       ],
+      spec: {
+        objective: "Publish the new docs and announce them",
+        scope_in: ["Build + deploy docs site", "Redirects from old URLs", "Launch announcement"],
+        scope_out: ["Rewriting API reference", "Paid promotion"],
+        acceptance_criteria: ["Docs live at the public URL", "Announcement posted"],
+        constraints: ["No downtime", "Before Friday"],
+        assumptions: [
+          { text: "Announcement goes in-app", source: "user" },
+          { text: "@wrk owns the deploy", source: "ai_proposed" },
+        ],
+        open_questions: ["Custom domain?"],
+        status: "ready", fast: false,
+      },
     },
   }
   orchSeq = 502
@@ -324,7 +408,7 @@ export function createFakeTransport(opts: FakeOptions = {}): Transport & { sent:
         if (opts.chromeImport !== false && !accounts.some((a) => a.id === "research")) {
           byAccount.research = fakeData()
           approvalsByAccount.research = []
-          accounts.push({ id: "research", label: "Research", status: "signed_in", connection: "online", has_cookies: true,
+          accounts.push({ id: "research", label: "Research", alias: "res", auto_approve: "safe", status: "signed_in", connection: "online", has_cookies: true,
             identity_name: "Research Muse", vm_id: "vm-research", unread: 0, approvals: 0, pending_approvals: 0,
             thinking: true, working: true, working_since: Date.now() - 2 * min - 10_000,
             last_activity_at: Date.now(), activity: "working", activity_label: "working",
@@ -335,6 +419,51 @@ export function createFakeTransport(opts: FakeOptions = {}): Transport & { sent:
         }
         return { accounts, active_account_id: accountId,
           summary: { imported, updated, skipped: [] } }
+      }
+      case "login_profiles": {
+        if (opts.loginFails) throw { kind: "bad_request", message: "unknown method login_profiles" }
+        // An opened profile has finished signing in by the next list.
+        if (loginOpenedKey) {
+          const row = loginProfiles.find((p) => `${p.browser}:${p.profile}` === loginOpenedKey)
+          if (row && !row.logged_in) {
+            row.logged_in = true
+            row.account_id = "new-account"
+            row.account_label = "New account"
+            row.account_alias = "new"
+          }
+          loginOpenedKey = null
+        }
+        return { profiles: JSON.parse(JSON.stringify(loginProfiles)) }
+      }
+      case "login_profile_open": {
+        if (opts.loginFails) throw { kind: "bad_request", message: "unknown method login_profile_open" }
+        const row = loginProfiles.find((p) => p.browser === params.browser && p.profile === params.profile)
+        if (!row) throw { kind: "not_found", message: `unknown profile ${params.browser}/${params.profile}` }
+        loginOpenedKey = `${row.browser}:${row.profile}`
+        return { ok: true, waiting: true }
+      }
+      case "login_profile_cancel":
+        loginOpenedKey = null
+        return { ok: true }
+      case "login_profile_import": {
+        if (opts.loginFails) throw { kind: "bad_request", message: "unknown method login_profile_import" }
+        const row = loginProfiles.find((p) => p.browser === params.browser && p.profile === params.profile)
+        if (!row) throw { kind: "not_found", message: `unknown profile ${params.browser}/${params.profile}` }
+        if (!row.logged_in) throw { kind: "bad_request", message: "profile is not signed in to muse.ai" }
+        const id = row.account_id ?? "imported"
+        if (!accounts.some((a) => a.id === id)) {
+          byAccount[id] = fakeData()
+          approvalsByAccount[id] = []
+          accounts.push({ id, label: row.account_label ?? id, alias: row.account_alias ?? undefined,
+            auto_approve: "off", status: "signed_in", connection: "online", has_cookies: true,
+            identity_name: row.account_label ?? id, vm_id: `vm-${id}`, unread: 0, approvals: 0,
+            pending_approvals: 0, thinking: false, working: false, working_since: null,
+            last_activity_at: Date.now(), activity: "idle", activity_label: "idle",
+            last_used_at: null, last_checked_at: Math.floor(now / 1000),
+            cookie_expires_at: Math.floor(now / 1000) + 90 * 24 * 3600, usage_percent: 12 })
+        }
+        return { ok: true, accounts, active_account_id: accountId,
+          account: accounts.find((a) => a.id === id) }
       }
       case "sessions":
         return { sessions: data().sessions }
@@ -480,15 +609,31 @@ export function createFakeTransport(opts: FakeOptions = {}): Transport & { sent:
         const propose = text.match(/^Propose a goal:\s*(.+)$/s)
         let reply: string
         if (propose) {
-          const desc = propose[1].trim()
+          const fast = text.includes("[--fast")
+          const worker = text.match(/\[worker: @\S+ .*\(account_id: (\S+)\)\]/)?.[1] ?? "work"
+          const desc = propose[1].split("\n")[0]!.trim()
           const title = desc.length > 48 ? `${desc.slice(0, 47)}…` : desc
+          orchChat.questions = fast ? null : [
+            { id: "q1", question: `Chốt phạm vi cho “${title}”?`,
+              options: [{ label: "Làm bản nhỏ trước", recommended: true }, { label: "Làm đầy đủ ngay" }] },
+          ]
           orchChat.proposal = {
             hash: `prop-${++orchPropSeq}`,
             goal: { title, objective: desc, done_criteria: "Done and reported back with evidence" },
-            tasks: [{ account_id: "work", title: `Start: ${title}`,
+            tasks: [{ account_id: worker, title: `Start: ${title}`,
               initial_message: `Please start on this goal: ${desc}` }],
+            spec: {
+              objective: desc,
+              scope_in: [title], scope_out: ["Ngoài phạm vi đã chốt"],
+              acceptance_criteria: ["Done and reported back with evidence"],
+              constraints: [], assumptions: fast
+                ? [{ text: "Fast mode: tự điền assumptions", source: "fast_mode" }] : [],
+              open_questions: [], status: fast ? "ready" : "draft", fast,
+            },
           }
-          reply = `Here is a proposed goal for “${title}” — review the card below and create it when ready.`
+          reply = fast
+            ? `⚡ Fast mode — proposed goal “${title}” for @${worker}, no questions. Duyệt spec bên dưới nhé.`
+            : `Here is a proposed goal for “${title}” — chốt câu hỏi rồi Duyệt spec bên dưới.`
         } else {
           reply = `Got it — noted “${text}”. I will keep the workers moving and report back here.`
           orchChat.activity.push({ ts_ms: Date.now(), text: "Sent to worker Work: follow-up instruction" })
@@ -613,6 +758,61 @@ export function createFakeTransport(opts: FakeOptions = {}): Transport & { sent:
               orchestrator_account: board.orchestrator_account,
               created_at: Date.now(), updated_at: Date.now(), closed_at: null, close_reason: null })
             break
+          case "set_alias": {
+            const alias = String(params.alias ?? "").replace(/^@/, "").toLowerCase()
+            if (!/^[a-z][a-z0-9_-]{0,15}$/.test(alias) || /^n\d+$/.test(alias))
+              throw { kind: "bad_request", message: `alias '@${alias}' is reserved or invalid` }
+            if (params.kind === "account" || params.account_id) {
+              const row = accounts.find((a) => a.id === params.account_id)
+              if (row) row.alias = alias
+              if (params.account_id) board.account_aliases[params.account_id] = alias
+            } else if (params.kind === "goal" || params.goal_id) {
+              if (goal) goal.alias = alias
+            } else if (params.kind === "task" || params.task_id) {
+              if (task) task.alias = alias
+            }
+            orchChat.activity.push({ ts_ms: Date.now(), text: `Alias set to @${alias}` })
+            break
+          }
+          case "reply_inbox": {
+            if (item) {
+              item.resolved_at = Date.now()
+              item.reply = params.text
+              orchChat.activity.push({ ts_ms: Date.now(),
+                text: `Replied @${params.code ?? item.code ?? ""}: ${params.text}` })
+              orchChat.messages.push({ seq: ++orchSeq, role: "assistant",
+                text: `Đã chuyển trả lời của bạn tới @${item.account_id ?? "worker"} cho @${params.code ?? item.code ?? ""}.`,
+                at_ms: Date.now(), final: true })
+            }
+            break
+          }
+          case "answer_questions": {
+            orchChat.questions = null
+            if (goal) goal.questions = null
+            orchChat.activity.push({ ts_ms: Date.now(), text: "Questions answered" })
+            orchChat.messages.push({ seq: ++orchSeq, role: "assistant",
+              text: "Cảm ơn — đã chốt theo câu trả lời của bạn. Duyệt spec để bắt đầu nhé.",
+              at_ms: Date.now(), final: true })
+            break
+          }
+          case "approve_spec": {
+            if (goal) {
+              goal.status = "pursuing"
+              if (goal.spec) goal.spec.status = "approved"
+              goal.questions = null
+            }
+            orchChat.activity.push({ ts_ms: Date.now(), text: "Spec approved" })
+            break
+          }
+          case "edit_spec":
+            orchChat.activity.push({ ts_ms: Date.now(), text: "Spec edit requested" })
+            break
+          case "cancel_spec": {
+            if (goal) { goal.status = "unmet"; goal.close_reason = "spec cancelled" }
+            if (orchChat.proposal?.hash === params.hash) orchChat.proposal = null
+            orchChat.activity.push({ ts_ms: Date.now(), text: "Spec cancelled" })
+            break
+          }
           default: throw { kind: "bad_request", message: `unknown action ${params.action}` }
         }
         return { ok: true, board: boardCopy() }

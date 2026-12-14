@@ -57,6 +57,8 @@ export type Account = {
   pending_approvals?: number
   active?: boolean
   auto_approve?: "off" | "safe" | "all"
+  /** Short @mention alias ("wrk"); absent on older bridges — derive one. */
+  alias?: string | null
   usage?: AccountUsage | null
   usage_error?: string | null
 }
@@ -196,6 +198,10 @@ export type ApprovalDetail = { label: string; value: string }
 export type Approval = {
   account_id?: string
   account_label?: string
+  /** Why auto-approve did not decide this card (never-list, policy off…). */
+  auto_approve_blocked_reason?: string | null
+  /** Needs-You code ("n1") when the bridge assigns one to approvals too. */
+  code?: string | null
   id: string
   session_id: string | null
   title: string
@@ -210,16 +216,62 @@ export type Approval = {
 /** Orchestrator board (bridge `orchestrate_board`): goals the fleet is
  *  pursuing, the per-account tasks under them, and what needs the user.
  *  Timestamps may be epoch s/ms or ISO strings depending on the bridge. */
-export type OrchGoalStatus = "pursuing" | "paused" | "achieved" | "unmet" | "budget_limited"
+export type OrchGoalStatus = "drafting" | "pursuing" | "paused" | "achieved" | "unmet" | "budget_limited"
 export type OrchTaskStatus = "open" | "working" | "waiting_approval" | "blocked" | "done" | "failed"
 export type OrchTime = string | number | null
+
+/** One spec assumption; `source` says who owns it (user said it, the AI
+ *  proposed it, or --fast mode filled it in). Plain strings tolerated. */
+export type OrchAssumption = string | {
+  text?: string
+  source?: "user" | "ai_proposed" | "fast_mode" | string
+}
+
+/** Ask→Goal spec/contract (drafting flow). Every field optional: older
+ *  bridges send none of this, newer ones may send partial specs. List
+ *  fields tolerate a single string; criteria may arrive under either name. */
+export type OrchSpec = {
+  title?: string | null
+  objective?: string | null
+  scope_in?: string[] | string | null
+  scope_out?: string[] | string | null
+  in_scope?: string[] | string | null
+  out_scope?: string[] | string | null
+  acceptance_criteria?: string[] | string | null
+  criteria?: string[] | string | null
+  done_criteria?: string | null
+  constraints?: string[] | string | null
+  assumptions?: OrchAssumption[] | null
+  assumptions_user?: string[] | string | null
+  assumptions_ai?: string[] | string | null
+  open_questions?: string[] | string | null
+  status?: "draft" | "ready" | "approved" | string | null
+  fast?: boolean | null
+  approved_at?: OrchTime
+}
+
+/** One clarifying question in an Ask→Goal round (at most 4 per card). */
+export type OrchQuestion = {
+  id?: string | null
+  question?: string | null
+  text?: string | null
+  options?: (string | { label?: string; value?: string; recommended?: boolean })[] | null
+  /** Index or label of the recommended option, when not flagged inline. */
+  recommended?: number | string | null
+  allow_custom?: boolean | null
+  answer?: string | null
+}
 
 export type OrchGoal = {
   id: string
   title: string
+  /** Short @mention alias ("ship"); absent on older bridges. */
+  alias?: string | null
   objective?: string | null
   done_criteria?: string | null
   status: OrchGoalStatus
+  spec?: OrchSpec | null
+  questions?: OrchQuestion[] | null
   budget?: { max_nudges?: number | null; max_rounds?: number | null; max_minutes?: number | null; quota_percent?: number | null } | null
   usage?: { nudges?: number | null; rounds?: number | null; started_at?: OrchTime } | null
   orchestrator_account?: string | null
@@ -232,6 +284,7 @@ export type OrchGoal = {
 export type OrchTask = {
   id: string
   goal_id: string
+  alias?: string | null
   account_id?: string | null
   session_id?: string | null
   title: string
@@ -251,6 +304,12 @@ export type OrchInboxItem = {
   id: string
   kind: string
   text: string
+  /** Needs-You code ("n1", shown as @n1); absent → position-derived. */
+  code?: string | null
+  title?: string | null
+  /** Long-form detail for the Needs-You detail view; `text` is the summary. */
+  detail?: string | null
+  auto_approve_blocked_reason?: string | null
   goal_id?: string | null
   task_id?: string | null
   account_id?: string | null
@@ -263,6 +322,8 @@ export type OrchestratorBoard = {
   paused: boolean
   orchestrator_account?: string | null
   orchestrator_session_id?: string | null
+  /** account_id → @alias, when aliases live on the board not the rows. */
+  account_aliases?: Record<string, string> | null
   goals: OrchGoal[]
   tasks: OrchTask[]
   inbox: OrchInboxItem[]
@@ -291,8 +352,12 @@ export type OrchActivity = { ts_ms: number; text: string }
 /** A goal the orchestrator proposed in chat, awaiting Create/Dismiss. */
 export type OrchProposal = {
   hash: string
-  goal: { title: string; objective: string; done_criteria: string }
-  tasks: { account_id: string; title: string; initial_message: string }[]
+  goal: { title: string; objective: string; done_criteria: string; alias?: string | null }
+  tasks: { account_id: string; title: string; initial_message: string; alias?: string | null }[]
+  /** Ask→Goal: the spec behind the proposal, and/or clarifying questions. */
+  spec?: OrchSpec | null
+  questions?: OrchQuestion[] | null
+  goal_id?: string | null
 }
 
 export type OrchChat = {
@@ -301,7 +366,32 @@ export type OrchChat = {
   messages: OrchChatMessage[]
   activity: OrchActivity[]
   proposal: OrchProposal | null
+  /** Pending Ask→Goal clarifying questions (≤4), when the bridge sends them. */
+  questions?: OrchQuestion[] | null
+  /** Pending goal spec awaiting Duyệt/Sửa/Huỷ, when sent outside a proposal. */
+  spec?: OrchSpec | null
+  spec_goal_id?: string | null
   error?: string | null
+}
+
+/** One browser profile for the /login picker (`login_profiles`). Field
+ *  names vary by bridge build; the picker normalizes defensively. */
+export type LoginProfile = {
+  id?: string | null
+  browser: string
+  profile: string
+  name?: string | null
+  label?: string | null
+  /** Already signed in to muse.ai in this profile. */
+  logged_in?: boolean | null
+  has_login?: boolean | null
+  signed_in?: boolean | null
+  /** The muse-cli account this login matches, when known. */
+  account_id?: string | null
+  account_label?: string | null
+  account_alias?: string | null
+  identity_name?: string | null
+  expires?: number | string | null
 }
 
 export type OrchAuditEntry = { ts_ms: number; text: string }
@@ -323,6 +413,10 @@ export type OrchAction =
   | "resolve_inbox" | "nudge_task" | "close_task"
   | "set_orchestrator" | "create_goal_proposal" | "dismiss_proposal"
   | "add_task" | "update_goal_budget" | "close_goal" | "add_goal"
+  // Mentions / Needs-You / Ask→Goal. Older bridges reject these as
+  // unknown actions; the controller falls back to a chat message then.
+  | "set_alias" | "reply_inbox" | "answer_questions"
+  | "approve_spec" | "edit_spec" | "cancel_spec"
 export type OrchActionParams = {
   action: OrchAction
   goal_id?: string
@@ -341,6 +435,14 @@ export type OrchActionParams = {
   budget?: OrchBudget
   status?: string
   reason?: string
+  /** set_alias: which kind + the new alias (no @). */
+  kind?: "account" | "goal" | "task"
+  alias?: string
+  /** reply_inbox: the @n1 code as typed, alongside inbox_id. */
+  code?: string
+  /** answer_questions / spec actions. */
+  answers?: { question_id?: string; question: string; answer: string }[]
+  spec?: OrchSpec
 }
 
 export type Events = {
@@ -396,6 +498,10 @@ export type Methods = {
   account_auto_approve: [{ account_id: string; policy: "off" | "safe" | "all" }, { accounts: Account[]; active_account_id: string }]
   account_usage: [A, { account_id: string; label: string; usage: AccountUsage | null; error: string | null }]
   accounts_sync_chrome: [{}, { accounts: Account[]; active_account_id?: string; summary: ChromeSyncSummary }]
+  login_profiles: [A, { profiles: LoginProfile[] }]
+  login_profile_import: [{ browser: string; profile: string; id?: string }, { ok?: boolean; accounts?: Account[]; active_account_id?: string; account?: Account; summary?: ChromeSyncSummary }]
+  login_profile_open: [{ browser: string; profile: string; id?: string }, { ok?: boolean; waiting?: boolean; message?: string }]
+  login_profile_cancel: [{ browser?: string; profile?: string }, { ok?: boolean }]
   sessions: [A & { archived?: boolean }, { sessions: Session[] }]
   open: [A & { session_id: string | null; title: string; limit?: number; refresh?: boolean; cached?: boolean }, { chat: Chat; messages: Message[]; cached?: boolean }]
   history: [A & { limit?: number; before_seq?: number }, { messages: Message[] }]

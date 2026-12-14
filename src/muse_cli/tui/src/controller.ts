@@ -2,8 +2,12 @@ import { ATTACH_MAX_COUNT, attachmentFromBytes, imagePathFromPaste, mimeFromName
 import { Bridge, BridgeError } from "./bridge"
 import { readClipboardImage } from "./clipboard"
 import { sortTasks, usageDetail } from "./format"
-import type { Account, AccountActivity, Approval, ApprovalOption, Chat, ChromeSyncSummary, Events, Message, Methods, OrchActionParams, OrchChat, Task, TaskRun } from "./protocol"
-import { Store, VIEWS, mergeMessages, type AccountNotice, type DetailBody, type OrchLocalLine, type Overlay, type Pending, type Quote, type State, type Toast, type View } from "./store"
+import {
+  accountAlias, loginProfileView, mentionCandidates, parseAliasArg, parseGoalArg,
+  parseNeedsReply, type Mention,
+} from "./mentions"
+import type { Account, AccountActivity, Approval, ApprovalOption, Chat, ChromeSyncSummary, Events, LoginProfile, Message, Methods, OrchActionParams, OrchChat, OrchSpec, Task, TaskRun } from "./protocol"
+import { Store, VIEWS, mergeMessages, type AccountNotice, type DetailBody, type LoginPickerState, type OrchLocalLine, type Overlay, type Pending, type Quote, type State, type Toast, type View } from "./store"
 
 const HISTORY = 60
 
@@ -728,14 +732,24 @@ export class Controller {
     }
   }
 
-  /** Resolve a slash/palette account argument: number, id, label, or the focused account. */
+  /** Resolve a slash/palette account argument: number, id, label, @alias,
+   *  or the focused account. */
   findAccount(arg?: string) {
     const rows = this.s.accounts
     const clean = (arg ?? "").trim().replace(/\s+/g, " ")
     if (!clean) return rows.find((a) => a.id === this.s.activeAccountId) ?? rows[0]
+    const alias = clean.replace(/^@/, "").toLowerCase()
     return rows.find((a) => a.id.toLowerCase() === clean.toLowerCase() ||
-        a.label.trim().replace(/\s+/g, " ").toLowerCase() === clean.toLowerCase()) ??
+        a.label.trim().replace(/\s+/g, " ").toLowerCase() === clean.toLowerCase() ||
+        accountAlias(a, this.s.orchestrator.data) === alias) ??
       (/^\d+$/.test(clean) ? rows[Number(clean) - 1] : undefined)
+  }
+
+  /** "@wrk Work" — alias first, for toasts and chat system lines. */
+  accountTag(id?: string | null): string {
+    const a = this.s.accounts.find((x) => x.id === id)
+    if (!a) return id ?? "account"
+    return `@${accountAlias(a, this.s.orchestrator.data)} ${a.label}`
   }
 
   /** Parse `/auto-approve [policy] [account]` in either order. The policy
@@ -1152,6 +1166,135 @@ export class Controller {
       title,
       body: "Sign in at muse.ai in any Chrome profile, then rescan — muse-cli detects the login and imports the account automatically. One Chrome profile per account works best.",
     })
+  }
+
+  // ---- /login browser-profile picker -------------------------------------
+  // Lists browser profiles (login_profiles), imports the signed-in ones
+  // (login_profile_import) and opens the rest for sign-in
+  // (login_profile_open), then waits/rescans. A bridge without these
+  // methods gets a clear message and the ⟳ Import / /rescan fallback —
+  // the sidebar Import button itself is unchanged.
+
+  openLoginPicker(from: "chat" | "orchestrator") {
+    this.store.set({
+      overlay: { kind: "login" },
+      loginPicker: { status: "loading", profiles: [], index: 0, from, waitingKey: null },
+    })
+    void this.loadLoginProfiles()
+  }
+
+  closeLoginPicker() {
+    const from = this.s.loginPicker?.from
+    this.store.set({
+      overlay: null,
+      loginPicker: null,
+      ...(from === "orchestrator"
+        ? { orchRegion: "chat" as const, focus: "composer" as const }
+        : { focus: "composer" as const }),
+    })
+  }
+
+  private setLoginPicker(patch: Partial<LoginPickerState>) {
+    const cur = this.s.loginPicker
+    if (!cur) return
+    this.store.set({ loginPicker: { ...cur, ...patch } })
+  }
+
+  async loadLoginProfiles(opts: { keepWaiting?: boolean } = {}): Promise<LoginProfile[]> {
+    const cur = this.s.loginPicker
+    if (!cur) return []
+    if (!opts.keepWaiting) this.setLoginPicker({ status: "loading", error: undefined })
+    try {
+      const res = await this.bridge.request("login_profiles", {}, this.accountTimeoutMs)
+      const profiles = Array.isArray(res.profiles) ? res.profiles : []
+      const waiting = this.s.loginPicker?.waitingKey
+      this.setLoginPicker({
+        profiles,
+        index: Math.min(this.s.loginPicker?.index ?? 0, Math.max(0, profiles.length - 1)),
+        status: waiting && opts.keepWaiting ? "waiting" : "ready",
+        error: undefined,
+      })
+      return profiles
+    } catch (e) {
+      const missing = /unknown method/i.test(errText(e))
+      this.setLoginPicker({
+        status: "error",
+        error: missing
+          ? "Bridge chưa hỗ trợ login_profiles — dùng ⟳ Import ở sidebar hoặc /rescan để auto-import từ Chrome."
+          : `Không đọc được browser profiles: ${errText(e)}`,
+      })
+      return []
+    }
+  }
+
+  /** Enter/click on a profile: import when signed in, open + wait when not. */
+  async pickLoginProfile(profile: LoginProfile) {
+    const view = loginProfileView(profile)
+    if (view.loggedIn) return this.importLoginProfile(profile)
+    this.setLoginPicker({ status: "waiting", waitingKey: view.key, error: undefined })
+    try {
+      await this.bridge.request("login_profile_open",
+        { browser: view.browser, profile: view.profile, ...(profile.id ? { id: profile.id } : {}) },
+        this.accountTimeoutMs)
+      this.toast(`Đang chờ đăng nhập muse.ai trong ${view.browser} · ${view.name}…`, "info")
+    } catch (e) {
+      this.setLoginPicker({
+        status: "error", waitingKey: null,
+        error: /unknown method/i.test(errText(e))
+          ? "Bridge chưa hỗ trợ login_profile_open — mở muse.ai trong profile đó, đăng nhập, rồi Rescan (hoặc ⟳ Import)."
+          : `Không mở được ${view.browser} · ${view.name}: ${errText(e)}`,
+      })
+    }
+  }
+
+  async importLoginProfile(profile: LoginProfile) {
+    const view = loginProfileView(profile)
+    this.setLoginPicker({ status: "importing", error: undefined })
+    try {
+      const res = await this.bridge.request("login_profile_import",
+        { browser: view.browser, profile: view.profile, ...(profile.id ? { id: profile.id } : {}) },
+        this.accountTimeoutMs)
+      if (res.accounts?.length) this.setAccounts(res.accounts, res.active_account_id)
+      else await this.refreshAccounts()
+      const label = res.account?.label || view.accountLabel || view.name
+      this.toast(`✓ Đã import ${label} từ ${view.browser} · ${view.name}`, "success")
+      this.closeLoginPicker()
+      void this.refreshUsage()
+    } catch (e) {
+      this.setLoginPicker({
+        status: "error",
+        error: /unknown method/i.test(errText(e))
+          ? "Bridge chưa hỗ trợ login_profile_import — dùng ⟳ Import ở sidebar hoặc /rescan để auto-import."
+          : `Import thất bại: ${errText(e)}`,
+      })
+    }
+  }
+
+  /** Rescan while waiting: re-list; a profile that just signed in imports. */
+  async rescanLoginProfiles() {
+    const waitingKey = this.s.loginPicker?.waitingKey
+    const profiles = await this.loadLoginProfiles({ keepWaiting: !!waitingKey })
+    if (!waitingKey) return
+    const now = profiles.map(loginProfileView).find((v) => v.key === waitingKey)
+    if (now?.loggedIn) {
+      this.setLoginPicker({ waitingKey: null })
+      await this.importLoginProfile(now.raw)
+    } else if (this.s.loginPicker?.status !== "error") {
+      this.setLoginPicker({ status: "waiting" })
+      this.toast("Chưa thấy đăng nhập muse.ai trong profile đó — đăng nhập xong bấm Rescan.", "info")
+    }
+  }
+
+  cancelLoginWait() {
+    const waitingKey = this.s.loginPicker?.waitingKey
+    this.setLoginPicker({ status: "ready", waitingKey: null, error: undefined })
+    if (waitingKey) {
+      const [browser, ...rest] = waitingKey.split(":")
+      // Best effort: older bridges have no cancel method, and the local
+      // wait is already over either way.
+      void this.bridge.request("login_profile_cancel",
+        { browser, profile: rest.join(":") }, 10_000).catch(() => {})
+    }
   }
 
   async refreshSessions() {
@@ -1636,6 +1779,14 @@ export class Controller {
         return true
       }
       case "login":
+        this.openLoginPicker("chat")
+        return true
+      case "alias": {
+        const parsed = parseAliasArg(arg)
+        if (!parsed) this.toast("Usage: /alias @old new — rename an account @alias", "error")
+        else void this.orchSetAlias(parsed.from, parsed.to)
+        return true
+      }
       case "sync":
       case "rescan":
         void this.syncChromeAccounts()
@@ -1905,21 +2056,178 @@ export class Controller {
     return lines.join("\n")
   }
 
+  /** @mention candidates for the orchestrator composer, from live state. */
+  orchMentions(): Mention[] {
+    const board = this.s.orchestrator.data
+    const covered = new Set(this.s.approvals.map((a) => a.id))
+    const inbox = (board?.inbox ?? []).filter((i) =>
+      !i.resolved_at && !(i.approval_id && covered.has(i.approval_id)))
+    return mentionCandidates(this.s.accounts, board, this.s.approvals, inbox)
+  }
+
+  resolveMention(alias: string): Mention | undefined {
+    return this.orchMentions().find((m) => m.alias === alias.replace(/^@/, "").toLowerCase())
+  }
+
+  /** A board action newer bridges know; older ones reject it as unknown,
+   *  and then the same intent goes as a structured chat message instead
+   *  of vanishing. Returns true when either path landed. */
+  async orchActionOrChat(params: OrchActionParams, fallbackText: string, done?: string): Promise<boolean> {
+    try {
+      const res = await this.bridge.request("orchestrate_action", params)
+      if (res.board) this.store.set({ orchestrator: { status: "ready", data: res.board, at: Date.now() } })
+      else await this.loadOrchestrator()
+      if (done) this.toast(done, "success")
+      void this.loadOrchChat()
+      return true
+    } catch (e) {
+      if (!/unknown action|unknown method/i.test(errText(e))) {
+        this.toast(`Orchestrator: ${errText(e)}`, "error")
+        return false
+      }
+      this.orchSystem(`Bridge chưa hỗ trợ ${params.action} — gửi qua chat thay thế.`)
+      await this.orchSendWire(fallbackText, fallbackText)
+      return true
+    }
+  }
+
+  /** Reply to one Needs-You item (detail input, or "@n1 …" in chat). */
+  async orchReplyNeeds(code: string, body: string): Promise<boolean> {
+    const mention = this.resolveMention(code)
+    if (!mention || mention.kind !== "needs") {
+      const known = this.orchMentions().filter((m) => m.kind === "needs")
+        .map((m) => `@${m.alias}`).join(" ")
+      this.orchSystem(`Không thấy @${code} trong Needs You${known ? ` (đang có: ${known})` : ""}.`)
+      return false
+    }
+    if (mention.approval_id) {
+      this.orchSystem(`@${code} là approval — dùng Approve/Deny trong Needs You (a/d), không trả lời bằng text.`)
+      return false
+    }
+    const ok = await this.orchActionOrChat(
+      { action: "reply_inbox", inbox_id: mention.inbox_id, code, text: body },
+      `@${code} ${body}`,
+      `Đã trả lời @${code}`)
+    if (ok) this.orchSystem(`@${code} ← ${body}`)
+    return ok
+  }
+
+  /** /alias @old new — account, goal or task, whichever @old names. */
+  async orchSetAlias(from: string, to: string) {
+    const mention = this.resolveMention(from)
+    if (!mention || mention.kind === "needs") {
+      this.toast(`No @${from} to rename — type @ in the orchestrator chat to see aliases`, "error")
+      return
+    }
+    const params: OrchActionParams = {
+      action: "set_alias", kind: mention.kind, alias: to,
+      ...(mention.kind === "account" ? { account_id: mention.account_id } : {}),
+      ...(mention.kind === "goal" ? { goal_id: mention.goal_id } : {}),
+      ...(mention.kind === "task" ? { task_id: mention.task_id } : {}),
+    }
+    const ok = await this.orchActionOrChat(params,
+      `Rename alias @${from} to @${to} (${mention.kind}: ${mention.label}).`,
+      `@${from} → @${to}`)
+    if (ok) {
+      // Optimistic local rename so the UI agrees before the next poll,
+      // even when the bridge took the chat fallback path.
+      this.store.set((s) => ({
+        accounts: mention.kind === "account"
+          ? s.accounts.map((a) => a.id === mention.account_id ? { ...a, alias: to } : a)
+          : s.accounts,
+        orchestrator: s.orchestrator.data ? {
+          ...s.orchestrator,
+          data: {
+            ...s.orchestrator.data,
+            goals: s.orchestrator.data.goals.map((g) =>
+              mention.kind === "goal" && g.id === mention.goal_id ? { ...g, alias: to } : g),
+            tasks: s.orchestrator.data.tasks.map((t) =>
+              mention.kind === "task" && t.id === mention.task_id ? { ...t, alias: to } : t),
+          },
+        } : s.orchestrator,
+      }))
+      void this.loadOrchestrator()
+    }
+  }
+
+  /** Send Ask→Goal answers back (question card in chat). */
+  async orchAnswerQuestions(
+    answers: { question_id?: string; question: string; answer: string }[],
+    goalId?: string | null,
+  ) {
+    const text = answers.map((a) => `Q: ${a.question}\nA: ${a.answer}`).join("\n")
+    await this.orchActionOrChat(
+      { action: "answer_questions", ...(goalId ? { goal_id: goalId } : {}), answers, text },
+      `Answers to your questions:\n${text}`,
+      "Đã gửi câu trả lời")
+  }
+
+  /** Duyệt / Sửa / Huỷ on a spec card. Duyệt on a proposal spec creates
+   *  the goal through the existing proposal path. */
+  async orchSpec(kind: "approve" | "edit" | "cancel", spec?: OrchSpec | null, goalId?: string | null) {
+    const proposal = this.s.orchChat.data?.proposal
+    if (kind === "edit") {
+      this.focusOrchChat("/goal sửa spec: ")
+      this.orchSystem("Sửa spec: mô tả thay đổi rồi Enter — orchestrator sẽ ra spec mới.")
+      return
+    }
+    if (kind === "approve" && proposal && !goalId) return this.orchProposal(true)
+    if (kind === "cancel" && proposal && !goalId) return this.orchProposal(false)
+    const action = kind === "approve" ? "approve_spec" : "cancel_spec"
+    await this.orchActionOrChat(
+      { action, ...(goalId ? { goal_id: goalId } : {}), ...(spec ? { spec } : {}),
+        ...(proposal?.hash ? { hash: proposal.hash } : {}) },
+      kind === "approve"
+        ? `Duyệt spec${goalId ? ` cho goal ${goalId}` : ""} — bắt đầu thực hiện.`
+        : `Huỷ spec${goalId ? ` của goal ${goalId}` : ""}.`,
+      kind === "approve" ? "Đã duyệt spec" : "Đã huỷ spec")
+  }
+
   /** Send from the orchestrator composer; slash commands stay local. */
   async orchChatSend(text: string) {
     const raw = text.trim()
     if (!raw) return
-    const slash = raw.match(/^\/(goal|status|pause|resume)\b\s*(.*)$/s)
+    // "@n1 <text>" answers that Needs-You item, not the orchestrator.
+    const needs = parseNeedsReply(raw)
+    if (needs) {
+      if (!needs.body) {
+        const mention = this.resolveMention(needs.code)
+        this.orchSystem(mention
+          ? `@${needs.code}: ${mention.label} — gõ "@${needs.code} <nội dung>" để trả lời.`
+          : `Không thấy @${needs.code} trong Needs You.`)
+        return
+      }
+      return void this.orchReplyNeeds(needs.code, needs.body)
+    }
+    const slash = raw.match(/^\/(goal|status|pause|resume|login|alias)\b\s*(.*)$/s)
     if (slash) {
       const [, cmd, rest] = slash
       if (cmd === "status") return this.orchSystem(this.orchStatusText())
+      if (cmd === "login") return this.openLoginPicker("orchestrator")
+      if (cmd === "alias") {
+        const parsed = parseAliasArg(rest ?? "")
+        if (!parsed) return this.orchSystem("Usage: /alias @old new — rename an @alias (account, goal, task).")
+        return void this.orchSetAlias(parsed.from, parsed.to)
+      }
       if (cmd === "pause" || cmd === "resume") {
         const ok = await this.orchAction({ action: cmd === "pause" ? "pause_all" : "resume_all" })
         if (ok) this.orchSystem(cmd === "pause" ? "Orchestration paused (kill switch on)." : "Orchestration resumed.")
         return
       }
-      if (!rest!.trim()) return this.orchSystem("Usage: /goal <description> — the orchestrator proposes a goal with tasks.")
-      return this.orchSendWire(`Propose a goal: ${rest!.trim()}`, raw)
+      const goal = parseGoalArg(rest ?? "")
+      if (!goal.text) return this.orchSystem(
+        "Usage: /goal [--fast] [@worker] <description> — --fast skips clarifying questions.")
+      // Name tagged workers explicitly so the orchestrator (and the
+      // bridge's mention parser) cannot mistake who the goal is for.
+      const tagged = goal.aliases
+        .map((alias) => this.resolveMention(alias))
+        .filter((m): m is Mention => !!m && m.kind === "account")
+      const wire = [
+        `Propose a goal: ${goal.text}`,
+        goal.fast ? "[--fast: skip clarifying questions, fill assumptions yourself]" : "",
+        ...tagged.map((m) => `[worker: @${m.alias} ${m.label} (account_id: ${m.account_id})]`),
+      ].filter(Boolean).join("\n")
+      return this.orchSendWire(wire, raw)
     }
     return this.orchSendWire(raw, raw)
   }
@@ -1964,12 +2272,16 @@ export class Controller {
     else void this.loadOrchChat()
   }
 
-  /** Focus the chat composer (or the account picker when none is set). */
+  /** Focus the chat composer (or the account picker when none is set).
+   *  The chat is the center panel, so focusing it leaves any detail. */
   focusOrchChat(seed?: string) {
     const hasOrchestrator = !!this.s.orchestrator.data?.orchestrator_account ||
       !!this.s.orchChat.data?.account_id
     this.store.set({
       orchRegion: "chat",
+      orchDetail: null,
+      orchForm: null,
+      orchNeedsDetail: null,
       focus: hasOrchestrator ? "composer" : "list",
       ...(seed ? { orchComposerSeed: { text: seed, nonce: Date.now() } } : {}),
     })

@@ -44,7 +44,8 @@ def _default_account():
     at = _now()
     return {"id": "default", "label": "default", "path": ".", "status": "unknown",
             "created_at": at, "last_used_at": None, "last_checked_at": None,
-            "vm_id": None, "identity_name": None, "auto_approve": "off"}
+            "vm_id": None, "identity_name": None, "auto_approve": "off",
+            "login_browser": None, "login_profile": None}
 
 
 def _normalize(entry):
@@ -57,6 +58,9 @@ def _normalize(entry):
         account["status"] = "unknown"
     if account.get("auto_approve") not in AUTO_APPROVE_POLICIES:
         account["auto_approve"] = "off"
+    for key in ("login_browser", "login_profile"):
+        if not isinstance(account.get(key), str) or not account[key]:
+            account[key] = None
     # Only two shapes are trusted: the legacy root, or accounts/<own id>.
     if account["path"] not in (".", os.path.join("accounts", account["id"])):
         account["path"] = "." if account["id"] == "default" else os.path.join("accounts", account["id"])
@@ -179,6 +183,8 @@ def public_account(config_dir, account, active_id):
         "last_used_at": account.get("last_used_at"),
         "last_checked_at": account.get("last_checked_at"),
         "auto_approve": account.get("auto_approve") or "off",
+        "login_browser": account.get("login_browser"),
+        "login_profile": account.get("login_profile"),
     }
 
 
@@ -320,7 +326,8 @@ def update_account(config_dir, account_id, **fields):
 
 def _update_account(config_dir, account_id, **fields):
     """Persist status/vm/last-used changes; writes only when something moved."""
-    allowed = {"status", "vm_id", "identity_name", "last_used_at", "last_checked_at"}
+    allowed = {"status", "vm_id", "identity_name", "last_used_at",
+               "last_checked_at", "login_browser", "login_profile"}
     fields = {k: v for k, v in fields.items() if k in allowed}
     if fields.get("status") is not None and fields["status"] not in STATUSES:
         raise AccountError(f"invalid account status: {fields['status']}")
