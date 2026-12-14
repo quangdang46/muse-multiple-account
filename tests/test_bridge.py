@@ -1400,8 +1400,8 @@ class DemoWorldTest(unittest.TestCase):
         self.assertFalse(rows["personal"]["working"])
         self.assertEqual(rows["work"]["activity"], "approval")
         self.assertEqual(rows["work"]["activity_label"], "waiting approval")
-        self.assertEqual(rows["work"]["pending_approvals"], 1)
-        self.assertEqual(rows["work"]["approvals"], 1)
+        self.assertEqual(rows["work"]["pending_approvals"], 6)
+        self.assertEqual(rows["work"]["approvals"], 6)
         research = rows["research"]
         self.assertTrue(research["working"])
         self.assertTrue(research["thinking"])
@@ -1446,10 +1446,10 @@ class DemoWorldTest(unittest.TestCase):
         b.poll_approvals()
         row = b.account_row()
         self.assertEqual((row["activity"], row["pending_approvals"]),
-                         ("approval", 1))
-        approval_id = b.approvals_rows[0]["id"]
-        b.dispatch("approval_decide",
-                   {"id": approval_id, "decision": "deny", "revision": 1})
+                         ("approval", 6))
+        for approval_id in [r["id"] for r in b.approvals_rows]:
+            b.dispatch("approval_decide",
+                       {"id": approval_id, "decision": "deny", "revision": 1})
         b.poll_approvals()
         row = b.account_row()
         self.assertEqual((row["activity"], row["pending_approvals"]),
@@ -1971,7 +1971,7 @@ class ApprovalTest(unittest.TestCase):
                     "details": [], "revision": 1,
                     "options": [{"kind": k} for k in options]}
         safe = row("Read your calendar")
-        standard = row("Run a shell command: ls -la")
+        standard = row("Run a shell command: pytest -q")
         for action in ("Purchase this item", "Delete the file", "Send email to Bob",
                        "Share the document with the team", "Run: rm -rf /tmp/x",
                        "Use sudo to install", "Reveal the API key",
@@ -2016,6 +2016,200 @@ class ApprovalTest(unittest.TestCase):
         self.assertEqual([c for c in gw.calls
                           if c[0] == "egress.approval.decide"], [])
         self.assertEqual([r["id"] for r in b.approvals_rows], ["a1"])
+
+    def test_auto_approve_ordinary_cards_are_not_never(self):
+        # Regression: bare permission/grant/order/transfer/pay* matches
+        # used to veto ordinary shell/file/browser cards under `all`.
+        def row(action, summary="", details=()):
+            return {"id": "x", "title": action, "action": action,
+                    "summary": summary, "details": list(details),
+                    "revision": 1,
+                    "options": [{"kind": "allow_once"}, {"kind": "deny"}]}
+        ordinary = [
+            row("Run a shell command: pytest -q"),
+            row("Edit src/app.py: remove the unused import"),
+            row("Browse example.com/order/123 and click Continue"),
+            row("Run a shell command",
+                summary="Permission to run this payload check"),
+            row("Edit file", details=[{"label": "Diff",
+                                       "value": "- delete this line"}]),
+            row("Run shell command",
+                details=[{"label": "Policy",
+                          "value": "permission required"}]),
+            row("Transfer the file to the workspace"),
+            row("Edit token refresh logic"),
+        ]
+        for r in ordinary:
+            self.assertNotEqual(bridge.approval_risk(r), "never", r["action"])
+            self.assertIsNotNone(bridge.auto_approve_option(r, "all"),
+                                 r["action"])
+        # Read-only shell is safe; a generic shell run is standard.
+        self.assertEqual(bridge.approval_risk(
+            row("Run a shell command: ls -la")), "safe")
+        self.assertEqual(bridge.approval_risk(
+            row("Run command", details=[{"label": "Command",
+                                         "value": "git status"}])), "safe")
+        self.assertEqual(bridge.approval_risk(
+            row("Run a shell command: pytest -q")), "standard")
+        # Never categories carry a code+reason for the picker.
+        for action, code in [
+                ("Purchase a subscription", "never_money"),
+                ("Delete the file", "never_deletion"),
+                ("Send email to Bob", "never_outbound_send"),
+                ("Reveal the API key", "never_credentials"),
+                ("Run: rm -rf /tmp/x", "never_destructive"),
+                ("Share the document with the team",
+                 "never_permission_change")]:
+            blocked = bridge.auto_approve_blocked(row(action), "all")
+            self.assertEqual(blocked[0], code, action)
+            self.assertIn("manually", blocked[1])
+
+    def _approval_cards(self):
+        return {"pending": [
+            {"approval_id": "shell", "reason": "Run a shell command: ls -la",
+             "message_revision": 1},
+            {"approval_id": "file",
+             "reason": "Edit src/app.py: remove the unused import",
+             "message_revision": 1},
+            {"approval_id": "browser",
+             "reason": "Browse example.com and click Continue",
+             "message_revision": 1},
+            {"approval_id": "money", "reason": "Purchase a subscription",
+             "message_revision": 1},
+            {"approval_id": "always", "reason": "Read your calendar",
+             "message_revision": 1,
+             "decision_options": ["allow_always", "deny"]},
+        ]}
+
+    def test_auto_approve_safe_and_all_shell_file_browser(self):
+        for policy, decided, kept in (
+                ("safe", ["shell"], ["file", "browser", "money", "always"]),
+                ("all", ["shell", "file", "browser"], ["money", "always"])):
+            with self.subTest(policy=policy):
+                b, gw, clock, events = make()
+                b.background = True   # background accounts auto-approve too
+                b.set_auto_approve(policy)
+                gw.approvals = self._approval_cards()
+                res = b.m_approvals({})
+                decide = [c[1]["approval_id"] for c in gw.calls
+                          if c[0] == "egress.approval.decide"]
+                self.assertEqual(decide, decided)
+                # m_approvals returns the published rows: decided cards
+                # must not resurrect in the F2 refresh.
+                self.assertEqual([r["id"] for r in res["pending"]], kept)
+                self.assertEqual([r["id"] for r in b.approvals_rows], kept)
+                for r in res["pending"]:
+                    self.assertEqual(r["auto_approve_policy"], policy)
+                    self.assertTrue(r["auto_approve_blocked_reason"], r)
+                by_id = {r["id"]: r for r in res["pending"]}
+                self.assertEqual(
+                    by_id["money"]["auto_approve_blocked_code"],
+                    "never_money")
+                self.assertEqual(
+                    by_id["always"]["auto_approve_blocked_code"],
+                    "allow_always_only")
+                if policy == "safe":
+                    self.assertEqual(
+                        by_id["file"]["auto_approve_blocked_code"],
+                        "policy_safe")
+                # Server still listing a decided card does not bring it
+                # back as a manual card.
+                b.poll_approvals()
+                self.assertEqual([r["id"] for r in b.approvals_rows], kept)
+                self.assertEqual(
+                    len([c for c in gw.calls
+                         if c[0] == "egress.approval.decide"]), len(decided))
+
+    def test_auto_approve_accepts_legacy_allow_option(self):
+        b, gw, clock, events = make()
+        b.set_auto_approve("all")
+        gw.approvals = {"pending": [
+            {"approval_id": "a1", "reason": "Run a shell command: pytest",
+             "message_revision": 1, "decision_options": ["allow", "deny"]}]}
+        b.poll_approvals()
+        decide = [c[1] for c in gw.calls
+                  if c[0] == "egress.approval.decide"]
+        self.assertEqual(decide[0]["decision"], "allow")
+        self.assertEqual(b.approvals_rows, [])
+
+    def test_auto_approve_decide_failure_retries_then_gives_up(self):
+        class FlakyGW(FakeGW):
+            def __init__(self, failures):
+                super().__init__()
+                self.failures = list(failures)
+                self.decide_calls = 0
+
+            def call_json(self, method, path_params=None, body=None,
+                          query=None, timeout=30):
+                if method == "egress.approval.decide":
+                    self.decide_calls += 1
+                    self.calls.append((method, body))
+                    if self.failures:
+                        raise self.failures.pop(0)
+                    return {"ok": True}
+                return super().call_json(method, path_params, body,
+                                         query, timeout)
+
+        # Transient failure: toast, blocked reason, retry after backoff.
+        gw = FlakyGW([TransientError("wire died")])
+        b, gw, clock, events = make(gw=gw)
+        b.set_auto_approve("all")
+        gw.approvals = {"pending": [
+            {"approval_id": "a1", "reason": "Run a shell command: pytest",
+             "message_revision": 1}]}
+        b.poll_approvals()
+        self.assertEqual(gw.decide_calls, 1)
+        self.assertEqual(b.approvals_rows[0]["auto_approve_blocked_code"],
+                         "decide_failed")
+        self.assertTrue(any("Auto-approve failed" in str(d)
+                            and "retrying" in str(d)
+                            for n, d in events if n == "log"))
+        b.poll_approvals()   # backoff not elapsed: no hammering
+        self.assertEqual(gw.decide_calls, 1)
+        clock.t += 3
+        b.poll_approvals()
+        self.assertEqual(gw.decide_calls, 2)
+        self.assertEqual(b.approvals_rows, [])
+
+        # Non-transient failure: no retry, clear toast + reason, until
+        # the user re-sets the policy.
+        gw = FlakyGW([GatewayError(409, "changed")])
+        b, gw, clock, events = make(gw=gw)
+        b.set_auto_approve("all")
+        gw.approvals = {"pending": [
+            {"approval_id": "a1", "reason": "Run a shell command: pytest",
+             "message_revision": 1}]}
+        b.poll_approvals()
+        clock.t += 60
+        b.poll_approvals()
+        self.assertEqual(gw.decide_calls, 1)
+        self.assertIn("review it manually",
+                      b.approvals_rows[0]["auto_approve_blocked_reason"])
+        self.assertTrue(any("review it manually (F2)" in str(d)
+                            for n, d in events if n == "log"))
+        b.set_auto_approve("all")   # re-enabling retries the card
+        b.poll_approvals()
+        self.assertEqual(gw.decide_calls, 2)
+        self.assertEqual(b.approvals_rows, [])
+
+    def test_demo_work_cards_auto_approve_by_policy(self):
+        for policy, kept in (
+                ("safe", ["demo-approval-work", "demo-approval-file",
+                          "demo-approval-browser", "demo-approval-money",
+                          "demo-approval-always"]),
+                ("all", ["demo-approval-work", "demo-approval-money",
+                         "demo-approval-always"])):
+            with self.subTest(policy=policy):
+                b = demo.DemoBackend(lambda n, d: None, speed=100,
+                                     account_id="work",
+                                     account_label="Work", variant="work")
+                b.dispatch("connect", {})
+                b.set_auto_approve(policy)
+                b.poll_approvals()
+                self.assertEqual([r["id"] for r in b.approvals_rows], kept)
+                self.assertEqual(b.account_row()["auto_approve"], policy)
+                for r in b.approvals_rows:
+                    self.assertTrue(r["auto_approve_blocked_reason"], r)
 
     def test_poll_failure_keeps_chat_online(self):
         b, gw, clock, events = make()

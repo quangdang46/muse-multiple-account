@@ -748,6 +748,184 @@ class DefaultBrowserLoginTest(unittest.TestCase):
                         browsers.BrowserCookieError("no login")))
         self.assertIn("copy https://muse.ai/", str(cm.exception))
 
+class LoginPickerProfilesTest(unittest.TestCase):
+    """all_browser_profiles / open / wait: signed-in and signed-out."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        for target, value in (("SUPPORT", self.tmp.name),):
+            patcher = patch.object(browsers, target, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        patcher = patch.object(browsers, "supported", return_value=True)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        patcher = patch("time.time", return_value=1700000000)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.ff_root = os.path.join(self.tmp.name, "firefox")
+        patcher = patch.object(browsers, "firefox_roots",
+                               return_value=[self.ff_root])
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.chrome("Default", [row(".muse.ai", "hatch_sess", "MAIN")])
+        # Signed-out profile: Preferences but no cookie store.
+        guest = os.path.join(self.tmp.name, "Google/Chrome/Profile 1")
+        os.makedirs(guest, exist_ok=True)
+        with open(os.path.join(guest, "Preferences"), "w") as fh:
+            json.dump({"profile": {"name": "Guest"}}, fh)
+        # Expired login.
+        self.chrome("Profile 2", [row(".muse.ai", "hatch_sess", "OLD",
+                                      expires=13300000000000000)])
+        with open(os.path.join(self.tmp.name, "Google/Chrome/Local State"),
+                  "w") as fh:
+            json.dump({"profile": {"info_cache": {
+                "Default": {"name": "Personal"},
+                "Profile 2": {"name": "Old Work"}}}}, fh)
+        self.firefox("work.default",
+                     [(".muse.ai", "hatch_sess", "FFSECRET", 9999999999)])
+        os.makedirs(os.path.join(self.ff_root, "plain.default"),
+                    exist_ok=True)
+        with open(os.path.join(self.ff_root, "plain.default", "prefs.js"),
+                  "w") as fh:
+            fh.write("")
+        with open(os.path.join(self.ff_root, "profiles.ini"), "w") as fh:
+            fh.write("[Profile0]\nName=Work FF\nPath=work.default\n")
+
+    def chrome(self, profile, rows):
+        make_db(os.path.join(self.tmp.name, "Google/Chrome", profile,
+                             "Network/Cookies"), rows)
+
+    def firefox(self, profile, rows):
+        path = os.path.join(self.ff_root, profile, "cookies.sqlite")
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        db = sqlite3.connect(path)
+        db.execute("CREATE TABLE moz_cookies (originAttributes TEXT NOT NULL DEFAULT '', "
+                   "name TEXT, value TEXT, host TEXT, path TEXT, expiry INTEGER, isSecure INTEGER)")
+        db.executemany("INSERT INTO moz_cookies VALUES ('',?,?,?,?,?,1)",
+                       [(n, v, h, "/", e) for h, n, v, e in rows])
+        db.commit()
+        db.close()
+
+    def test_lists_every_profile_with_login_state_and_name(self):
+        rows = browsers.all_browser_profiles()
+        by_id = {r["id"]: r for r in rows}
+        self.assertEqual(
+            {k: (r["profile_name"], r["login_state"], r["can_import"])
+             for k, r in by_id.items()},
+            {"chrome:Default": ("Personal", "signed_in", True),
+             "chrome:Profile 1": ("Guest", "signed_out", False),
+             "chrome:Profile 2": ("Old Work", "signed_out", False),
+             "firefox:work.default": ("Work FF", "signed_in", True),
+             "firefox:plain.default": ("plain.default", "signed_out",
+                                       False)})
+        self.assertIn("expired", by_id["chrome:Profile 2"]["error"])
+        self.assertTrue(all(r["readable"] and r["can_open"] for r in rows))
+        self.assertNotIn("MAIN", json.dumps(rows))
+        self.assertNotIn("FFSECRET", json.dumps(rows))
+
+    def test_chromium_unknown_off_macos_firefox_still_readable(self):
+        with patch.object(browsers, "supported", return_value=False):
+            rows = {r["id"]: r for r in browsers.all_browser_profiles()}
+        # Off macOS the Chromium data dirs move, so only Firefox rows
+        # from the patched root are guaranteed; any Chromium row that
+        # does appear must be unknown/unreadable with a clear reason.
+        self.assertEqual(rows["firefox:work.default"]["login_state"],
+                         "signed_in")
+        for r in rows.values():
+            if r["browser"] != "firefox":
+                self.assertEqual(r["login_state"], "unknown")
+                self.assertFalse(r["readable"])
+                self.assertIn("macOS-only", r["error"])
+
+    def test_open_launches_exact_profile(self):
+        launched = []
+
+        class Proc:
+            pid = 4242
+
+        def launch(argv, **kw):
+            launched.append(argv)
+            return Proc()
+
+        with patch.object(browsers, "_browser_executable",
+                          return_value="/usr/bin/google-chrome"):
+            out = browsers.open_browser_profile(
+                "chrome", "Profile 1", launch=launch)
+        self.assertEqual(launched, [["/usr/bin/google-chrome",
+                                     "--profile-directory=Profile 1",
+                                     "--new-window", "https://muse.ai/"]])
+        self.assertEqual((out["opened"], out["pid"],
+                          out["profile_name"]), (True, 4242, "Guest"))
+        with patch.object(browsers, "_browser_executable",
+                          return_value="/usr/bin/firefox"):
+            browsers.open_browser_profile("firefox", "work.default",
+                                          launch=launch)
+        self.assertEqual(launched[-1], ["/usr/bin/firefox", "-P", "Work FF",
+                                        "https://muse.ai/"])
+
+    def test_open_errors_are_clear(self):
+        with self.assertRaisesRegex(browsers.BrowserCookieError,
+                                    "no Chrome profile named 'Profile 9'"):
+            browsers.open_browser_profile("chrome", "Profile 9")
+        with self.assertRaisesRegex(browsers.BrowserCookieError,
+                                    "unknown browser 'safari'"):
+            browsers.open_browser_profile("safari", "Default")
+        with patch.object(browsers, "_browser_executable", return_value=None):
+            with self.assertRaisesRegex(browsers.BrowserCookieError,
+                                        "Chrome was not found"):
+                browsers.open_browser_profile("chrome", "Default")
+
+    def test_wait_polls_until_login_lands_then_cancel_and_timeout(self):
+        jar = [{"name": "hatch_sess", "value": "NEW", "domain": ".muse.ai",
+                "path": "/", "secure": True, "expires": 9999999999}]
+        reads = [browsers.BrowserCookieError(
+                     "no muse.ai login (hatch_sess) in chrome Profile 1"),
+                 browsers.BrowserCookieError(
+                     "no muse.ai login (hatch_sess) in chrome Profile 1"),
+                 (jar, "chrome (Profile 1)")]
+
+        def read(browser, profile):
+            item = reads.pop(0)
+            if isinstance(item, Exception):
+                raise item
+            return item
+
+        out, source = browsers.wait_for_profile_login(
+            "chrome", "Profile 1", timeout=10, poll=0.01, read=read,
+            sleep=lambda s: None)
+        self.assertEqual((out, source), (jar, "chrome (Profile 1)"))
+
+        import threading
+        cancel = threading.Event()
+        cancel.set()
+        with self.assertRaises(browsers.LoginWaitCancelled):
+            browsers.wait_for_profile_login(
+                "chrome", "Profile 1", timeout=10, cancel=cancel,
+                read=read, sleep=lambda s: None)
+
+        clock = [0.0]
+        with self.assertRaisesRegex(browsers.BrowserCookieError,
+                                    "timed out after 5s"):
+            browsers.wait_for_profile_login(
+                "chrome", "Profile 1", timeout=5, poll=1,
+                read=lambda b, p: (_ for _ in ()).throw(
+                    browsers.BrowserCookieError("no muse.ai login")),
+                sleep=lambda s: clock.__setitem__(0, clock[0] + s),
+                clock=lambda: clock[0])
+
+    def test_wait_baseline_requires_a_changed_login(self):
+        old = [{"name": "hatch_sess", "value": "OLD", "domain": ".muse.ai",
+                "expires": 9999999999}]
+        new = [dict(old[0], value="NEW")]
+        reads = [(old, "chrome (Default)"), (new, "chrome (Default)")]
+        out, _ = browsers.wait_for_profile_login(
+            "chrome", "Default", timeout=10, poll=0.01,
+            read=lambda b, p: reads.pop(0), sleep=lambda s: None,
+            baseline_fingerprint=browsers._sess_fingerprint(old))
+        self.assertEqual(out[0]["value"], "NEW")
+
 
 if __name__ == "__main__":
     unittest.main()

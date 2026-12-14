@@ -339,7 +339,7 @@ describe("Controller", () => {
     expect(ctl.runSlash("/auto-approve safe")).toBe(true)
     await until(() => store.get().accounts.find((a) => a.id === "personal")?.auto_approve === "safe")
     expect(store.get().accounts.find((a) => a.id === "personal")?.auto_approve).toBe("safe")
-    expect(store.get().accounts.find((a) => a.id === "work")?.auto_approve ?? "off").toBe("off")
+    expect(store.get().accounts.find((a) => a.id === "work")?.auto_approve).toBe("all") // demo seed
     expect(store.get().toasts.some((t) => t.text.includes("Auto-approve safe"))).toBe(true)
 
     const cmds = paletteCommands(ctl, store.get())

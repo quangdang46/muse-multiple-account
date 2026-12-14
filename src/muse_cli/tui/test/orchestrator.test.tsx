@@ -60,38 +60,48 @@ const approval = (overrides: Partial<Approval> = {}): Approval => ({
 })
 
 describe("Orchestrator tab", () => {
-  test("renders goals, workers, needs-you and the chat with proposal", async () => {
-    const { fake, frame, open, store } = await mount(120, 84)
+  test("renders chat-centric: active goals, drafting, needs-you codes, spec+question cards", async () => {
+    const { fake, frame, open, setup: s, store } = await mount(120, 84)
     fake.setApprovals([approval()], "work")
     const f = await open()
     expect(store.get().view).toBe("orchestrator")
     expect(fake.sent.some((r) => r.method === "orchestrate_board")).toBe(true)
     expect(fake.sent.some((r) => r.method === "orchestrate_chat")).toBe(true)
-    // Goals + tasks, all statuses from the seed board.
-    for (const text of ["GOALS", "Ship the release", "pursuing", "nudges", "3/12", "rounds", "2/6",
-      "Draft release notes", "waiting approval", "Tag the build",
-      "Clean the inbox", "paused", "Archive old threads", "blocked",
-      "Book the venue", "achieved", "Signed copy in Drive",
-      "Research competitors", "budget limited", "Scrape pricing pages", "failed"])
+    // Default: only pursuing + drafting goals; the rest are one f away.
+    for (const text of ["GOALS 2", "@ship Ship the release", "pursuing", "nudges", "3/12",
+      "rounds", "2/6", "Draft release notes", "@notes", "@wrk Work",
+      "@docs Launch the new document", "✎ drafting", "Hiện tất cả (+3 ẩn)"])
       expect(f).toContain(text)
-    // Workers with live status + usage.
-    for (const text of ["WORKERS", "Personal", "Work", "28%", "█", "░", "Open chat"]) expect(f).toContain(text)
-    // Needs-you: the pending approval and the unresolved inbox items,
-    // but not the resolved one.
-    for (const text of ["NEEDS YOU", "Post the announcement", "[A] Approve", "[D] Deny",
-      "Which label scheme", "Research went quiet", "[N] Nudge", "[R] Resolved",
-      "╭", "╰", "pursuing", "needs you"])
+    expect(f).not.toContain("Clean the inbox")
+    expect(f).not.toContain("WORKERS") // hidden by default
+    // Needs-you: compact two-line items with @n codes + compact actions.
+    for (const text of ["NEEDS YOU", "@n1", "@n2", "@n3", "[A]✓", "[D]✕",
+      "Which label scheme", "Research went quiet", "[N]", "[R]✓", "pursuing", "needs you"])
       expect(f).toContain(text)
     expect(f).not.toContain("Venue booked")
     expect(f).toContain("Pause all")
-    // Chat panel: transcript, activity lines, proposal card, composer.
+    // Chat is the big center panel: transcript with mentions, proposal
+    // + spec card (Duyệt/Sửa/Huỷ), question card, composer.
     const c = await frame((x) => x.includes("Proposed goal"))
-    for (const text of ["CHAT · Personal", "How is the release going?", "On track: release notes",
-      "· Sent to worker Work: Draft release notes", "Launch the docs site",
-      "Build and deploy the docs site → Work", "[Enter] Create goal", "[Esc] Dismiss",
+    for (const text of ["CHAT · @per Personal", "How is the release going?", "On track: release notes",
+      "· Sent to worker Work: Draft release notes", "@docs Launch the docs site",
+      "Build and deploy the docs site → @wrk Work", "◆ Spec:", "SCOPE IN:", "SCOPE OUT:",
+      "CRITERIA:", "ASSUMPTIONS · BẠN:", "ASSUMPTIONS · AI:", "OPEN QUESTIONS:",
+      "Duyệt", "Sửa", "Huỷ", "Cần bạn chốt 2 câu", "★ khuyến nghị",
       "Message the orchestrator"])
       expect(c).toContain(text)
-    await frame((x) => x.includes("Research"))
+    // w toggles the workers panel (with auto-approve policy per row).
+    s.mockInput.pressKey("w")
+    const w = await frame((x) => x.includes("WORKERS"))
+    expect(w).toContain("aa:all") // Work
+    expect(w).toContain("aa:off") // Personal
+    s.mockInput.pressKey("w")
+    await frame((x) => !x.includes("▸ WORKERS"))
+    // f shows every goal.
+    s.mockInput.pressKey("f")
+    const all = await frame((x) => x.includes("Clean the inbox"))
+    expect(all).toContain("GOALS 5")
+    expect(all).toContain("paused")
   })
 
   test("p pauses and resumes the selected goal; Shift+P is the kill switch", async () => {
@@ -111,14 +121,14 @@ describe("Orchestrator tab", () => {
     expect(fake.sent.at(-1)).toMatchObject({ method: "orchestrate_action", params: { action: "pause_all" } })
   })
 
-  test("Tab to Workers, Enter opens worker detail, O opens that account's chat", async () => {
+  test("w shows Workers, Enter opens worker detail, O opens that account's chat", async () => {
     const { frame, open, setup: s, store } = await mount(120, 64)
     await open()
-    s.mockInput.pressTab()
+    s.mockInput.pressKey("w") // workers hidden by default
     await frame((x) => x.includes("▸ WORKERS"))
     s.mockInput.pressArrow("down") // Personal -> Work
     s.mockInput.pressEnter()
-    const f = await frame((x) => x.includes("Worker: Work"))
+    const f = await frame((x) => x.includes("Worker: @wrk Work"))
     expect(f).toContain("Orchestrator ›")
     expect(f).toContain("[Esc] Back")
     expect(f).toContain("Draft release notes") // task Work is holding
@@ -130,35 +140,48 @@ describe("Orchestrator tab", () => {
     expect(store.get().focus).toBe("composer")
   })
 
-  test("Needs-you: a approves, Enter nudges, x resolves", async () => {
-    const { actions, fake, frame, open, setup: s } = await mount()
+  test("Needs-you: a approves, Enter opens detail, reply + nudge + resolve", async () => {
+    const { actions, fake, frame, open, setup: s, store } = await mount(120, 64)
     fake.setApprovals([approval()], "work")
     await open()
-    s.mockInput.pressTab()
-    s.mockInput.pressTab()
+    s.mockInput.pressTab() // goals -> needs (workers hidden)
     await frame((x) => x.includes("▸ NEEDS YOU"))
     s.mockInput.pressKey("a") // approval is first: allow_once on its account
-    await frame((x) => x.includes("Approved") && !x.includes("[A] Approve"))
+    await frame((x) => x.includes("Approved") && !x.includes("[A]✓"))
     expect(fake.sent.filter((r) => r.method === "approval_decide").map((r) => r.params))
       .toEqual([{ account_id: "work", id: "ap-orch", decision: "allow_once", revision: 1 }])
-    s.mockInput.pressEnter() // newest inbox item -> nudge its task
-    await frame((x) => x.includes("Nudged"))
-    expect(actions()).toEqual([{ action: "nudge_task", task_id: "ot4" }])
-    s.mockInput.pressArrow("down")
-    s.mockInput.pressKey("r") // older inbox item -> resolve ([R] Resolved)
+    // Enter on the newest inbox item opens the full detail + reply box.
+    s.mockInput.pressEnter()
+    const d = await frame((x) => x.includes("@n3 NEEDS YOU"))
+    expect(d).toContain("Không tự duyệt")
+    expect(store.get().orchNeedsDetail).toEqual({ kind: "inbox", id: "oi4", account_id: "work" })
+    s.mockInput.pressEscape()
+    await frame((x) => x.includes("▸ NEEDS YOU") && !x.includes("@n3 NEEDS YOU"))
+    s.mockInput.pressArrow("down") // @n1 label scheme
+    s.mockInput.pressEnter()
+    await frame((x) => x.includes("@n1 NEEDS YOU") && x.includes("1,240 threads"))
+    await Bun.sleep(80)
+    await s.mockInput.typeText("project-based")
+    await Bun.sleep(60)
+    s.mockInput.pressEnter()
+    await frame((x) => x.includes("Đã trả lời @n1"))
+    expect(actions()).toContainEqual(
+      { action: "reply_inbox", inbox_id: "oi1", code: "n1", text: "project-based" })
+    s.mockInput.pressArrow("down") // @n2 idle Research
+    s.mockInput.pressKey("r")
     await frame((x) => x.includes("Marked resolved") && !x.includes("Research went quiet"))
-    expect(actions()).toEqual([
-      { action: "nudge_task", task_id: "ot4" },
-      { action: "resolve_inbox", inbox_id: "oi2" },
-    ])
+    expect(actions()).toContainEqual({ action: "resolve_inbox", inbox_id: "oi2" })
   })
 
   test("a bridge without the board shows an error, never crashes", async () => {
     const { frame, setup: s, store } = await mount(120, 42, { orchFails: true })
     s.mockInput.pressKey("o", { ctrl: true })
     const f = await frame((x) => x.includes("Couldn't load the board"))
-    expect(f).toContain("WORKERS") // accounts still render from state
-    expect(f).toContain("Personal")
+    expect(f).toContain("GOALS")
+    expect(f).toContain("NEEDS YOU")
+    s.mockInput.pressKey("w") // workers still render from account state
+    const w = await frame((x) => x.includes("WORKERS"))
+    expect(w).toContain("Personal")
     expect(store.get().orchestrator.status).toBe("error")
     s.mockInput.pressKey("o", { ctrl: true }) // Ctrl+O again -> back to chat
     await frame((x) => x.includes("Message your Muse"))
@@ -220,9 +243,7 @@ describe("Orchestrator chat", () => {
     await frame((x) => x.includes("▸ GOALS"))
     expect(store.get().orchRegion).toBe("goals")
     expect(store.get().focus).toBe("list")
-    // Tab cycles goals -> workers -> needs -> chat (composer again).
-    s.mockInput.pressTab()
-    await frame((x) => x.includes("▸ WORKERS"))
+    // Tab cycles goals -> needs -> chat (workers hidden by default).
     s.mockInput.pressTab()
     await frame((x) => x.includes("▸ NEEDS YOU"))
     s.mockInput.pressTab()
@@ -276,8 +297,8 @@ describe("Orchestrator chat", () => {
     await frame((x) => x.includes("▸ CHAT"))
     await s.mockInput.typeText("/goal Write the changelog")
     s.mockInput.pressEnter()
-    const f = await frame((x) => x.includes("Write the changelog") && x.includes("[Enter] Create goal"))
-    expect(f).toContain("proposed goal")
+    const f = await frame((x) => x.includes("Write the changelog") && x.includes("Duyệt"))
+    expect(f).toContain("◆ Spec:")
     expect(fake.sent.filter((r) => r.method === "orchestrate_chat_send").map((r) => r.params))
       .toEqual([{ text: "Propose a goal: Write the changelog" }])
   })
@@ -316,8 +337,8 @@ describe("Orchestrator chat", () => {
     const f = await frame((x) => x.includes("No orchestrator account yet"))
     expect(f).toContain("Make orchestrator")
     expect(f).toContain("Pick an orchestrator account above")
-    // Tab goals -> workers -> needs -> chat (the picker).
-    s.mockInput.pressTab(); s.mockInput.pressTab(); s.mockInput.pressTab()
+    // Tab goals -> needs -> chat (the picker).
+    s.mockInput.pressTab(); s.mockInput.pressTab()
     await frame((x) => x.includes("▸ CHAT") && x.includes("[↵] Make orchestrator"))
     expect(store.get().focus).toBe("list")
     s.mockInput.pressArrow("down") // Personal -> Work
@@ -326,7 +347,7 @@ describe("Orchestrator chat", () => {
     expect(actions()).toEqual([{ action: "set_orchestrator", account_id: "work" }])
     expect(store.get().orchestrator.data?.orchestrator_account).toBe("work")
     expect(store.get().focus).toBe("composer")
-    expect(g).toContain("CHAT · Work")
+    expect(g).toContain("CHAT · @wrk Work")
     expect(g).toContain("Message the orchestrator")
   })
 })
@@ -335,10 +356,11 @@ describe("Orchestrator detail views", () => {
   test("goal detail opens, Esc backs out keeping the selection", async () => {
     const { frame, open, setup: s, store } = await mount(120, 64)
     await open()
-    s.mockInput.pressArrow("down"); s.mockInput.pressArrow("down")
-    s.mockInput.pressArrow("down"); s.mockInput.pressArrow("down") // -> Clean the inbox
+    s.mockInput.pressKey("f") // paused goals are hidden by default
+    await frame((x) => x.includes("GOALS 5"))
+    for (let i = 0; i < 5; i++) s.mockInput.pressArrow("down") // -> Clean the inbox
     s.mockInput.pressEnter()
-    const f = await frame((x) => x.includes("Goal: Clean the inbox") && x.includes("HISTORY"))
+    const f = await frame((x) => x.includes("Goal: @clean Clean the inbox") && x.includes("HISTORY"))
     for (const text of ["Orchestrator ›", "[Esc] Back", "Zero unread", "done when: Inbox empty",
       "BUDGET", "nudges", "1/5", "TASKS", "Archive old threads",
       "[A] Add task", "[B] Edit budget", "[X] Close goal", "HISTORY"])
@@ -346,10 +368,10 @@ describe("Orchestrator detail views", () => {
     // Chat is still there under the detail.
     expect(f).toContain("Message the orchestrator")
     s.mockInput.pressEscape()
-    await frame((x) => x.includes("▸ GOALS"))
+    await frame((x) => x.includes("▸ GOALS") && !x.includes("HISTORY"))
     expect(store.get().orchDetail).toBeNull()
     expect(store.get().orchRegion).toBe("goals")
-    expect(store.get().orchIndex.goals).toBe(4)
+    expect(store.get().orchIndex.goals).toBe(5)
   })
 
   test("task detail shows the latest reply; O opens the exact worker session", async () => {
@@ -357,8 +379,8 @@ describe("Orchestrator detail views", () => {
     await open()
     s.mockInput.pressArrow("down") // Draft release notes (Work, s-sprint)
     s.mockInput.pressEnter()
-    const f = await frame((x) => x.includes("Task: Draft release notes") && x.includes("Draft is about 80%"))
-    for (const text of ["worker Work", "session s-sprint", "LATEST WORKER REPLY",
+    const f = await frame((x) => x.includes("Task: @notes Draft release notes") && x.includes("Draft is about 80%"))
+    for (const text of ["worker @wrk Work", "session s-sprint", "LATEST WORKER REPLY",
       "Draft is about 80% done", "[O] Open worker chat", "[N] Nudge",
       "[G] Send instruction", "[E] Close with evidence", "HISTORY"])
       expect(f).toContain(text)
@@ -375,7 +397,7 @@ describe("Orchestrator detail views", () => {
     await open()
     s.mockInput.pressArrow("down")
     s.mockInput.pressEnter()
-    await frame((x) => x.includes("Task: Draft release notes") && x.includes("Draft is about 80%"))
+    await frame((x) => x.includes("Task: @notes Draft release notes") && x.includes("Draft is about 80%"))
     s.mockInput.pressKey("g")
     await frame((x) => x.includes("Send instruction to worker"))
     await Bun.sleep(80)
@@ -400,7 +422,7 @@ describe("Orchestrator detail views", () => {
     const { actions, frame, open, setup: s } = await mount(120, 64)
     await open()
     s.mockInput.pressEnter() // Ship the release detail
-    await frame((x) => x.includes("Goal: Ship the release") && x.includes("HISTORY"))
+    await frame((x) => x.includes("Goal: @ship Ship the release") && x.includes("HISTORY"))
     s.mockInput.pressKey("a")
     await frame((x) => x.includes("Add task") && x.includes("New chat"))
     await s.mockInput.typeText("Write the changelog")
@@ -423,7 +445,7 @@ describe("Orchestrator detail views", () => {
     const { actions, frame, open, setup: s, store } = await mount(120, 64)
     await open()
     s.mockInput.pressEnter()
-    await frame((x) => x.includes("Goal: Ship the release") && x.includes("HISTORY"))
+    await frame((x) => x.includes("Goal: @ship Ship the release") && x.includes("HISTORY"))
     s.mockInput.pressKey("b")
     await frame((x) => x.includes("Edit budget") && x.includes("Max nudges"))
     await Bun.sleep(80) // input focus lands
@@ -448,7 +470,7 @@ describe("Orchestrator detail views", () => {
     const { actions, frame, open, setup: s, store } = await mount(120, 64)
     await open()
     s.mockInput.pressEnter()
-    await frame((x) => x.includes("Goal: Ship the release"))
+    await frame((x) => x.includes("Goal: @ship Ship the release"))
     s.mockInput.pressKey("x")
     const f = await frame((x) => x.includes("Close this goal?"))
     expect(f).toContain("Mark achieved")
@@ -475,7 +497,7 @@ describe("orchestrator helpers", () => {
     s.approvals = [{ ...approval(), account_id: "work" }]
     s.orchestrator = { status: "ready", data: { paused: false, goals: [], tasks: [], inbox: [] } }
     s.orchRegion = "needs"
-    expect(orchHints(s).map(([k]) => k)).toEqual(["a", "d", "i", "Tab", "P"])
+    expect(orchHints(s).map(([k]) => k)).toEqual(["↵", "a", "d", "i", "Tab", "P"])
     s.orchRegion = "workers"
     expect(orchHints(s)[0]).toEqual(["↵", "Details"])
     s.orchRegion = "goals"
@@ -483,7 +505,7 @@ describe("orchestrator helpers", () => {
     s.orchRegion = "chat"
     expect(orchHints(s).map(([k]) => k)).toEqual(["↑↓", "↵", "Tab"]) // picker: no orchestrator
     s.orchestrator.data!.orchestrator_account = "work"
-    expect(orchHints(s)).toEqual([["↵", "Send"], ["/", "Commands"], ["Esc", "Panels"]])
+    expect(orchHints(s)).toEqual([["↵", "Send"], ["@", "Mention"], ["/", "Commands"], ["Esc", "Panels"]])
     s.orchDetail = { kind: "goal", id: "og1" }
     expect(orchHints(s).map(([k]) => k)).toEqual(["↵", "P", "A", "B", "X", "Esc"])
     s.orchDetail = { kind: "task", id: "ot1" }
@@ -492,7 +514,7 @@ describe("orchestrator helpers", () => {
 
   test("orch slash suggestions", () => {
     expect(orchSlashSuggestions("/").map((x) => x.label))
-      .toEqual(["/goal", "/status", "/pause", "/resume"])
+      .toEqual(["/goal", "/status", "/login", "/alias", "/pause", "/resume"])
     expect(orchSlashSuggestions("/st").map((x) => x.insert)).toEqual(["/status"])
     expect(orchSlashSuggestions("/goal ")[0]).toBeUndefined() // free-text argument
     expect(orchSlashSuggestions("hello")).toEqual([])

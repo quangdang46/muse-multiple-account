@@ -9,6 +9,7 @@ import type {
   FeedUnit,
   Goal,
   Idea,
+  LoginProfile,
   MailMessage,
   MailThread,
   Message,
@@ -69,6 +70,19 @@ export type Overlay =
   | { kind: "detail"; title: string; subtitle?: string; body: DetailBody; loading?: boolean }
   | { kind: "quote" }
   | { kind: "approvals" }
+  | { kind: "login" }
+
+/** The /login browser-profile picker (overlay kind "login"). */
+export type LoginPickerState = {
+  status: "loading" | "ready" | "error" | "waiting" | "importing"
+  profiles: LoginProfile[]
+  index: number
+  error?: string
+  /** Profile key ("chrome:Profile 9") opened for sign-in, awaiting login. */
+  waitingKey?: string | null
+  /** Where Esc returns focus: the main composer or the orchestrator chat. */
+  from: "chat" | "orchestrator"
+}
 
 export type BootPhase = "starting" | "connecting" | "auth" | "ready" | "fatal"
 
@@ -172,6 +186,20 @@ export type State = {
   orchDetailIndex: number
   /** Inline detail form open (add task / edit budget); it owns the keys. */
   orchForm: { kind: "add_task" | "budget"; goal_id: string } | null
+  /** Chat-centric layout toggles: goals rail collapsed to a strip,
+   *  workers panel shown (hidden by default), all goals vs active only. */
+  orchGoalsOpen: boolean
+  orchWorkersOpen: boolean
+  orchShowAllGoals: boolean
+  /** Open Needs-You detail (replaces the chat transcript; Esc back). */
+  orchNeedsDetail: { kind: "inbox" | "approval"; id: string; account_id?: string } | null
+  /** Ask→Goal cards already answered/dismissed locally, by card key, so a
+   *  poll that still carries them does not resurrect the card. */
+  orchCardDone: Record<string, boolean>
+  /** /login picker state; the overlay itself is overlay.kind === "login". */
+  loginPicker: LoginPickerState | null
+  /** Orchestrator composer has no text: digit keys answer question cards. */
+  orchComposerEmpty: boolean
   selected: Record<View, number>
   syncBusy: boolean
 }
@@ -242,6 +270,13 @@ export function initialState(): State {
     orchDetailData: { status: "idle" },
     orchDetailIndex: 0,
     orchForm: null,
+    orchGoalsOpen: true,
+    orchWorkersOpen: false,
+    orchShowAllGoals: false,
+    orchNeedsDetail: null,
+    orchCardDone: {},
+    loginPicker: null,
+    orchComposerEmpty: true,
     selected: { chat: 0, feed: 0, goals: 0, ideas: 0, tasks: 0, mail: 0, files: 0, orchestrator: 0 },
     syncBusy: false,
   }

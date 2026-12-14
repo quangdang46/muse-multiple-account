@@ -114,9 +114,9 @@ describe("App", () => {
     expect(work).toBe(personal + 1)
     expect(research).toBe(work + 1)
     expect(side[personal]).toContain("●")
-    expect(side[personal]).toMatch(/28%\s+2\s+\^1/)
+    expect(side[personal]).toMatch(/28%\s+2\s+aa:off\s+\^1/)
     expect(side[work]).toContain("⚠")
-    expect(side[work]).toMatch(/∞\s+1\s+\^2/)
+    expect(side[work]).toMatch(/∞\s+1\s+aa:all\s+\^2/)
     expect(side[research]).toMatch(new RegExp(`${spin.source}\\d+m`))
     expect(side[research]).toContain("^3")
     for (const i of [personal, work, research]) {

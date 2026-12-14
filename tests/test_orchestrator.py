@@ -7,7 +7,8 @@ import unittest
 from muse_cli import bridge, demo
 from muse_cli.orchestrator import (Board, BoardError, Watchdog,
                                    decision_prompt, parse_decision,
-                                   parse_proposal, proposal_hash)
+                                   parse_decision_envelope, parse_proposal,
+                                   parse_tags, proposal_hash)
 
 
 class Clock:
@@ -115,6 +116,11 @@ def idle_setup(budget=None, idle_seconds=60):
     return board, clock, sup, dog, goal, task
 
 
+def dec(actions, goal_id="goal-1", summary="goal state"):
+    return json.dumps({"goal_id": goal_id, "summary": summary,
+                       "actions": actions})
+
+
 class BoardTest(unittest.TestCase):
     def test_crud_and_public(self):
         board, _ = make_board()
@@ -194,17 +200,27 @@ class BoardTest(unittest.TestCase):
         self.assertNotIn("Done", json.dumps(snap))
         prompt = decision_prompt(snap)
         self.assertIn("open_tasks", prompt)
-        self.assertIn('{"actions"', prompt)
+        self.assertIn('"goal_id"', prompt)
+        self.assertIn('"summary"', prompt)
 
 
 class ParseDecisionTest(unittest.TestCase):
     def test_fence_and_plain(self):
         actions = parse_decision(
-            'Here you go:\n```json\n{"actions":[{"type":"noop"},'
-            '{"type":"send_message","task_id":"task-1","text":"go"}]}\n```')
+            'Here you go:\n```json\n{"goal_id":"goal-1",'
+            '"summary":"s","actions":[{"type":"noop"},'
+            '{"type":"send_message","task_id":"task-1","text":"go"}]}\n```',
+            expected_goal_id="goal-1")
         self.assertEqual([a["type"] for a in actions],
                          ["noop", "send_message"])
-        self.assertEqual(parse_decision('{"actions":[]}'), [])
+        self.assertEqual(parse_decision(dec([])), [])
+        envelope = parse_decision_envelope(dec([], summary="compressed"))
+        self.assertEqual(envelope["summary"], "compressed")
+        with self.assertRaises(BoardError):  # wrong goal is blocked
+            parse_decision(dec([], goal_id="goal-2"),
+                           expected_goal_id="goal-1")
+        with self.assertRaises(BoardError):  # goal_id/summary mandatory
+            parse_decision('{"actions":[]}')
 
     def test_bad_schema(self):
         for text in ("no json here", '{"actions": {}}',
@@ -222,9 +238,9 @@ class ParseDecisionTest(unittest.TestCase):
 class WatchdogTest(unittest.TestCase):
     def test_idle_event_sends_to_exact_task_session(self):
         board, clock, sup, dog, goal, task = idle_setup()
-        sup.brain_replies = [json.dumps({"actions": [
+        sup.brain_replies = [dec([
             {"type": "send_message", "task_id": task["id"],
-             "text": "Please continue and post evidence."}]})]
+             "text": "Please continue and post evidence."}])]
         report = dog.tick()
         self.assertTrue(report["decision_round"])
         self.assertEqual([e["type"] for e in report["events"]],
@@ -280,9 +296,9 @@ class WatchdogTest(unittest.TestCase):
             "action": "delete", "summary": "", "details": [],
             "session_id": "sess-1", "revision": 2,
             "options": [{"kind": "allow_once"}, {"kind": "deny"}]}]
-        sup.brain_replies = [json.dumps({"actions": [
+        sup.brain_replies = [dec([
             {"type": "decide_approval", "account_id": "worker",
-             "approval_id": "ap-1", "decision": "approve"}]})]
+             "approval_id": "ap-1", "decision": "approve"}])]
         report = dog.tick()
         self.assertEqual(report["events"][0]["type"], "approval_waiting")
         self.assertEqual(report["events"][0]["approvals"][0]["risk"],
@@ -304,9 +320,9 @@ class WatchdogTest(unittest.TestCase):
             "session_id": "sess-1", "revision": 3,
             "options": [{"kind": "allow_always"}, {"kind": "allow_once"},
                         {"kind": "deny"}]}]
-        sup.brain_replies = [json.dumps({"actions": [
+        sup.brain_replies = [dec([
             {"type": "decide_approval", "account_id": "worker",
-             "approval_id": "ap-2", "decision": "approve"}]})]
+             "approval_id": "ap-2", "decision": "approve"}])]
         dog.tick()
         self.assertEqual(sup.decided, [{
             "account_id": "worker", "id": "ap-2",
@@ -315,10 +331,10 @@ class WatchdogTest(unittest.TestCase):
     def test_nudge_budget_exhausted_pauses_goal(self):
         board, clock, sup, dog, goal, task = idle_setup(
             budget={"max_nudges": 1})
-        sup.brain_replies = [json.dumps({"actions": [
+        sup.brain_replies = [dec([
             {"type": "send_message", "task_id": task["id"], "text": "one"},
             {"type": "send_message", "task_id": task["id"],
-             "text": "two"}]})]
+             "text": "two"}])]
         report = dog.tick()
         self.assertEqual(len([s for s in sup.sent if s[0] == "worker"]), 1)
         self.assertEqual(len(report["actions_blocked"]), 1)
@@ -344,7 +360,7 @@ class WatchdogTest(unittest.TestCase):
         sup.rows["worker"]["working"] = True
         sup._append("worker", "sess-1", "assistant",
                     "Done: " + "x" * 600)
-        sup.brain_replies = ['{"actions":[{"type":"noop"}]}']
+        sup.brain_replies = [dec([{"type": "noop"}])]
         dog = Watchdog(sup, board, idle_seconds=60, clock=clock,
                        sleep=lambda s: clock.advance(s))
         report = dog.tick()
@@ -356,10 +372,10 @@ class WatchdogTest(unittest.TestCase):
         board, clock, sup, dog, goal, task = idle_setup()
         action = {"type": "send_message", "task_id": task["id"],
                   "text": "same reminder"}
-        sup.brain_replies = [json.dumps({"actions": [action]})]
+        sup.brain_replies = [dec([action])]
         dog.tick()
         clock.advance(3600)  # idle again, well within the 24h dedupe
-        sup.brain_replies = [json.dumps({"actions": [action]})]
+        sup.brain_replies = [dec([action])]
         report = dog.tick()
         self.assertEqual(len([s for s in sup.sent if s[0] == "worker"]), 1)
         self.assertIn("duplicate",
@@ -367,12 +383,12 @@ class WatchdogTest(unittest.TestCase):
 
     def test_create_and_close_task_actions(self):
         board, clock, sup, dog, goal, task = idle_setup()
-        sup.brain_replies = [json.dumps({"actions": [
+        sup.brain_replies = [dec([
             {"type": "create_task", "goal_id": goal["id"],
              "account_id": "worker", "title": "Second task",
              "initial_message": "Start here"},
             {"type": "close_task", "task_id": task["id"],
-             "evidence": "worker posted the result"}]})]
+             "evidence": "worker posted the result"}])]
         report = dog.tick()
         self.assertEqual(len(report["actions_executed"]), 2)
         tasks = board.list_tasks(goal_id=goal["id"])
@@ -532,8 +548,8 @@ class OrchestratorChatTest(unittest.TestCase):
         sent = [s for s in fake.sent if s[0] == "brain"]
         self.assertEqual(len(sent), 1)
         wrapper = sent[0][2]
-        self.assertIn("[Board context — pursuing goals and open tasks "
-                      "only]", wrapper)
+        self.assertIn("[Board context — only the tagged/selected goal's "
+                      "packet", wrapper)
         self.assertIn("Open task", wrapper)
         self.assertNotIn("Done task", wrapper)
         self.assertIn('"id":"worker"', wrapper)
@@ -688,9 +704,12 @@ class BridgeOrchestrateTest(unittest.TestCase):
         try:
             result = sup.dispatch("orchestrate_board", {})
             board = result["board"]
-            self.assertEqual(len(board["goals"]), 2)
-            self.assertTrue(all(g["status"] == "pursuing"
-                                for g in board["goals"]))
+            self.assertEqual(len(board["goals"]), 3)
+            self.assertEqual(
+                {g["status"] for g in board["goals"]},
+                {"pursuing", "drafting"})
+            self.assertTrue(all(g.get("alias") for g in board["goals"]))
+            self.assertTrue(all(i.get("code") for i in board["inbox"]))
             statuses = {t["status"] for t in board["tasks"]}
             self.assertTrue({"working", "done", "waiting_approval",
                              "open"} <= statuses)
@@ -776,6 +795,220 @@ class BridgeOrchestrateTest(unittest.TestCase):
         self.assertEqual(board.orchestrator_account, "personal")
         snap = board.snapshot([])
         self.assertEqual(len(snap["open_tasks"]), 3)
+
+
+class ScopeBTest(unittest.TestCase):
+    def two_goals(self):
+        clock = Clock()
+        board, _ = make_board(clock)
+        alpha = board.add_goal("Alpha report", "Alpha objective detail",
+                               "Alpha evidence")
+        beta = board.add_goal("Beta secret plan", "Beta objective detail",
+                              "Beta evidence")
+        task_a = board.add_task(alpha["id"], "worker", "sess-a",
+                                "Alpha task detail")
+        task_b = board.add_task(beta["id"], "worker", "sess-b",
+                                "Beta task detail")
+        return clock, board, alpha, beta, task_a, task_b
+
+    def test_alias_unique_stable_rename_and_reserved(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            board = Board(tmp)
+            one = board.add_goal("Ship Q3 report", "Objective one")
+            two = board.add_goal("Ship Q3 report", "Objective two")
+            self.assertEqual(one["alias"], "sqr")
+            self.assertEqual(two["alias"], "sqr2")  # unique
+            self.assertEqual(board.ensure_account_alias(
+                "personal", "Personal Main"), "pm")
+            self.assertEqual(board.ensure_account_alias(
+                "personal", "Renamed Label"), "pm")  # stable
+            reloaded = Board(tmp)
+            self.assertEqual(reloaded.get_goal(one["id"])["alias"], "sqr")
+            self.assertEqual(reloaded.account_alias("personal"), "pm")
+            self.assertEqual(reloaded.resolve_tag("@sqr")["kind"], "goal")
+            self.assertEqual(reloaded.resolve_tag("@pm")["kind"],
+                             "account")
+            out = reloaded.set_alias("goal", one["id"], "@ship")
+            self.assertEqual(out["tag"], "@ship")
+            with self.assertRaises(BoardError):  # duplicate
+                reloaded.set_alias("goal", two["id"], "ship")
+            with self.assertRaises(BoardError):  # reserved for needs-you
+                reloaded.set_alias("goal", two["id"], "n1")
+            self.assertEqual(parse_tags("hi @ship and @pm @ship"),
+                             ["ship", "pm"])
+            self.assertEqual(reloaded.list_goals()[0]["tag"], "@ship")
+
+    def test_snapshot_isolation_and_tag_filtering(self):
+        clock, board, alpha, beta, task_a, task_b = self.two_goals()
+        accounts = [{"id": "brain", "label": "Brain", "working": False},
+                    {"id": "worker", "label": "Worker", "working": True}]
+        snap = board.build_snapshot(
+            [{"type": "worker_idle", "goal_id": alpha["id"],
+              "task_id": task_a["id"]}], accounts=accounts)
+        blob = json.dumps(snap)
+        self.assertEqual(snap["goal_id"], alpha["id"])
+        self.assertIn("Alpha objective detail", blob)
+        self.assertNotIn("Beta secret plan", blob)
+        self.assertNotIn("Beta objective detail", blob)
+        self.assertNotIn("Beta task detail", blob)
+        self.assertEqual(snap["other_goals"], [{
+            "alias": beta["alias"], "tag": f"@{beta['alias']}",
+            "status": "pursuing", "task_counts": {"open": 1}}])
+        self.assertEqual(snap["context_packet"]["summary"], "")
+        worker = next(a for a in snap["accounts"] if a["id"] == "worker")
+        self.assertTrue(worker["contention"])  # holds Beta task too
+        # @task focuses its goal and filters tasks; @account filters both.
+        by_task = board.build_snapshot(tags=[f"@{task_b['alias']}"])
+        self.assertEqual(by_task["goal_id"], beta["id"])
+        self.assertEqual([t["id"] for t in by_task["open_tasks"]],
+                         [task_b["id"]])
+        by_account = board.build_snapshot(tags=["@wor"])
+        self.assertEqual({t["account_id"] for t in by_account["open_tasks"]},
+                         {"worker"})
+
+    def test_wrong_goal_decision_and_cross_goal_action_blocked(self):
+        board, clock, sup, dog, goal, task = idle_setup()
+        sup.brain_replies = [dec([{"type": "noop"}], goal_id="goal-99"),
+                             dec([{"type": "noop"}], goal_id="goal-99")]
+        report = dog.tick()
+        self.assertEqual(report["actions_executed"], [])
+        self.assertTrue(report["errors"])
+        self.assertEqual(board.list_inbox()[0]["code"], "n1")
+
+        board, clock, sup, dog, goal, task = idle_setup()
+        other = board.add_goal("Other goal", "Other objective")
+        other_task = board.add_task(other["id"], "worker", "sess-2",
+                                    "Other task")
+        sup.brain_replies = [dec(
+            [{"type": "send_message", "task_id": other_task["id"],
+              "text": "cross goal"}],
+            summary="Alpha compressed state")]
+        report = dog.tick()
+        self.assertEqual([s for s in sup.sent if s[0] == "worker"], [])
+        self.assertIn("outside", report["actions_blocked"][0]["reason"])
+        packet = board.get_context_packet(goal["id"])
+        self.assertEqual(packet["summary"], "Alpha compressed state")
+        self.assertEqual(packet["decisions"][-1]["actions"],
+                         ["send_message"])
+        audit = [r for r in board.recent_audit()
+                 if r["event"] == "action_blocked"]
+        self.assertEqual(audit[-1]["goal_id"], goal["id"])
+
+    def test_per_goal_session_and_selected_chat_context(self):
+        clock, board, alpha, beta, task_a, task_b = self.two_goals()
+        created = []
+        info = board.ensure_orchestrator_session(
+            alpha["id"],
+            create_fn=lambda acct, goal: created.append(acct) or "sess-a1")
+        self.assertEqual(info["session_id"], "sess-a1")
+        again = board.ensure_orchestrator_session(
+            alpha["id"], create_fn=lambda acct, goal: "sess-other")
+        self.assertEqual(again["session_id"], "sess-a1")  # stable
+        board.set_orchestrator_session(beta["id"], "sess-b1", "brain")
+        self.assertNotEqual(
+            board.get_orchestrator_session(alpha["id"])["session_id"],
+            board.get_orchestrator_session(beta["id"])["session_id"])
+        board.select_goal(beta["id"])
+        context = board.build_chat_context("status please")
+        self.assertEqual(context["goal_id"], beta["id"])
+        self.assertEqual(context["orchestrator"]["session_id"], "sess-b1")
+        tagged = board.build_chat_context(f"@{alpha['alias']} status")
+        self.assertEqual(tagged["goal_id"], alpha["id"])
+        self.assertNotIn("Beta objective detail", json.dumps(tagged))
+
+    def test_needs_you_codes_and_routing(self):
+        clock, board, alpha, beta, task_a, task_b = self.two_goals()
+        item = board.add_inbox("ask_user", "Which deadline wins? " * 20,
+                               goal_id=alpha["id"], task_id=task_a["id"])
+        self.assertEqual(item["code"], "n1")
+        self.assertEqual(item["tag"], "@n1")
+        listed = board.list_needs_you()
+        self.assertNotIn("text", listed[0])  # summary only
+        self.assertLessEqual(len(listed[0]["summary"]), 140)
+        self.assertIn("Which deadline", board.get_needs_you("@n1")["text"])
+        out = board.resolve_needs_you("@n1", reply="Friday wins")
+        self.assertEqual(out["route"], {
+            "type": "worker_message", "account_id": "worker",
+            "session_id": "sess-a", "task_id": task_a["id"],
+            "goal_id": alpha["id"], "text": "Friday wins"})
+        approval = board.add_inbox(
+            "approval", "Approval needs you", goal_id=beta["id"],
+            task_id=task_b["id"], account_id="worker", approval_id="ap-9")
+        self.assertEqual(approval["code"], "n2")  # stable, never reused
+        out = board.resolve_needs_you("n2", decision="deny")
+        self.assertEqual(out["route"]["type"], "approval_decision")
+        self.assertEqual(out["route"]["approval_id"], "ap-9")
+        self.assertEqual(out["route"]["decision"], "deny")
+        self.assertEqual(board.list_needs_you(), [])
+
+    def test_drafting_spec_flow_and_fast_mode(self):
+        clock = Clock()
+        board, _ = make_board(clock)
+        draft = board.create_goal_from_ask("improve the thing")
+        self.assertEqual(draft["status"], "drafting")
+        self.assertTrue(draft["spec"]["open_questions"])
+        self.assertEqual(
+            draft["spec"]["assumptions"][0]["source"], "ai_proposed")
+        questions = draft["question_sets"][0]["questions"]
+        self.assertLessEqual(len(questions), 4)
+        for question in questions:
+            self.assertTrue(2 <= len(question["options"]) <= 4)
+            self.assertTrue(question["allow_free_text"])
+            self.assertTrue(question["recommendation"])
+        with self.assertRaises(BoardError):  # no pursuing before approval
+            board.set_goal_status(draft["id"], "pursuing")
+        # Watchdog never nudges a drafting goal, even with an idle task.
+        task = board.add_task(draft["id"], "worker", "sess-d", "Draft task")
+        clock.advance(3600)
+        sup = FakeSupervisor(clock)
+        dog = Watchdog(sup, board, idle_seconds=60, clock=clock,
+                       sleep=lambda s: clock.advance(s))
+        report = dog.tick()
+        self.assertEqual(report["events"], [])
+        self.assertEqual(sup.sent, [])
+        board.answer_questions(draft["id"], {
+            q["id"]: "confirmed" for q in questions})
+        spec = board.get_goal(draft["id"])["spec"]
+        self.assertTrue(any(a["source"] == "user"
+                            for a in spec["assumptions"]))
+        out = board.approve_goal_spec(draft["id"], tasks=[
+            {"account_id": "worker", "session_id": "sess-e",
+             "title": "Do approved work", "criteria": ["evidence posted"]},
+            {"account_id": "worker", "title": "Planned follow-up"}])
+        self.assertEqual(out["goal"]["status"], "pursuing")
+        self.assertEqual(len(out["planned_tasks"]), 1)
+        created = out["tasks"][0]
+        self.assertEqual(created["acceptance_criteria"],
+                         ["evidence posted"])
+        brief = board.format_task_brief(created["id"], "Start")
+        self.assertIn("evidence posted", brief)
+        self.assertIn("Acceptance criteria", brief)
+        packet = board.get_context_packet(draft["id"])
+        self.assertEqual(packet["spec"]["status"], "approved")
+
+        fast = board.create_goal_from_ask("do it now", fast=True)
+        self.assertEqual(fast["status"], "pursuing")
+        self.assertEqual(fast["question_sets"], [])
+        self.assertTrue(any(a["source"] == "fast_mode"
+                            for a in fast["spec"]["assumptions"]))
+
+    def test_contention_warnings_and_per_goal_budget(self):
+        clock, board, alpha, beta, task_a, task_b = self.two_goals()
+        warnings = board.worker_contention("worker", alpha["id"])
+        self.assertEqual(warnings[0]["other_goal_id"], beta["id"])
+        proposal = board.annotate_proposal({
+            "goal": {"title": "New", "objective": "New objective"},
+            "tasks": [{"account_id": "worker", "title": "More work"}]})
+        self.assertTrue(proposal["warnings"])
+        self.assertTrue(proposal["tasks"][0]["warnings"])
+        board.update_goal_budget(alpha["id"], {"max_nudges": 3,
+                                               "quota_percent": 70})
+        status = board.goal_budget_status(alpha["id"])
+        self.assertEqual(status["remaining"]["nudges"], 3)
+        self.assertEqual(status["quota_percent"], 70)
+        self.assertEqual(
+            board.goal_budget_status(beta["id"])["budget"]["max_nudges"],
+            20)  # budgets are per goal, never shared
 
 
 if __name__ == "__main__":

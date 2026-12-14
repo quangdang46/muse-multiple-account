@@ -7,6 +7,7 @@ import { approvalExpired, sameApprovalOption, type Controller } from "../control
 import { useApp, useDims, useNow, useRenderBlock, useS, useSyntaxStyle, useTick } from "../context"
 import type { Account, Approval, ApprovalOption } from "../protocol"
 import { accountPill, accountUsagePercent, clock, cookieExpiry, fuzzyScore, meterBar, plural, quotePreview, truncate, usageBadge, usageLevel, whenAgo, width, windowOf } from "../format"
+import { accountAlias } from "../mentions"
 import { SIDEBAR_MIN, VIEWS, sidebarVisible, type AccountNotice, type DetailBody, type State } from "../store"
 import { theme } from "../theme"
 import { Kbd, spinner } from "./common"
@@ -64,6 +65,7 @@ export function paletteCommands(ctl: Controller, s: State, width = 120): Cmd[] {
     { id: "sidebar", group: "Actions", label: shown ? "Hide the chat list" : "Show the chat list", hint: "Ctrl+B", run: () => ctl.store.set({ sidebarOpen: !shown, sidebarPeek: false }) },
     { id: "refresh", group: "Actions", label: "Refresh chats", run: () => ctl.refreshSessions() },
     { id: "rescan-chrome", group: "Accounts", icon: "⟳", label: "Rescan Chrome profiles (auto-import accounts)", run: () => void ctl.syncChromeAccounts() },
+    { id: "login-profiles", group: "Accounts", icon: "◉", label: "Login: pick a browser profile (/login)", run: () => ctl.openLoginPicker(s.view === "orchestrator" ? "orchestrator" : "chat") },
     { id: "help", group: "Actions", label: "Keys and commands", hint: "F1", run: () => ctl.setOverlay({ kind: "help" }) },
     { id: "quit", group: "Actions", label: "Quit", hint: "Ctrl+Q", run: () => ctl.onQuit() },
   )
@@ -560,6 +562,11 @@ export function Approvals() {
           {current.summary && current.summary !== current.title ? (
             <text fg={theme.textSoft} wrapMode="word" selectable={false}>{current.summary}</text>
           ) : null}
+          {current.auto_approve_blocked_reason ? (
+            <text fg={theme.yellow} wrapMode="word" selectable={false}>
+              {`⚠ Không tự duyệt: ${current.auto_approve_blocked_reason}`}
+            </text>
+          ) : null}
           {current.details.length ? (
             <box flexDirection="column">
               {current.details.map((d, i) => (
@@ -806,7 +813,7 @@ export function AccountsOverview(props: { index?: number; notice?: AccountNotice
       `checked ${whenAgo(a.last_checked_at, now)}`,
       `auto-approve ${a.auto_approve ?? "off"}`,
     ].join(" · ")
-    const title = `${a.label}${a.identity_name && a.identity_name !== a.label ? ` · ${a.identity_name}` : ""}${focused ? "  (current)" : ""}`
+    const title = `@${accountAlias(a)} ${a.label}${a.identity_name && a.identity_name !== a.label ? ` · ${a.identity_name}` : ""}${focused ? "  (current)" : ""} · auto-approve ${a.auto_approve ?? "off"}`
     return (
       <box key={a.id} flexDirection="column" flexShrink={0} marginBottom={1} paddingX={1}
         border borderStyle="rounded" borderColor={on ? theme.metaBlue : theme.divider}
@@ -951,7 +958,8 @@ export const HELP: [string, [string, string][]][] = [
       ["⟳ Import", "accounts auto-import from Chrome profiles signed in at muse.ai; rescan after signing in"],
       ["Ctrl+K", "palette also has Remove account / Rename account per account"],
       ["/remove-account", "remove an account (asks first); /rename-account renames"],
-      ["/auto-approve", "off|safe|all per account (t in /accounts); money, delete, send, credentials and destructive actions always ask"],
+      ["/auto-approve", "off|safe|all per account (t in /accounts; aa: badge on every account row); money, delete, send, credentials and destructive actions always ask"],
+      ["/login", "pick a browser profile: import a signed-in one, or open it to sign in then Rescan"],
       ["/ + ↑↓ Tab", "slash menu completes commands and their arguments (policies, account names); Enter fills, Esc closes"],
       ["right-click", "that menu belongs to your terminal, not muse-cli"],
       ["Alt+1…8", "Chat, Feed, Goals, Ideas, Tasks, Mail, Files, Orchestrator"],
@@ -1008,11 +1016,16 @@ export const HELP: [string, [string, string][]][] = [
   [
     "Orchestrator",
     [
-      ["Tab  ←→", "switch region: Goals, Workers, Needs you"],
-      ["↑↓ ↵", "move; Enter pauses/resumes a goal, nudges a task, opens a worker's chat, approves"],
+      ["Tab  ←→", "switch region: Goals, Needs you, Chat (Workers only while shown)"],
+      ["i  /  @", "chat composer · slash commands · @mention account/goal/task/@n1 (↑↓ Tab Enter)"],
+      ["/goal", "/goal [--fast] [@worker] <ask>: questions → spec (Duyệt/Sửa/Huỷ) → tasks; --fast skips questions"],
+      ["@n1 <text>", "reply to that Needs-You item from chat; Enter on it opens detail + reply box"],
+      ["g  f  w", "toggle goals rail · all/active goals · workers panel (hidden by default)"],
+      ["↑↓ ↵", "move; Enter opens goal/task/worker detail or the full Needs-You item"],
       ["p  P", "pause/resume goal · pause/resume everything (kill switch)"],
       ["a  d", "Needs you: approve / deny the selected approval"],
-      ["n  x", "nudge a task or inbox item · resolve inbox / close task"],
+      ["n  r  x", "nudge · mark resolved · resolve inbox / close task"],
+      ["/alias @a b", "rename an @alias (account, goal, task); /login picks a browser profile"],
       ["r", "refresh the board (it also refreshes every 10 s here)"],
     ],
   ],

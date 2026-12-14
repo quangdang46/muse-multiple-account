@@ -75,7 +75,7 @@ KEEPALIVE_IDLE = 45  # reconnect proactively after this long with no traffic
 BACKOFF_MAX = 60
 DOWNLOADS = os.path.join("~", "Downloads", "muse")
 
-METHODS = ("connect", "accounts", "account_check", "account_add", "account_remove", "account_rename", "account_auto_approve", "account_usage", "accounts_sync_chrome", "account_refresh", "login", "login_profiles", "sessions", "open", "history", "send", "new_chat",
+METHODS = ("connect", "accounts", "account_check", "account_add", "account_remove", "account_rename", "account_auto_approve", "account_usage", "accounts_sync_chrome", "account_refresh", "login", "login_profiles", "login_profiles_list", "login_profile_import", "login_profile_open", "login_profile_open_cancel", "login_profile_cancel", "sessions", "open", "history", "send", "new_chat",
            "session_op", "status", "feed", "feed_react", "goals", "goal", "ideas", "idea",
            "idea_exec", "tasks", "task_runs", "task_pause", "task_resume", "email", "email_thread",
            "files", "download", "image_preview", "approvals", "approval_decide", "dictation_start", "dictation_stop",
@@ -480,58 +480,217 @@ def normalize_approvals(d, now_ms):
 # off). Unlike muse-ai-connector, which clicks "Always allow" on every
 # non-money card, this never grants a persistent scope (allow_once only)
 # and a hard never-list always asks the user, at every policy level.
-_NEVER_RE = re.compile(
-    r"purchase|\bbuy\b|pay(ment)?|charge|subscri|checkout|\border\b|billing|"
-    r"credit card|debit|transfer|wire|invoice|refund|thanh toán|mua hàng|chuyển tiền|"
-    r"\bdelete\b|\bremove\b|\berase\b|\btrash\b|\bpurge\b|\bwipe\b|destroy|"
-    r"drop table|xoá|xóa|"
-    r"send (an? )?(e-?mail|message|text|sms|dm)|\bemail\b.*\bsend\b|post (to|on)|"
-    r"publish|\binvite\b|gửi (e-?mail|tin nhắn|thư)|"
-    r"password|credential|api[_ -]?key|secret|access token|private key|mật khẩu|"
-    r"grant|revoke|permission|share .* with|make public|"
-    r"rm\s+-rf|\bsudo\b|curl[^|]*\|\s*(sh|bash)|wget[^|]*\|\s*(sh|bash)|"
-    r"chmod\s+777|\bmkfs\b|\bdd\s+if=|shutdown|reboot|killall|format (the )?disk",
-    re.I)
+#
+# The never-list is deliberately narrow. The first version matched bare
+# words like "permission", "grant", "order", "transfer" and pay* (which
+# also hits "payload") anywhere in title/action/summary/details, so
+# ordinary shell, file-edit and browser cards — whose summaries say
+# "permission", whose details name a command or a path with /order/ in
+# it, whose diff removes a line — all landed on the never-list and the
+# user still had to press F2 with auto-approve=all. Each category below
+# now needs the risky verb *and* its object; incidental mentions in
+# details only count for destructive shell, where the detail row is the
+# command itself.
+_NEVER_PATTERNS = (
+    ("money", re.compile(
+        r"\bpurchase\b|\bbuy\b|\bpay\b|\bpayment\b|\bcheckout\b|"
+        r"\bsubscri(?:be|ption)\b|\bbilling\b|\binvoice\b|\brefund\b|"
+        r"credit card|debit card|wire transfer|"
+        r"transfer (?:money|funds|\$|€|£)|"
+        r"charge (?:your|the|a) (?:card|account)|\bcharge \$|"
+        r"(?:place|confirm|complete|submit) (?:the |an? )?order\b|"
+        r"thanh toán|mua hàng|chuyển tiền", re.I)),
+    ("deletion", re.compile(
+        r"(?m)^\s*(?:delete|erase|wipe|purge|destroy)\b|"
+        r"\b(?:delete|remove|erase|trash|purge|wipe|destroy)\s+"
+        r"(?:the |a |an |all |this |that )?"
+        r"(?:file|folder|director\w*|account|message|e-?mail|document|"
+        r"photo|image|video|branch|repository|repo|database|table|record|"
+        r"event|task|chat|conversation|contact|user|member|post|comment|"
+        r"issue|page|note|backup|everything|thư mục|tệp|tài khoản)\b|"
+        r"\bdrop (?:table|database)\b|\btruncate table\b|"
+        r"\bgit branch -D\b|\brm\s+(?![-\w]*[rf]\b)\S|xoá|xóa", re.I)),
+    ("outbound_send", re.compile(
+        r"send (?:an? )?(?:e-?mail|message|text|sms|dm|notification)\b|"
+        r"\be-?mail\b[^.\n]{0,60}\bto\b|"
+        r"post (?:to|on)\b|post\b[^.\n]{0,40}\b(?:comment|message|update)\b|"
+        r"(?:^|\n)\s*(?:e-?mail|message|text)\b|"
+        r"\bpublish\b|\binvite\b|"
+        r"gửi (?:e-?mail|tin nhắn|thư)", re.I)),
+    ("credentials", re.compile(
+        r"(?:reveal|show|read|copy|export|use|enter|type|change|reset|"
+        r"share|send)\b[^.\n]{0,40}"
+        r"(?:password|credential|api[_ -]?key|secret|access token|"
+        r"private key|mật khẩu)|"
+        r"id_rsa|\.ssh/|credentials file", re.I)),
+    ("permission_change", re.compile(
+        r"(?:grant|revoke)\b[^.\n]{0,40}(?:access|permission|role)|"
+        r"share\b[^.\n]{0,60}\bwith\b|make (?:it |this )?public|"
+        r"change (?:the )?permissions?\b|add (?:a )?(?:collaborator|member)\b",
+        re.I)),
+    ("destructive", re.compile(
+        r"rm\s+-\w*[rf]\w*\b|\bsudo\b|curl[^|]*\|\s*(?:sh|bash)|"
+        r"wget[^|]*\|\s*(?:sh|bash)|chmod\s+777|\bmkfs\b|\bdd\s+if=|"
+        r"\bshutdown\b|\breboot\b|\bkillall\b|format (?:the )?disk|"
+        r"git reset --hard|git clean -\w*f", re.I)),
+)
+# Credential nouns in the headline itself ("Reveal the API key" is caught
+# above; a card titled just "API key" is still a credential card), but
+# not in details, where a file path or env name mentions them in passing.
+_CREDENTIAL_HEADLINE_RE = re.compile(
+    r"\bpassword\b|\bcredentials?\b|api[_ -]?key|\bsecret\b|"
+    r"access token|private key|mật khẩu", re.I)
 _SAFE_RE = re.compile(
     r"\bread\b|\blist\b|\bsearch\b|\bfetch\b|\bview\b|\bget\b|\bcheck\b|"
-    r"look ?up|\bbrowse\b|open (the )?(page|url|link|website)|screenshot|"
-    r"\binspect\b|summar|\bdownload\b|^GET\s|đọc|tìm kiếm|xem",
-    re.I)
+    r"look ?up|\bbrowse\b|open (?:the )?(?:page|url|link|website|file)|"
+    r"screenshot|\binspect\b|summar|\bdownload\b|^GET\s|đọc|tìm kiếm|xem",
+    re.I | re.M)
 _WRITE_RE = re.compile(
     r"\bcreate\b|\bupdate\b|\bedit\b|\bwrite\b|\bsave\b|\bupload\b|"
     r"\brun\b|\bexecute\b|\binstall\b|\bmove\b|\brename\b|\bset\b|"
     r"\bchange\b|\bmodify\b|\badd\b|\bclick\b|\bsubmit\b|\bbook\b|"
-    r"\bschedule\b|\bcancel\b|\bapprove\b|shell|command|terminal",
+    r"\bschedule\b|\bcancel\b|\bapprove\b|\bfill\b|\btype\b|"
+    r"sign in|log in",
     re.I)
+# Shell commands that only look: safe-policy may run these, nothing else.
+_READ_ONLY_COMMANDS = {
+    "ls", "cat", "head", "tail", "grep", "rg", "pwd", "whoami", "date",
+    "echo", "wc", "file", "stat", "du", "df", "ps", "which", "find",
+    "tree", "less", "more",
+}
+_READ_ONLY_GIT = {"status", "diff", "log", "show", "branch", "remote"}
+
+
+def _approval_text(row):
+    headline = "\n".join([row.get("title") or "", row.get("action") or "",
+                          row.get("summary") or ""])
+    details = "\n".join(f"{d.get('label')}: {d.get('value')}"
+                        for d in row.get("details") or [])
+    return headline, details
+
+
+def _read_only_shell(row):
+    """True when the card's command is plainly read-only (ls, git status…)."""
+    headline, details = _approval_text(row)
+    command = None
+    for d in row.get("details") or []:
+        if str(d.get("label") or "").strip().lower() in (
+                "command", "shell", "shell command", "cmd"):
+            command = str(d.get("value") or "")
+            break
+    if command is None:
+        match = re.search(r"(?:command|shell)\s*:\s*(.+)", headline, re.I)
+        command = match.group(1) if match else None
+    if not command:
+        return False
+    command = command.strip().strip("`")
+    if re.search(r"[;&<>]|\$\(|`", command):
+        return False
+    for segment in command.split("|"):
+        words = segment.strip().split()
+        if not words:
+            return False
+        tool = words[0].rsplit("/", 1)[-1]
+        if tool == "git":
+            if len(words) < 2 or words[1] not in _READ_ONLY_GIT:
+                return False
+            if words[1] == "branch" and any(
+                    w.startswith("-") and w not in ("-a", "-r", "-v", "-vv",
+                                                    "--list", "--all")
+                    for w in words[2:]):
+                return False
+        elif tool == "find":
+            if any(w in ("-delete", "-exec", "-execdir", "-ok")
+                   for w in words):
+                return False
+        elif tool not in _READ_ONLY_COMMANDS and not any(
+                w in ("--help", "-h", "--version") for w in words[1:]):
+            return False
+    return True
+
+
+def approval_never_reason(row):
+    """(code, reason) when the card is on the never-list, else None."""
+    headline, details = _approval_text(row)
+    for code, pattern in _NEVER_PATTERNS:
+        # Destructive shell hides in the command detail row; the other
+        # categories need the headline, so a path, a diff line or a
+        # "Policy: permission" detail cannot veto an ordinary card.
+        text = headline + "\n" + details if code == "destructive" else headline
+        if pattern.search(text):
+            return (f"never_{code}",
+                    f"Auto-approve never approves {code.replace('_', ' ')} "
+                    "actions — review this card manually.")
+    if _CREDENTIAL_HEADLINE_RE.search(headline):
+        return ("never_credentials",
+                "Auto-approve never approves credentials actions — "
+                "review this card manually.")
+    return None
 
 
 def approval_risk(row):
     """never | safe | standard for one approval row (title/action/details)."""
-    text = "\n".join([row.get("title") or "", row.get("action") or "",
-                      row.get("summary") or ""]
-                     + [f"{d.get('label')}: {d.get('value')}"
-                        for d in row.get("details") or []])
-    if _NEVER_RE.search(text):
+    if approval_never_reason(row):
         return "never"
-    if _SAFE_RE.search(text) and not _WRITE_RE.search(text):
+    headline, _details = _approval_text(row)
+    if _read_only_shell(row):
+        return "safe"
+    if _SAFE_RE.search(headline) and not _WRITE_RE.search(headline):
         return "safe"
     return "standard"
 
 
-def auto_approve_option(row, policy):
-    """The allow_once option to auto-decide with, or None to ask the user.
-
-    safe: read-only-looking cards only. all: everything except the
-    never-list. A card offering only allow_always is never auto-decided:
-    automation must not grant a persistent scope.
-    """
-    if policy not in ("safe", "all"):
-        return None
-    risk = approval_risk(row)
-    if risk == "never" or (policy == "safe" and risk != "safe"):
-        return None
+def _allow_once_option(row):
+    # Older payloads offer plain "allow" for the one-time decision (the
+    # MCP layer accepts it too); allow_always* is a persistent scope and
+    # automation must never grant one.
     return next((o for o in row.get("options") or []
-                 if o.get("kind") == "allow_once"), None)
+                 if o.get("kind") in ("allow_once", "allow")), None)
+
+
+def auto_approve_blocked(row, policy):
+    """(code, reason) why this card was not auto-approved, or None.
+
+    None means the card is eligible under `policy` (and
+    auto_approve_option returns the option to decide with). The reason
+    rides on the approval row so the picker can say why F2 is still
+    needed instead of leaving the user guessing.
+    """
+    never = approval_never_reason(row)
+    if never:
+        return never
+    if policy not in ("safe", "all"):
+        return ("policy_off",
+                "Auto-approve is off for this account — review manually, "
+                "or enable it with /auto-approve safe|all.")
+    if policy == "safe" and approval_risk(row) != "safe":
+        return ("policy_safe",
+                "Auto-approve=safe only approves read-only cards; this "
+                "one can change things — review manually, or use "
+                "/auto-approve all.")
+    if _allow_once_option(row) is None:
+        kinds = [o.get("kind") for o in row.get("options") or []]
+        if any(str(k).startswith("allow_always") for k in kinds):
+            return ("allow_always_only",
+                    "This card only offers “always allow”; auto-approve "
+                    "never grants a persistent scope — review manually.")
+        return ("no_allow_once",
+                "This card offers no allow-once option, so auto-approve "
+                "cannot decide it — review manually.")
+    return None
+
+
+def auto_approve_option(row, policy):
+    """The allow-once option to auto-decide with, or None to ask the user.
+
+    safe: read-only cards only. all: everything except the never-list.
+    A card offering only allow_always is never auto-decided: automation
+    must not grant a persistent scope.
+    """
+    if auto_approve_blocked(row, policy) is not None:
+        return None
+    return _allow_once_option(row)
+
 
 _LINK_RE = re.compile(r"\[([^\]]+)\]\((https?://[^)\s]+)\)")
 
@@ -1170,9 +1329,12 @@ class Backend:
         self._session_work = {}    # session_id -> scan_events() + probe stamps
         self.approvals_rows = []
         self.approval_failures = 0
-        self.auto_approve = (cfg or {}).get("auto_approve") or "off"
+        policy = (cfg or {}).get("auto_approve") or "off"
+        self.auto_approve = policy if policy in \
+            account_store.AUTO_APPROVE_POLICIES else "off"
         self.approval_history = []   # auto-approved audit trail (this run)
-        self._auto_attempted = set()
+        self._auto_decided = {}    # (id, revision) -> clock, server lag guard
+        self._auto_failures = {}   # (id, revision) -> attempts/next_at/error
         self.dictation = None
         self.voice = None
         self.voice_gateway = VoiceGateway(self._connect_voice)
@@ -1223,6 +1385,10 @@ class Backend:
         if self.cfg is None:
             self.cfg = cli.load_config(self.account_id)
             self.account_label = self.cfg.get("account_label") or self.account_label
+            # A backend created without cfg must still honour the
+            # registry policy once its config loads.
+            self.set_auto_approve(self.cfg.get("auto_approve") or "off",
+                                  clear_failures=False)
         return self.cfg
 
     def run_login(self, browser=None, profile=None):
@@ -1366,6 +1532,7 @@ class Backend:
             "activity_label": ACTIVITY_LABELS[activity],
             "pending_approvals": pending,
             "approvals": pending,
+            "auto_approve": self.auto_approve,
             "unread": self.unread_count,
             "status_seq": status_seq,
         }
@@ -1385,7 +1552,8 @@ class Backend:
             status = self._account_status()
             snapshot = tuple(status[key] for key in (
                 "connection", "working", "thinking", "working_since",
-                "activity", "pending_approvals", "approvals", "unread"))
+                "activity", "pending_approvals", "approvals", "unread",
+                "auto_approve"))
             with self._status_lock:
                 if snapshot == self._status_snapshot:
                     return False
@@ -1759,6 +1927,35 @@ class Backend:
         d = self.gw().call_json("egress.approvals", body={}, timeout=5)
         return normalize_approvals(d, int(time.time() * 1000))
 
+    # Auto-decide attempts per (approval id, revision): a transient
+    # decide failure retries a bounded number of times instead of
+    # silently leaving the card manual forever.
+    AUTO_DECIDE_ATTEMPTS = 3
+    AUTO_DECIDE_BACKOFF = (2, 5)
+
+    def set_auto_approve(self, policy, clear_failures=True):
+        """Apply this account's policy live (registry write is caller's)."""
+        if policy not in account_store.AUTO_APPROVE_POLICIES:
+            policy = "off"
+        changed = policy != self.auto_approve
+        self.auto_approve = policy
+        if self.cfg is not None:
+            self.cfg["auto_approve"] = policy
+        if clear_failures or changed:
+            # Re-evaluate waiting cards from scratch: a card whose
+            # decide failed under the old policy gets a fresh chance.
+            self._auto_failures = {}
+        if changed:
+            self._refresh_account_status()
+        return changed
+
+    def _annotate_approval(self, row, blocked):
+        code, reason = blocked if blocked else (None, None)
+        return {**row, "auto_approve_policy": self.auto_approve,
+                "auto_approve_risk": approval_risk(row),
+                "auto_approve_blocked_code": code,
+                "auto_approve_blocked_reason": reason}
+
     def publish_approvals(self, rows):
         rows = self._auto_approve(rows)
         if rows != self.approvals_rows:
@@ -1770,30 +1967,75 @@ class Backend:
     def _auto_approve(self, rows):
         """Decide eligible cards per this account's opt-in policy.
 
-        Returns the rows still needing the user. Every auto-decision is
-        logged, emitted as auto_approved, and kept in approval_history;
-        a failed decide leaves the card for the user and is not retried
-        for that approval id.
+        Returns the rows still needing the user, each annotated with
+        auto_approve_policy/risk and, when it was not auto-decided, the
+        blocked code+reason for the picker. Every auto-decision is
+        logged, emitted as auto_approved, and kept in approval_history.
+        A card already decided here is filtered out even if the server
+        still lists it (eventual consistency must not resurrect it as a
+        manual F2 card); a transient decide failure retries a bounded
+        number of times with a toast, then leaves the card manual with
+        the failure as its blocked reason.
         """
-        if self.auto_approve not in ("safe", "all") or not rows:
-            return rows
+        now = self.clock()
+        # Prune decided/failure memory so a long run cannot grow it
+        # without bound; ten minutes covers server-side lag.
+        self._auto_decided = {k: at for k, at in self._auto_decided.items()
+                              if now - at < 600}
         keep = []
         for row in rows:
-            opt = auto_approve_option(row, self.auto_approve)
-            if opt is None or row["id"] in self._auto_attempted:
-                keep.append(row)
+            key = (row["id"], row.get("revision"))
+            if key in self._auto_decided:
                 continue
-            self._auto_attempted.add(row["id"])
+            blocked = auto_approve_blocked(row, self.auto_approve)
+            if blocked is not None:
+                keep.append(self._annotate_approval(row, blocked))
+                continue
+            failure = self._auto_failures.get(key)
+            if failure and (failure["attempts"] >= self.AUTO_DECIDE_ATTEMPTS
+                            or now < failure["next_at"]):
+                keep.append(self._annotate_approval(row, (
+                    "decide_failed",
+                    f"Auto-approve could not decide this card "
+                    f"({failure['error']}); review it manually.")))
+                continue
             try:
-                self._decide(row, opt)
+                self._decide(row, _allow_once_option(row))
             except Exception as e:
-                self.emit("log", {"level": "warn", "text":
-                    f"Auto-approve failed for {row.get('action') or row['id']}: {e}"})
-                keep.append(row)
+                attempts = (failure or {}).get("attempts", 0) + 1
+                transient = is_transient(e) or (
+                    isinstance(e, GatewayError)
+                    and (e.status == 429 or (e.status or 0) >= 500))
+                retrying = transient and attempts < self.AUTO_DECIDE_ATTEMPTS
+                backoff = self.AUTO_DECIDE_BACKOFF[
+                    min(attempts - 1, len(self.AUTO_DECIDE_BACKOFF) - 1)]
+                self._auto_failures[key] = {
+                    "attempts": attempts if transient
+                    else self.AUTO_DECIDE_ATTEMPTS,
+                    "next_at": now + backoff, "error": str(e)}
+                self.emit("log", {"level": "warn" if retrying else "error",
+                                  "text":
+                    f"Auto-approve failed for "
+                    f"{row.get('action') or row['id']} "
+                    f"({self.account_label}, attempt {attempts}/"
+                    f"{self.AUTO_DECIDE_ATTEMPTS}): {e}"
+                    + (" — retrying…" if retrying
+                       else " — review it manually (F2).")})
+                log_exception(
+                    f"auto-approve decide failed for {self.account_id} "
+                    f"approval {row['id']}", e)
+                keep.append(self._annotate_approval(row, (
+                    "decide_failed",
+                    f"Auto-approve could not decide this card ({e}); "
+                    + ("retrying automatically." if retrying
+                       else "review it manually."))))
                 continue
+            self._auto_decided[key] = now
+            self._auto_failures.pop(key, None)
             entry = {"id": row["id"], "action": row.get("action"),
                      "title": row.get("title"), "risk": approval_risk(row),
-                     "policy": self.auto_approve, "at_ms": int(time.time() * 1000)}
+                     "policy": self.auto_approve,
+                     "at_ms": int(time.time() * 1000)}
             self.approval_history.append(entry)
             self.emit("auto_approved", entry)
             self.emit("log", {"level": "info", "text":
@@ -2218,8 +2460,32 @@ class Backend:
     def m_accounts_sync_chrome(self, p):
         raise BadRequest("accounts_sync_chrome is handled by the supervisor")
 
+    def m_login_profiles_list(self, p):
+        raise BadRequest("login_profiles_list is handled by the supervisor")
+
+    def m_login_profile_import(self, p):
+        raise BadRequest("login_profile_import is handled by the supervisor")
+
+    def m_login_profile_open(self, p):
+        raise BadRequest("login_profile_open is handled by the supervisor")
+
+    def m_login_profile_open_cancel(self, p):
+        raise BadRequest("login_profile_open_cancel is handled by the supervisor")
+
+    def m_login_profile_cancel(self, p):
+        raise BadRequest("login_profile_cancel is handled by the supervisor")
+
     def m_account_refresh(self, p):
         """Reconnect after auto-import replaced this account's cookies."""
+        config_dir = (self.cfg or {}).get("config_dir")
+        if config_dir and not self.demo:
+            try:
+                acct, _ = account_store.get_account(config_dir,
+                                                    self.account_id)
+                self.set_auto_approve(acct.get("auto_approve") or "off",
+                                      clear_failures=False)
+            except Exception:
+                pass
         self.clear_caches()
         usage_store.clear_usage_cache(self.account_id)
         if self.voice is not None:
@@ -2248,6 +2514,11 @@ class Backend:
                 acct, _ = account_store.get_account(config_dir, self.account_id)
                 row.update(account_store.public_account(
                     config_dir, acct, self.account_id))
+                # The registry is the persisted truth (the CLI may have
+                # changed it under this runtime); apply it live so the
+                # row and the decider never disagree.
+                self.set_auto_approve(acct.get("auto_approve") or "off",
+                                      clear_failures=False)
             except Exception:
                 pass
         status = self._account_status()
@@ -2531,7 +2802,10 @@ class Backend:
         self.approval_failures = 0
         self.next_approvals = self.clock() + self.interval("approval_poll")
         self.publish_approvals(rows)
-        return {"pending": rows}
+        # The published rows, not the raw fetch: returning the raw list
+        # resurrects cards auto-approve just decided, and the F2
+        # refresh then demands a manual decision for them.
+        return {"pending": list(self.approvals_rows)}
 
     def m_approval_decide(self, p):
         aid = _str(p, "id")
@@ -2979,6 +3253,11 @@ class Supervisor:
         self.audio_owner = None
         self.runtimes = {}
         self._demo_board = None
+        self._demo_profiles = None
+        self._login_waits = {}   # (browser, profile) -> wait entry
+        self._login_lock = threading.Lock()
+        self._profile_probe_cache = {}   # (browser, profile, expires) -> probe
+        self._known_probe_at = {}        # account id -> last vm probe
         if demo:
             from .demo import demo_board
             self._demo_board = demo_board()
@@ -3115,8 +3394,9 @@ class Supervisor:
             return {"accounts": self.account_rows(),
                     "active_account_id": self.active_id}, []
         if method == "orchestrate_board":
-            return {"board": self._orchestrator_board().public(),
-                    "accounts": self.account_rows()}, []
+            board = self._orchestrator_board()
+            return {"board": board.public(),
+                    "accounts": self._orch_accounts(board)}, []
         if method == "orchestrate_action":
             return self._orchestrate_action(params), []
         if method == "orchestrate_chat":
@@ -3135,6 +3415,17 @@ class Supervisor:
             return self._set_auto_approve(params), []
         if method == "accounts_sync_chrome":
             return self._sync_chrome(params), []
+        if method in ("login_profiles", "login_profiles_list"):
+            # login_profiles is the picker's name for the same full
+            # list (signed-in and signed-out profiles); older rows'
+            # browser/profile/expires fields are all still present.
+            return self._login_profiles_list(params), []
+        if method == "login_profile_import":
+            return self._login_profile_import(params), []
+        if method == "login_profile_open":
+            return self._login_profile_open(params), []
+        if method in ("login_profile_open_cancel", "login_profile_cancel"):
+            return self._login_profile_cancel(params), []
         if method == "connect":
             self._maybe_auto_sync()
         # One microphone: stop goes to whoever owns the audio session.
@@ -3259,6 +3550,14 @@ class Supervisor:
                 f"(known: {', '.join(sorted(known)) or 'none'})")
         return account_id
 
+    def _orch_accounts(self, board):
+        rows = self.account_rows()
+        for row in rows:
+            row["alias"] = board.ensure_account_alias(
+                row["id"], row.get("label"))
+            row["tag"] = "@" + row["alias"]
+        return rows
+
     def _orchestrate_activity(self, board, accounts, rows=None, limit=30):
         labels = self._account_labels(accounts)
         if rows is None:
@@ -3290,8 +3589,9 @@ class Supervisor:
             obj = json.loads(body)
         except ValueError:
             return False
-        return isinstance(obj, dict) and set(obj) == {"actions"} \
-            and isinstance(obj["actions"], list)
+        return isinstance(obj, dict) \
+            and set(obj) <= {"goal_id", "summary", "actions"} \
+            and isinstance(obj.get("actions"), list)
 
     @staticmethod
     def _unwrap_chat_text(text):
@@ -3347,9 +3647,16 @@ class Supervisor:
 
     def _orchestrate_chat(self, params):
         board = self._orchestrator_board()
-        accounts = self.account_rows()
+        accounts = self._orch_accounts(board)
+        if params.get("goal_id"):
+            try:
+                board.select_goal(params["goal_id"])
+            except BoardError as e:
+                raise BadRequest(str(e)) from None
         account_id = board.orchestrator_account
-        session_id = board.orchestrator_session_id
+        selected = board.selected_goal()
+        session_id = (selected or {}).get("orchestrator_session_id") \
+            or board.orchestrator_session_id
         chat = {"account_id": account_id, "session_id": session_id,
                 "messages": [],
                 "activity": self._orchestrate_activity(board, accounts),
@@ -3370,6 +3677,14 @@ class Supervisor:
         raw = opened.get("messages") if isinstance(opened, dict) else []
         chat["messages"], chat["proposal"] = self._chat_transcript(
             board, raw)
+        if chat["proposal"]:
+            try:
+                chat["proposal"] = {**chat["proposal"],
+                                    **board.annotate_proposal(
+                                        chat["proposal"])}
+            except Exception:
+                pass
+        chat["goal_id"] = (selected or {}).get("id")
         return {"board": board.public(), "accounts": accounts,
                 "chat": chat}
 
@@ -3393,10 +3708,21 @@ class Supervisor:
             raise BadRequest(
                 "no orchestrator account configured; choose one first")
         self._require_account(account_id)
-        session_id = board.orchestrator_session_id
-        if not session_id:
-            session_id = self._new_session(account_id, "Orchestrator")
-            board.set_orchestrator(account_id, session_id)
+        accounts = self._orch_accounts(board)
+        context = board.build_chat_context(text, accounts=accounts)
+        goal_id = context.get("goal_id")
+        if goal_id:
+            board.select_goal(goal_id)
+            info = board.ensure_orchestrator_session(
+                goal_id,
+                create_fn=lambda acct, goal: self._new_session(
+                    acct, f"Orchestrator @{goal.get('alias') or ''}".strip()))
+            session_id = info["session_id"]
+        else:
+            session_id = board.orchestrator_session_id
+            if not session_id:
+                session_id = self._new_session(account_id, "Orchestrator")
+                board.set_orchestrator(account_id, session_id)
         # Open first: send goes to the account's tracked chat, so pin it
         # to the orchestrator session before sending.
         opened = self.dispatch("open", {
@@ -3405,22 +3731,29 @@ class Supervisor:
         raw = opened.get("messages") if isinstance(opened, dict) else []
         baseline = max([m.get("seq") or 0 for m in raw or []
                         if isinstance(m, dict)] or [0])
-        context = {**board.snapshot([]),
-                   "accounts": [{"id": row["id"],
-                                 "label": row.get("label") or row["id"]}
-                                for row in self.account_rows()]}
         wrapper = (
-            "[Board context — pursuing goals and open tasks only]\n"
+            "[Board context — only the tagged/selected goal's packet; "
+            "other goals are one-line counts. @alias tags name accounts, "
+            "goals, tasks and Needs-You items (@n1).]\n"
             + json.dumps(context, ensure_ascii=False,
                          separators=(",", ":"))
             + "\n[User]\n" + text
             + "\n[Reply conversationally as the orchestrator. If the user "
-              "asks to create a goal, propose it and end with exactly one "
-              "fenced block: ```orchestrator-proposal "
+              "asks to create a goal: if the ask is short or vague and "
+              "not marked --fast, do NOT propose tasks yet; propose a "
+              "drafting goal with at most 4 structured questions "
+              "(2-4 options each plus a recommendation) and a spec "
+              "(objective, scope_in, scope_out, acceptance_criteria, "
+              "constraints, assumptions with source user|ai_proposed, "
+              "open_questions). If detailed or --fast, propose the spec "
+              "for one-Enter approval. End with exactly one fenced "
+              "block: ```orchestrator-proposal "
               "{\"goal\":{\"title\":...,\"objective\":...,"
-              "\"done_criteria\":...},\"tasks\":[{\"account_id\":...,"
+              "\"done_criteria\":...,\"spec\":{...},"
+              "\"questions\":[...]},\"tasks\":[{\"account_id\":...,"
               "\"title\":...,\"initial_message\":...}]} ``` using only "
-              "account ids from the snapshot/accounts list; do not claim "
+              "account ids from the snapshot/accounts list; a tagged "
+              "@account worker must be the task account; do not claim "
               "it is created — the user confirms in the UI.]")
         self.dispatch("send", {"account_id": account_id,
                                "session_id": session_id, "text": wrapper})
@@ -3428,7 +3761,7 @@ class Supervisor:
                     session_id=session_id)
         return {"ok": True, "baseline": baseline,
                 "session_id": session_id, "account_id": account_id,
-                "board": board.public()}
+                "goal_id": goal_id, "board": board.public()}
 
     def _detail_sessions(self, account_id):
         try:
@@ -3471,7 +3804,7 @@ class Supervisor:
         if not isinstance(ident, str) or not ident.strip():
             raise BadRequest("'id' must be a non-empty string")
         board = self._orchestrator_board()
-        accounts = self.account_rows()
+        accounts = self._orch_accounts(board)
         detail = {"kind": kind, "tasks": [], "audit": [],
                   "latest_reply": None, "sessions": []}
         rows = board.recent_audit(limit=1000)
@@ -3622,11 +3955,38 @@ class Supervisor:
                     raise BadRequest("proposal hash does not match")
                 for spec in proposal["tasks"]:
                     self._require_account(spec["account_id"])
+                annotated = board.annotate_proposal(proposal)
+                warnings.extend(
+                    w.get("message") for w in annotated.get("warnings") or []
+                    if isinstance(w, dict) and w.get("message"))
+                goal_spec = proposal["goal"].get("spec")
+                questions = proposal["goal"].get("questions")
+                if questions:
+                    goal = board.create_goal_from_ask(
+                        proposal["goal"]["objective"],
+                        title=proposal["goal"]["title"],
+                        spec=goal_spec, questions=questions,
+                        orchestrator_account=board.orchestrator_account)
+                    if proposal["tasks"]:
+                        for row in board.data["goals"]:
+                            if row["id"] == goal["id"]:
+                                row["planned_tasks"] = proposal["tasks"]
+                        board.save()
+                    board.audit("proposal_confirmed", hash=digest,
+                                goal_id=goal["id"], drafting=True)
+                    extra["goal_id"] = goal["id"]
+                    extra["drafting"] = True
+                    result = {"ok": True, "board": board.public(), **extra}
+                    if warnings:
+                        result["warnings"] = warnings
+                    return result
                 goal = board.add_goal(
                     proposal["goal"]["title"],
                     proposal["goal"]["objective"],
                     done_criteria=proposal["goal"]["done_criteria"],
                     orchestrator_account=board.orchestrator_account)
+                if goal_spec:
+                    board.set_goal_spec(goal["id"], goal_spec)
                 for spec in proposal["tasks"]:
                     session_id = self._new_session(spec["account_id"],
                                                    spec["title"])
@@ -3673,6 +4033,84 @@ class Supervisor:
                     done_criteria=criteria or "",
                     orchestrator_account=board.orchestrator_account)
                 extra["goal_id"] = goal["id"]
+            elif action == "select_goal":
+                board.select_goal(need("goal_id"))
+            elif action == "set_alias":
+                kind = need("kind")
+                ident = params.get(f"{kind}_id") or params.get("id")
+                if not isinstance(ident, str) or not ident.strip():
+                    raise BadRequest(f"'{kind}_id' must be a non-empty string")
+                extra.update(board.set_alias(kind, ident, need("alias")))
+            elif action == "reply_inbox":
+                code = params.get("code") or params.get("inbox_id")
+                if not isinstance(code, str) or not code.strip():
+                    raise BadRequest("'code' must be a non-empty string")
+                decision = params.get("decision")
+                resolved = board.resolve_needs_you(
+                    code.strip(), reply=opt("text"), decision=decision)
+                route = resolved.get("route") or {}
+                extra["code"] = resolved.get("code")
+                extra["route"] = route
+                if route.get("type") == "worker_message" and not self.demo:
+                    self.dispatch("open", {
+                        "account_id": route["account_id"],
+                        "session_id": route["session_id"],
+                        "title": "Orchestrator reply", "limit": 20})
+                    self.dispatch("send", {
+                        "account_id": route["account_id"],
+                        "session_id": route["session_id"],
+                        "text": route["text"]})
+                elif route.get("type") == "approval_decision":
+                    self.dispatch("approval_decide", {
+                        "account_id": route["account_id"],
+                        "approval_id": route["approval_id"],
+                        "decision": route["decision"]})
+            elif action == "answer_questions":
+                goal_id = params.get("goal_id") or (
+                    board.selected_goal() or {}).get("id")
+                if not goal_id:
+                    raise BadRequest("'goal_id' is required")
+                answers = params.get("answers")
+                if not isinstance(answers, list) or not answers:
+                    raise BadRequest("'answers' must be a non-empty list")
+                board.answer_questions(goal_id, answers)
+                extra["goal_id"] = goal_id
+            elif action == "approve_spec":
+                goal_id = params.get("goal_id") or (
+                    board.selected_goal() or {}).get("id")
+                if not goal_id:
+                    raise BadRequest("'goal_id' is required")
+                if params.get("spec") is not None:
+                    board.set_goal_spec(goal_id, params["spec"])
+                tasks = params.get("tasks")
+                if tasks is None:
+                    goal = board.get_goal(goal_id)
+                    tasks = goal.get("planned_tasks") or []
+                result_spec = board.approve_goal_spec(goal_id, tasks=tasks)
+                for planned in result_spec.get("planned_tasks") or []:
+                    self._require_account(planned["account_id"])
+                    session_id = self._new_session(
+                        planned["account_id"], planned["title"])
+                    task = board.add_task(
+                        goal_id, planned["account_id"], session_id,
+                        planned["title"],
+                        criteria=planned.get("criteria"))
+                    if planned.get("initial_message"):
+                        brief = board.format_task_brief(
+                            task["id"], planned["initial_message"])
+                        self._send_initial(board, task, brief, warnings)
+                    warnings.extend(
+                        w.get("message") for w in planned.get("warnings") or []
+                        if w.get("message"))
+                extra["goal_id"] = goal_id
+            elif action == "cancel_spec":
+                goal_id = params.get("goal_id") or (
+                    board.selected_goal() or {}).get("id")
+                if not goal_id:
+                    raise BadRequest("'goal_id' is required")
+                board.set_goal_status(goal_id, "unmet",
+                                      reason="spec cancelled by user")
+                extra["goal_id"] = goal_id
             else:
                 raise BadRequest(f"unknown orchestrate action '{action}'")
         except BoardError as e:
@@ -3755,6 +4193,18 @@ class Supervisor:
                 if not isinstance(summary.get(key), list):
                     summary[key] = []
             if not dry_run:
+                # Remember which profile each account came from so the
+                # login picker can match it without decrypting again.
+                for row in summary["imported"] + summary["updated"]:
+                    if isinstance(row, dict) and row.get("id") \
+                            and row.get("browser") and row.get("profile"):
+                        try:
+                            account_store.update_account(
+                                cli.CONFIG_DIR, row["id"],
+                                login_browser=row["browser"],
+                                login_profile=row["profile"])
+                        except Exception:
+                            pass
                 with self._lock:
                     for row in summary["imported"]:
                         row_id = row.get("id") if isinstance(row, dict) else None
@@ -3785,6 +4235,485 @@ class Supervisor:
         except BaseException as e:
             log_exception("accounts_updated emit failed", e)
         return result
+
+    # -- login picker ------------------------------------------------------
+    # login_profiles_list: every browser profile (signed in or not) with
+    # its account match; login_profile_import: import/refresh the chosen
+    # signed-in profile, deduped by vm; login_profile_open: open a
+    # signed-out profile at muse.ai, poll for the sign-in (timeout
+    # configurable, cancellable), then import it and emit
+    # accounts_updated. Cookie values never enter any payload.
+
+    @staticmethod
+    def _profile_ref(params):
+        """(browser, profile) from {browser, profile} or {id|profile_id}."""
+        browser = params.get("browser")
+        profile = params.get("profile") or params.get("profile_dir")
+        ident = params.get("profile_id") or params.get("id")
+        if ident is not None:
+            if not isinstance(ident, str) or ":" not in ident:
+                raise BadRequest("'profile_id' must look like "
+                                 "'chrome:Profile 1'")
+            browser, profile = ident.split(":", 1)
+        if not isinstance(browser, str) or not browser:
+            raise BadRequest("'browser' must be a non-empty string "
+                             "(or pass 'profile_id')")
+        if not isinstance(profile, str) or not profile:
+            raise BadRequest("'profile' must be a non-empty string "
+                             "(or pass 'profile_id')")
+        return browser, profile
+
+    @staticmethod
+    def _bool_param(params, key, default):
+        value = params.get(key, default)
+        if not isinstance(value, bool):
+            raise BadRequest(f"'{key}' must be a boolean")
+        return value
+
+    @staticmethod
+    def _seconds_param(params, key, default, low, high):
+        value = params.get(key, default)
+        if isinstance(value, bool) or not isinstance(value, (int, float)) \
+                or not low <= value <= high:
+            raise BadRequest(f"'{key}' must be a number from {low} to {high}")
+        return float(value)
+
+    def _demo_login_profiles(self):
+        if self._demo_profiles is None:
+            from .demo import DemoLoginProfiles
+            self._demo_profiles = DemoLoginProfiles()
+        return self._demo_profiles
+
+    def _known_accounts_by_vm(self, probe_missing=False):
+        """{vm_id: account} for the registry, optionally probing logins
+        whose vm was never recorded (the legacy default) so they match
+        instead of registering a duplicate — same rule as sync-chrome."""
+        accounts, _active = account_store.list_accounts(cli.CONFIG_DIR)
+        known = {a["vm_id"]: a for a in accounts if a.get("vm_id")}
+        if probe_missing:
+            for acct in accounts:
+                if acct.get("vm_id"):
+                    continue
+                # The picker rescans every few seconds; a login that
+                # would not probe must not be re-probed on every rescan.
+                if time.monotonic() - self._known_probe_at.get(
+                        acct["id"], 0) < 300:
+                    continue
+                cookies_file = self._account_cookies_file(acct)
+                if not os.path.isfile(cookies_file):
+                    continue
+                self._known_probe_at[acct["id"]] = time.monotonic()
+                vm_id = cli._probe_vm_id(cookies_file)
+                if vm_id and vm_id not in known:
+                    known[vm_id] = acct
+                    account_store.mark_checked(
+                        cli.CONFIG_DIR, acct["id"], status="signed_in",
+                        vm_id=vm_id)
+        return accounts, known
+
+    @staticmethod
+    def _account_cookies_file(acct):
+        cookies_file = account_store.account_paths(
+            cli.CONFIG_DIR, acct)["cookies_file"]
+        if acct["id"] == "default" and cli.COOKIES_FILE != os.path.join(
+                cli.CONFIG_DIR, "cookies.txt"):
+            cookies_file = cli.COOKIES_FILE
+        return cookies_file
+
+    def _login_profiles_list(self, params):
+        probe = self._bool_param(params, "probe", True)
+        if self.demo:
+            rows = self._demo_login_profiles().list()
+        else:
+            rows = browsers.all_browser_profiles()
+            accounts, known = self._known_accounts_by_vm(
+                probe_missing=probe)
+            by_source = {(a.get("login_browser"), a.get("login_profile")): a
+                         for a in accounts
+                         if a.get("login_browser") and a.get("login_profile")}
+            for row in rows:
+                row.update({"vm_id": None, "account_id": None,
+                            "account_label": None, "imported": False,
+                            "waiting": (row["browser"], row["profile"])
+                            in self._login_waits})
+                acct = by_source.get((row["browser"], row["profile"]))
+                if acct is not None:
+                    row.update({"vm_id": acct.get("vm_id"),
+                                "account_id": acct["id"],
+                                "account_label": acct["label"],
+                                "imported": True})
+                    continue
+                if not probe or row["login_state"] != "signed_in" \
+                        or not row["readable"]:
+                    continue
+                # Match by vm: decrypt this profile's login and ask
+                # muse.ai whose it is. A failure is per-profile data,
+                # never a failed list, and values stay in memory. The
+                # picker rescans every few seconds while waiting, so
+                # probe results are cached per login expiry instead of
+                # decrypting + probing on every rescan.
+                cache_key = (row["browser"], row["profile"], row["expires"])
+                cached = self._profile_probe_cache.get(cache_key)
+                if cached is not None and time.monotonic() - cached[0] < 300:
+                    _at, vm_id, name, probe_error = cached
+                    if probe_error:
+                        row["probe_error"] = probe_error
+                        continue
+                else:
+                    try:
+                        jar, _source = browsers.read_profile_login(
+                            row["browser"], row["profile"])
+                        info = cli.fetch_session_info(cli._jar_header(jar))
+                    except Exception as e:
+                        self._profile_probe_cache[cache_key] = (
+                            time.monotonic(), None, None, str(e))
+                        row["probe_error"] = str(e)
+                        continue
+                    vm_id = info.get("vm_id") if isinstance(info, dict) else None
+                    name, _email = cli._session_identity(info)
+                    self._profile_probe_cache[cache_key] = (
+                        time.monotonic(), vm_id, name, None)
+                row["vm_id"] = vm_id
+                row["identity_name"] = name
+                acct = known.get(vm_id)
+                if acct is not None:
+                    row.update({"account_id": acct["id"],
+                                "account_label": acct["label"],
+                                "imported": True})
+        return {"profiles": rows, "accounts": self.account_rows(),
+                "active_account_id": self.active_id}
+
+    def _import_login_jar(self, browser, profile, jar, profile_row=None):
+        """Register/refresh the account this jar belongs to (vm dedupe).
+
+        Caller holds _sync_lock. Emits accounts_updated + login_profile
+        and returns the result payload. Raises BadRequest with a clear
+        reason when the login cannot be verified.
+        """
+        try:
+            info = cli.fetch_session_info(cli._jar_header(jar))
+        except Exception as e:
+            raise BadRequest(
+                f"could not verify the muse.ai login in {browser} "
+                f"profile '{profile}': {e}") from None
+        vm_id = info.get("vm_id") if isinstance(info, dict) else None
+        if not vm_id:
+            raise BadRequest(
+                f"muse.ai did not return a vm_id for {browser} profile "
+                f"'{profile}'; the login may have expired — sign in "
+                "there again and retry")
+        name, email = cli._session_identity(info)
+        _accounts, known = self._known_accounts_by_vm(probe_missing=True)
+        acct = known.get(vm_id)
+        created = acct is None
+        if created:
+            label = name or email or (
+                f"{browsers.BROWSER_LABELS.get(browser, browser.title())} "
+                f"{(profile_row or {}).get('profile_name') or profile}")
+            acct = account_store.add_account(cli.CONFIG_DIR, label)
+        try:
+            paths = account_store.account_paths(cli.CONFIG_DIR, acct)
+            account_store.write_cookie_jar(
+                self._account_cookies_file(acct), jar)
+            usage_store.clear_usage_cache(acct["id"])
+            cli._drop_tokens(paths["tokens_file"])
+            account_store.mark_checked(
+                cli.CONFIG_DIR, acct["id"], status="signed_in",
+                vm_id=vm_id, identity_name=name)
+            account_store.update_account(
+                cli.CONFIG_DIR, acct["id"], login_browser=browser,
+                login_profile=profile)
+        except BaseException:
+            if created:
+                try:
+                    account_store.remove_account(
+                        cli.CONFIG_DIR, acct["id"], purge=True)
+                except Exception:
+                    pass
+            raise
+        acct, _ = account_store.get_account(cli.CONFIG_DIR, acct["id"])
+        with self._lock:
+            runtime = self.runtimes.get(acct["id"])
+            if runtime is None:
+                try:
+                    self._spawn_runtime(acct)
+                except BaseException as e:
+                    log_exception(
+                        f"spawning imported account {acct['id']} failed", e)
+            else:
+                runtime.enqueue("account_refresh", {})
+        action = "imported" if created else "updated"
+        summary = {"imported": [], "updated": [], "skipped": []}
+        summary[action].append(
+            {"browser": browser, "profile": profile, "vm_id": vm_id,
+             "identity_name": name, "id": acct["id"], "label": acct["label"]})
+        profile_out = {**(profile_row or {}), "browser": browser,
+                       "profile": profile, "login_state": "signed_in",
+                       "signed_in": True, "has_login": True,
+                       "vm_id": vm_id, "account_id": acct["id"],
+                       "account_label": acct["label"], "imported": True,
+                       "waiting": False}
+        result = {"ok": True, "action": action, "profile": profile_out,
+                  "account": next(
+                      (r for r in self.account_rows()
+                       if r["id"] == acct["id"]), None),
+                  "accounts": self.account_rows(),
+                  "active_account_id": self.active_id,
+                  "summary": summary, **summary}
+        self._emit_login_result(result)
+        return result
+
+    def _emit_login_result(self, result):
+        try:
+            self.emit("accounts_updated", result)
+            self.emit("login_profile", {
+                "state": result.get("action") or "imported",
+                "profile": result.get("profile"),
+                "account": result.get("account"),
+                "accounts": result.get("accounts"),
+                "active_account_id": result.get("active_account_id")})
+        except BaseException as e:
+            log_exception("accounts_updated emit failed", e)
+
+    def _demo_import_result(self, row, action):
+        # A guest profile imports as a new demo account runtime so the
+        # accounts list and the profile row agree.
+        if row["account_id"] is None:
+            from .demo import DemoBackend
+            account_id = account_store.slugify(row["account_label"]
+                                               or row["profile_name"])
+            with self._lock:
+                if account_id not in self.runtimes:
+                    backend = DemoBackend(
+                        self._tagged(account_id), account_id=account_id,
+                        account_label=row["account_label"]
+                        or row["profile_name"], variant="personal")
+                    tagged = self._tagged(account_id)
+                    backend.emit = tagged
+                    backend.tracker.emit = tagged
+                    backend.background = True
+                    runtime = _Runtime(backend)
+                    self.runtimes[account_id] = runtime
+                    runtime.start()
+            row = {**row, "account_id": account_id}
+            stored = self._demo_login_profiles().find(
+                row["browser"], row["profile"])
+            if stored is not None:
+                stored["account_id"] = account_id
+        summary = {"imported": [], "updated": [], "skipped": []}
+        summary[action].append(
+            {"browser": row["browser"], "profile": row["profile"],
+             "vm_id": row["vm_id"], "id": row["account_id"],
+             "label": row["account_label"]})
+        result = {"ok": True, "action": action, "profile": row,
+                  "account": next(
+                      (r for r in self.account_rows()
+                       if r["id"] == row["account_id"]), None),
+                  "accounts": self.account_rows(),
+                  "active_account_id": self.active_id,
+                  "summary": summary, **summary}
+        self._emit_login_result(result)
+        return result
+
+    def _login_profile_import(self, params):
+        browser, profile = self._profile_ref(params)
+        if self.demo:
+            row, action = self._demo_login_profiles().import_profile(
+                browser, profile)
+            return self._demo_import_result(row, action)
+        with self._sync_lock:
+            try:
+                row = browsers.find_browser_profile(browser, profile)
+                if not row["readable"]:
+                    raise BadRequest(row["error"])
+                if row["login_state"] != "signed_in":
+                    raise BadRequest(
+                        f"{row['browser_label']} profile "
+                        f"'{row['profile_name']}' has no muse.ai login "
+                        "yet; open it with login_profile_open and sign "
+                        "in first")
+                jar, _source = browsers.read_profile_login(browser, profile)
+            except browsers.BrowserCookieError as e:
+                raise BadRequest(str(e)) from None
+            return self._import_login_jar(browser, profile, jar, row)
+
+    def _login_profile_open(self, params):
+        browser, profile = self._profile_ref(params)
+        timeout = self._seconds_param(params, "timeout_s", 600, 1, 3600)
+        poll = self._seconds_param(params, "poll_s", 2, 0.2, 30)
+        wait = self._bool_param(params, "wait", False)
+        force_open = self._bool_param(params, "force_open", False)
+        key = (browser, profile)
+        if self.demo:
+            return self._demo_login_profile_open(
+                browser, profile, timeout, wait, force_open)
+        try:
+            row = browsers.find_browser_profile(browser, profile)
+        except browsers.BrowserCookieError as e:
+            raise BadRequest(str(e)) from None
+        if not row["readable"]:
+            raise BadRequest(row["error"])
+        if row["login_state"] == "signed_in" and not force_open:
+            # Nothing to sign in to: import/refresh it directly.
+            result = self._login_profile_import(params)
+            return {**result, "opened": False, "waiting": False}
+        with self._login_lock:
+            existing = self._login_waits.get(key)
+            if existing is not None:
+                return {"ok": True, "opened": True, "waiting": True,
+                        "wait_id": existing["wait_id"], "profile": row,
+                        "timeout_s": existing["timeout_s"],
+                        "accounts": self.account_rows(),
+                        "active_account_id": self.active_id}
+            cancel = threading.Event()
+            wait_id = f"{browser}:{profile}"
+            self._login_waits[key] = {"wait_id": wait_id, "cancel": cancel,
+                                      "timeout_s": timeout,
+                                      "started_at_ms": _now_ms()}
+        baseline = None
+        if row["login_state"] == "signed_in":
+            # force_open on a signed-in profile: only a *changed* login
+            # (switching accounts in that window) gets imported.
+            try:
+                jar, _source = browsers.read_profile_login(browser, profile)
+                baseline = browsers._sess_fingerprint(jar)
+            except browsers.BrowserCookieError:
+                baseline = None
+        try:
+            opened = browsers.open_browser_profile(browser, profile)
+        except browsers.BrowserCookieError as e:
+            with self._login_lock:
+                self._login_waits.pop(key, None)
+            raise BadRequest(str(e)) from None
+        self.emit("login_profile", {"state": "waiting", "profile": row,
+                                    "wait_id": wait_id,
+                                    "timeout_s": timeout})
+        if wait:
+            return self._wait_and_import(browser, profile, row, timeout,
+                                         poll, cancel, baseline, opened)
+        thread = threading.Thread(
+            target=self._wait_and_import,
+            args=(browser, profile, row, timeout, poll, cancel, baseline,
+                  opened),
+            kwargs={"background": True}, daemon=True,
+            name=f"muse-login-{browser}-{profile}")
+        thread.start()
+        return {"ok": True, "opened": True, "waiting": True,
+                "wait_id": wait_id, "profile": row, "timeout_s": timeout,
+                "poll_s": poll, "url": opened["url"],
+                "accounts": self.account_rows(),
+                "active_account_id": self.active_id}
+
+    def _wait_and_import(self, browser, profile, row, timeout, poll,
+                         cancel, baseline, opened, background=False):
+        key = (browser, profile)
+        try:
+            jar, _source = browsers.wait_for_profile_login(
+                browser, profile, timeout=timeout, poll=poll,
+                cancel=cancel, baseline_fingerprint=baseline)
+            with self._sync_lock:
+                result = self._import_login_jar(browser, profile, jar, row)
+            return {**result, "opened": True, "waiting": False,
+                    "url": opened["url"]}
+        except browsers.LoginWaitCancelled as e:
+            self.emit("login_profile", {"state": "cancelled",
+                                        "profile": row, "error": str(e)})
+            if background:
+                return None
+            raise BadRequest(str(e)) from None
+        except browsers.BrowserCookieError as e:
+            state = "timeout" if "timed out" in str(e) else "error"
+            self.emit("login_profile", {"state": state, "profile": row,
+                                        "error": str(e)})
+            self.emit("log", {"level": "error", "text": str(e)})
+            if background:
+                return None
+            raise BadRequest(str(e)) from None
+        except BadRequest as e:
+            self.emit("login_profile", {"state": "error", "profile": row,
+                                        "error": str(e)})
+            if background:
+                self.emit("log", {"level": "error", "text": str(e)})
+                return None
+            raise
+        finally:
+            with self._login_lock:
+                current = self._login_waits.get(key)
+                if current is not None and current["cancel"] is cancel:
+                    self._login_waits.pop(key, None)
+
+    def _demo_login_profile_open(self, browser, profile, timeout, wait,
+                                 force_open):
+        demo = self._demo_login_profiles()
+        row = demo.find(browser, profile)
+        if row is None:
+            raise BadRequest(f"no {browser} profile named '{profile}' "
+                             "(demo); rescan the profile list")
+        if not row["readable"]:
+            raise BadRequest(row["error"])
+        if row["login_state"] == "signed_in" and not force_open:
+            result = self._login_profile_import(
+                {"browser": browser, "profile": profile})
+            return {**result, "opened": False, "waiting": False}
+        row = demo.open_profile(browser, profile)
+        self.emit("login_profile", {"state": "waiting", "profile": row,
+                                    "wait_id": row["id"],
+                                    "timeout_s": timeout})
+        if wait:
+            done, action = demo.complete_open(browser, profile)
+            result = self._demo_import_result(done, action)
+            return {**result, "opened": True, "waiting": False}
+        def finish():
+            # The simulated sign-in lands shortly after the window
+            # "opens", unless cancelled first.
+            if threading.Event().wait(0.3):
+                return
+            done, action = demo.complete_open(browser, profile)
+            if done is not None:
+                self._demo_import_result(done, action)
+        threading.Thread(target=finish, daemon=True,
+                         name="muse-demo-login").start()
+        return {"ok": True, "opened": True, "waiting": True,
+                "wait_id": row["id"], "profile": row,
+                "timeout_s": timeout,
+                "accounts": self.account_rows(),
+                "active_account_id": self.active_id}
+
+    def _login_profile_cancel(self, params):
+        browser = profile = None
+        if params.get("browser") or params.get("profile") \
+                or params.get("profile_id") or params.get("id"):
+            browser, profile = self._profile_ref(params)
+        cancelled = []
+        if self.demo:
+            rows = self._demo_login_profiles().list()
+            for row in rows:
+                if browser and (row["browser"], row["profile"]) != (
+                        browser, profile):
+                    continue
+                if self._demo_login_profiles().cancel_open(
+                        row["browser"], row["profile"]):
+                    cancelled.append(row["id"])
+                    self.emit("login_profile",
+                              {"state": "cancelled", "profile": row})
+        else:
+            with self._login_lock:
+                keys = [(browser, profile)] if browser else list(
+                    self._login_waits)
+                for key in keys:
+                    entry = self._login_waits.get(key)
+                    if entry is not None:
+                        entry["cancel"].set()
+                        cancelled.append(entry["wait_id"])
+        with self._login_lock:
+            waiting = [entry["wait_id"]
+                       for entry in self._login_waits.values()
+                       if entry["wait_id"] not in cancelled]
+        return {"ok": True, "cancelled": bool(cancelled),
+                "cancelled_waits": cancelled, "waiting": waiting,
+                "profiles": self._login_profiles_list(
+                    {"probe": False})["profiles"]}
+
 
     def _remove_account(self, params):
         account_id = params.get("account_id")
@@ -3867,9 +4796,7 @@ class Supervisor:
                         cli.CONFIG_DIR, account_id, policy)
                 except account_store.AccountError as e:
                     raise BadRequest(str(e)) from None
-            runtime.backend.auto_approve = policy
-            if runtime.backend.cfg is not None:
-                runtime.backend.cfg["auto_approve"] = policy
+            runtime.backend.set_auto_approve(policy)
             # Apply to cards already waiting, on the account's own queue.
             runtime.enqueue("approvals", {})
             return {"accounts": self.account_rows(),
@@ -3887,6 +4814,9 @@ class Supervisor:
         pass  # each runtime thread ticks its own backend
 
     def close(self):
+        with self._login_lock:
+            for entry in self._login_waits.values():
+                entry["cancel"].set()
         with self._lock:
             runtimes = list(self.runtimes.values())
         threads = [threading.Thread(target=r.close, daemon=True)

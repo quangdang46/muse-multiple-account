@@ -528,20 +528,59 @@ class World:
         return {"sessions": copy.deepcopy(self.sessions)}
 
     def api_egress_approvals(self, pp, b):
+        # Work carries one card of each auto-approve flavour so the demo
+        # shows the policy working: safe approves the read-only shell
+        # card, all also approves the file-edit and browser cards, and
+        # the post/money/allow-always-only cards always stay manual
+        # (with their blocked reason on the row).
         pending = []
-        if self.variant == "work" and "demo-approval-work" not in self.approvals_decided:
+        if self.variant == "work":
+            now = int(self.wall() * 1000)
+            cards = [
+                ("demo-approval-work", "Allow {assistant} to post to GitHub?",
+                 "Post the sprint summary to GitHub",
+                 "Muse Work wants to post the sprint summary.",
+                 ["allow_once", "deny"], []),
+                ("demo-approval-shell", "Allow {assistant} to run a command?",
+                 "Run a shell command: ls -la",
+                 "Muse Work wants to list the project files.",
+                 ["allow_once", "deny"],
+                 [{"label": "Command", "value": "ls -la"}]),
+                ("demo-approval-file", "Allow {assistant} to edit a file?",
+                 "Edit src/app.py: remove the unused import",
+                 "Muse Work wants to tidy src/app.py.",
+                 ["allow_once", "deny"],
+                 [{"label": "File", "value": "src/app.py"}]),
+                ("demo-approval-browser",
+                 "Allow {assistant} to use the browser?",
+                 "Browse example.com/order/123 and click Continue",
+                 "Muse Work wants to check the order page.",
+                 ["allow_once", "deny"],
+                 [{"label": "Site", "value": "example.com"}]),
+                ("demo-approval-money", "Allow {assistant} to pay?",
+                 "Purchase a subscription",
+                 "Muse Work wants to buy the Pro plan.",
+                 ["allow_once", "deny"], []),
+                ("demo-approval-always",
+                 "Allow {assistant} to read your calendar?",
+                 "Read your calendar",
+                 "Muse Work wants to see today's events.",
+                 ["allow_always", "deny"], []),
+            ]
             pending = [{
-                "approval_id": "demo-approval-work", "status": "pending",
-                "requested_at_ms": int(self.wall() * 1000),
-                "request_expires_at_ms": int(self.wall() * 1000) + 30 * MINUTE,
+                "approval_id": aid, "status": "pending",
+                "requested_at_ms": now,
+                "request_expires_at_ms": now + 30 * MINUTE,
                 "message_revision": 1,
                 "display": {
-                    "permission_question": {"text": "Allow {assistant} to post to GitHub?"},
-                    "action_description": "Post the sprint summary to GitHub",
-                    "short_explanation": "Muse Work wants to post the sprint summary.",
+                    "permission_question": {"text": question},
+                    "action_description": action,
+                    "short_explanation": summary,
+                    "detail_rows": details,
                 },
-                "decision_options": ["allow_once", "deny"],
-            }]
+                "decision_options": options,
+            } for aid, question, action, summary, options, details in cards
+                if aid not in self.approvals_decided]
         return {"pending_approvals": pending, "recent_approvals": []}
 
     def api_egress_approval_decide(self, pp, b):
@@ -893,7 +932,13 @@ class DemoBackend(Backend):
         self._state = dict(st)
 
     def m_login_profiles(self, p):
-        return {"profiles": []}
+        # Legacy picker rows: signed-in fake profiles only. The
+        # supervisor serves the full list (login_profiles_list) from
+        # its DemoLoginProfiles state.
+        return {"profiles": [
+            {"browser": r["browser"], "profile": r["profile"],
+             "expires": r["expires"]}
+            for r in DEMO_LOGIN_PROFILES if r["login_state"] == "signed_in"]}
 
     def m_account_usage(self, p):
         from datetime import datetime, timezone
@@ -967,6 +1012,128 @@ class DemoBackend(Backend):
         return _DemoCall()
 
 
+# Fake browser profiles for the login picker in --demo: two signed in and
+# already imported, two signed out (opening one simulates signing in and
+# importing), and one this OS cannot read back. Same row shape as
+# browsers.all_browser_profiles() plus the account match fields the
+# supervisor adds. No cookie values anywhere, as in the real picker.
+def _demo_profile(browser, label, profile, name, state, vm_id=None,
+                  account_id=None, account_label=None, readable=True,
+                  error=None):
+    signed_in = {"signed_in": True, "signed_out": False}.get(state)
+    return {"id": f"{browser}:{profile}", "browser": browser,
+            "browser_label": label, "profile": profile,
+            "profile_dir": profile, "profile_name": name, "name": name,
+            "label": name,
+            "signed_in": signed_in, "has_login": signed_in,
+            "logged_in": signed_in,
+            "login_state": state,
+            "expires": 4102444800 if state == "signed_in" else None,
+            "readable": readable,
+            "can_import": bool(readable and state == "signed_in"),
+            "can_open": bool(readable), "error": error,
+            "vm_id": vm_id, "account_id": account_id,
+            "account_label": account_label,
+            "imported": account_id is not None, "waiting": False}
+
+
+DEMO_LOGIN_PROFILES = [
+    _demo_profile("chrome", "Chrome", "Default", "Personal", "signed_in",
+                  vm_id="demo-vm", account_id="personal",
+                  account_label="Personal"),
+    _demo_profile("chrome", "Chrome", "Profile 1", "Work", "signed_in",
+                  vm_id="demo-vm-work", account_id="work",
+                  account_label="Work"),
+    _demo_profile("firefox", "Firefox", "research.default-release",
+                  "Research", "signed_out"),
+    _demo_profile("brave", "Brave", "Profile 2", "Guest", "signed_out"),
+    _demo_profile("edge", "Edge", "Default", "Default", "unknown",
+                  readable=False,
+                  error="reading Edge profiles directly is macOS-only "
+                        "(demo); sign in with Firefox or use the "
+                        "dedicated sign-in window instead"),
+]
+# What signing in inside a signed-out demo profile turns into.
+_DEMO_PROFILE_LOGINS = {
+    ("firefox", "research.default-release"):
+        ("demo-vm-research", "research", "Research"),
+    ("brave", "Profile 2"): ("demo-vm-guest", None, "Guest"),
+}
+
+
+class DemoLoginProfiles:
+    """Mutable fake profile list; the supervisor owns one per demo run."""
+
+    def __init__(self):
+        self.rows = copy.deepcopy(DEMO_LOGIN_PROFILES)
+
+    def list(self):
+        return copy.deepcopy(self.rows)
+
+    def find(self, browser, profile):
+        for row in self.rows:
+            if row["browser"] == browser and row["profile"] == profile:
+                return row
+        return None
+
+    def import_profile(self, browser, profile):
+        """Simulated import/refresh; returns (row, action)."""
+        row = self.find(browser, profile)
+        if row is None:
+            raise BadRequest(f"no {browser} profile named '{profile}' "
+                             "(demo); rescan the profile list")
+        if not row["readable"]:
+            raise BadRequest(row["error"])
+        if row["login_state"] != "signed_in":
+            raise BadRequest(
+                f"{row['browser_label']} profile '{row['profile_name']}' "
+                "has no muse.ai login yet (demo); open it and sign in "
+                "first")
+        action = "updated" if row["account_id"] else "imported"
+        if not row["account_id"]:
+            vm_id, account_id, label = _DEMO_PROFILE_LOGINS.get(
+                (browser, profile), (f"demo-vm-{profile}", None,
+                                     row["profile_name"]))
+            row.update({"vm_id": vm_id, "account_id": account_id,
+                        "account_label": label})
+        row["imported"] = True
+        row["waiting"] = False
+        return copy.deepcopy(row), action
+
+    def open_profile(self, browser, profile):
+        """Mark a profile as waiting for its simulated sign-in."""
+        row = self.find(browser, profile)
+        if row is None:
+            raise BadRequest(f"no {browser} profile named '{profile}' "
+                             "(demo); rescan the profile list")
+        if not row["readable"]:
+            raise BadRequest(row["error"])
+        row["waiting"] = True
+        return copy.deepcopy(row)
+
+    def complete_open(self, browser, profile):
+        """The simulated sign-in lands; import it. Returns (row, action)."""
+        row = self.find(browser, profile)
+        if row is None or not row["waiting"]:
+            return None, None
+        vm_id, account_id, label = _DEMO_PROFILE_LOGINS.get(
+            (browser, profile), (f"demo-vm-{profile}", None,
+                                 row["profile_name"]))
+        row.update({"login_state": "signed_in", "signed_in": True,
+                    "has_login": True, "logged_in": True,
+                    "expires": 4102444800,
+                    "can_import": True, "vm_id": vm_id,
+                    "account_id": account_id, "account_label": label})
+        return self.import_profile(browser, profile)
+
+    def cancel_open(self, browser, profile):
+        row = self.find(browser, profile)
+        if row is None or not row["waiting"]:
+            return False
+        row["waiting"] = False
+        return True
+
+
 def demo_board():
     """In-memory orchestrator board seed for --demo, every state shown."""
     board = Board(path=None)
@@ -1013,5 +1180,20 @@ def demo_board():
         goal_id=goal["id"], task_id=idle["id"], account_id="research")
     board.add_inbox(
         "ask_user", "Should the Lisbon trip stay in Chiado, or is Alfama "
-        "acceptable if it is cheaper?", goal_id=goal["id"])
+        "acceptable if it is cheaper?", goal_id=goal["id"],
+        detail="Chiado guesthouse is EUR 40/night more but walkable to "
+               "every meeting. Alfama is cheaper and quieter, but the "
+               "last tram back is at 23:10 and the hill is steep with "
+               "luggage. Reply @n3 with your pick and the worker will "
+               "hold it immediately; no payment is taken until you "
+               "approve the separate payment card.")
+    drafting = board.create_goal_from_ask(
+        "docs site", title="Launch the docs site",
+        orchestrator_account="personal")
+    board.select_goal(board.data["goals"][0]["id"])
+    for row in board.data["goals"]:
+        if row.get("orchestrator_account") == "personal" \
+                and not row.get("orchestrator_session_id"):
+            row["orchestrator_session_id"] = "demo-orchestrator"
+    board.save()
     return board

@@ -83,10 +83,82 @@ This is the design rule everything else follows:
   the board (CLI, TUI, MCP `muse_task_update`, or a watchdog-executed
   `close_task` action), and closing requires evidence.
 
-Goal statuses: `pursuing`, `paused`, `achieved`, `unmet`,
+Goal statuses: `drafting`, `pursuing`, `paused`, `achieved`, `unmet`,
 `budget_limited`. Task statuses: `open`, `working`,
 `waiting_approval`, `blocked`, `done`, `failed` (the first four are
 "open").
+
+## Aliases and @tags
+
+Every account, goal and task gets a very short stable alias on the board,
+derived from its label/title (`Ship Q3 report` → `@sqr`, `Personal Main`
+→ `@pm`; collisions get a numeric suffix, `@sqr2`). Aliases are unique
+across accounts, goals and tasks, persist on the board (account aliases
+in the board's `account_aliases` registry), and survive label changes.
+Rename one with `Board.set_alias(kind, id, alias)` — uniqueness is
+validated in code, and `@n1`, `@n2`, … are reserved for Needs-You codes
+(below). Goal lists and chat snapshots carry `alias`/`tag` (`@sqr`), and
+anywhere a goal/task id is accepted the alias works too.
+
+Mentioning a tag filters what the orchestrator sees:
+`Board.build_snapshot(events, tags=[...])` (or `parse_tags(text)` from a
+chat message) — `@goal`/`@task` focuses that goal (a task tag also
+filters to that task), `@account` filters accounts/tasks to that worker,
+and `@n1` filters Needs-You to that item.
+
+## Context isolation per goal
+
+Goals never share context. Each goal has a durable **context packet** on
+the board: objective, spec/acceptance criteria, task states, the last 10
+decisions, evidence from closed tasks, open questions, budget/usage, and
+a compressed `summary` that every decision round rewrites (the decision
+JSON `summary` field). A snapshot for one goal's events contains only
+that goal's packet, its open tasks and events, a compact list of
+available accounts (alias, working/offline, pending approvals, and a
+contention warning if the worker already holds a pursuing task on
+another goal), and other goals as one line each — alias, status and task
+counts only, never titles, objectives or task detail.
+
+Each goal also has its own orchestrator chat session
+(`orchestrator_session_id` on the goal), so decision rounds and chat for
+one goal never land in another goal's transcript. Chat follows the
+selected goal (`Board.select_goal` / `build_chat_context(text)`), unless
+the message @tags a different goal/task/account.
+
+## Ask → goal: drafting and spec
+
+A short or vague ask does not start work immediately.
+`Board.create_goal_from_ask(prompt)` creates the goal as `drafting`
+with a spec/contract on the board — objective, scope in/out, acceptance
+criteria, constraints, assumptions (each marked `user`-confirmed vs
+`ai_proposed`), and open questions — plus a structured question set
+(at most 4 questions, 2–4 options each, free text allowed, with a
+recommendation). The watchdog never nudges a drafting goal. Answering
+(`answer_questions`) turns answers into user-confirmed assumptions;
+approving (`approve_goal_spec(goal_id, tasks=[...])`) flips the goal to
+`pursuing` and splits it into tasks — task specs with a `session_id` are
+pinned immediately, the rest come back as `planned_tasks` for the UI to
+start side chats. A drafting goal cannot be moved to `pursuing` any
+other way. `/goal --fast` (`fast=True`) skips the questions, records
+that as a `fast_mode` assumption on the spec, and pursues immediately.
+
+The approved spec lives in the goal's context packet, and every task
+carries its relevant spec slice + acceptance criteria
+(`task_brief` / `format_task_brief`) for the worker and any evaluator.
+
+## Needs-You: @n1, @n2, …
+
+Everything that needs you — an `ask_user` question, a budget stop, a
+never-list approval — lands in the board inbox with a short stable code:
+`@n1`, `@n2`, … Codes are never reused, even after resolving. The full
+text stays on the board (`get_needs_you("@n1")`); lists
+(`list_needs_you()`) carry only the code and a one-line summary.
+Replying by code routes back to the exact place it came from:
+`resolve_needs_you("@n1", reply="…")` returns a `worker_message` route
+(account + pinned session + task) or, for approvals,
+`resolve_needs_you("@n2", decision="approve"|"deny")` returns an
+`approval_decision` route. The board records the resolution; the
+bridge/UI executes the route.
 
 ## The tick loop
 
@@ -105,12 +177,14 @@ every `--interval` seconds (default 60). One tick:
 3. Enforce budgets (below). A goal that hits a limit becomes
    `budget_limited` and lands in the inbox for you.
 4. If there are no events, stop — the orchestrator is not woken and no
-   quota is spent. Otherwise build the snapshot (pursuing goals + open
-   tasks + events) and ask the orchestrator account for a decision.
-   An unparseable reply gets one repair round, then an inbox item.
-5. Execute the decision's actions through policy (below), audit every
-   executed/blocked action, and count the decision round against each
-   goal's budget.
+   quota is spent. Otherwise events are grouped by goal and each goal
+   gets its own context-isolated snapshot and decision round in its own
+   orchestrator session. Drafting goals produce no events. An
+   unparseable reply gets one repair round, then a Needs-You item.
+5. Execute each decision's actions through policy (below), audit every
+   executed/blocked action under its goal, store the decision summary
+   in the goal's context packet, and count the round against that
+   goal's budget only.
 
 `--once` runs a single tick and prints its report as JSON
 (`{paused, dry_run, events, actions_executed, actions_blocked, errors,
@@ -124,8 +198,19 @@ after every change, so rerunning resumes where it left off.
 The orchestrator replies with **only** one JSON object:
 
 ```json
-{"actions": [ … ]}
+{"goal_id": "goal-1", "summary": "compressed state of this goal",
+ "actions": [ … ]}
 ```
+
+`goal_id` is mandatory and must match the goal whose events triggered
+the round — a decision for the wrong goal is rejected before any action
+runs. `summary` is mandatory too: it replaces the goal's stored context
+summary. Actions that touch a task or account outside the decision's
+goal are blocked in code; `create_task` is the one exception, and it may
+only create inside the decision's goal (bringing a new account in is
+fine, but if that worker already holds a pursuing task on another goal
+the executed action carries a `worker_contention` warning, as does a
+goal proposal card).
 
 Allowed actions (anything else is rejected and sent back for repair):
 
@@ -141,7 +226,8 @@ Allowed actions (anything else is rejected and sent back for repair):
 Example:
 
 ```json
-{"actions": [
+{"goal_id": "goal-1", "summary": "Numbers verified; draft in progress",
+ "actions": [
   {"type": "close_task", "task_id": "task-1",
    "evidence": "Worker linked the final doc and tests pass (seq 42)"},
   {"type": "send_message", "task_id": "task-2",
@@ -164,6 +250,12 @@ are the boundary.
   board inbox, and you decide it in the app/TUI as usual. (This is the
   same never-list as per-account auto-approve; keep worker
   auto-approve at `safe` so routine read-only cards don't stall work.)
+- **Cross-goal isolation.** A decision round is bound to one goal:
+  wrong-`goal_id` decisions are rejected, and `send_message` /
+  `close_task` / `decide_approval` / `ask_user` actions touching another
+  goal's tasks or accounts are blocked and audited under the decision's
+  goal. Budgets, quota thresholds, rounds and nudges are accounted per
+  goal, never shared.
 - **Budget.** Each goal caps how far the watchdog may go:
   `max_nudges` (default 20), `max_rounds` of orchestrator decisions
   (default 50), `max_minutes` wall-clock, and `quota_percent` of the

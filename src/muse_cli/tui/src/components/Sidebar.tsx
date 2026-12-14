@@ -124,17 +124,25 @@ export function Sidebar({ width: columns = SIDEBAR_WIDTH, picker = false }: { wi
             const level = usageLevel(a.usage)
             const usageColor = level === "crit" ? theme.red : level === "warn" ? theme.yellow : theme.textMuted
             const shortcut = `^${i + 1}`
-            // The right cluster (usage, unread, ^N, ✎, ✕) and the
-            // status icon + time never shrink; the label truncates
+            // @alias rides with the label; the auto-approve policy is
+            // always visible (aa:off/safe/all) so it is never a guess.
+            // Alias beside long names; short labels stay uncluttered
+            // (the @alias still shows in chat/autocomplete/overview).
+            const tag = a.alias && a.label.length > 10 ? `@${a.alias}` : ""
+            const rowLabel = tag ? `${tag} ${a.label}` : a.label
+            const policy = a.auto_approve ?? "off"
+            const policyBadge = `aa:${policy}`
+            // The right cluster (usage, unread, policy, ^N, ✎, ✕) and
+            // the status icon + time never shrink; the label truncates
             // first on a narrow row.
             const rightWidth = (usage ? width(usage) + 1 : 0) + (badges ? width(badges) + 1 : 0)
-              + width(shortcut) + 1 + 6
+              + width(policyBadge) + 1 + width(shortcut) + 1 + 6
             const labelAvail = contentWidth - (picker ? 0 : 1) - (1 + statusWidth + 1) - rightWidth
             // Plan/reset text rides the same line only when the whole
             // label plus it fit (the wide picker); the usage badge
             // stays either way and opens the detail on click.
             const plan = on ? usageSummary(a.usage) : ""
-            const summary = plan && width(a.label) + 1 + width(plan) <= labelAvail ? plan : ""
+            const summary = plan && width(rowLabel) + 1 + width(plan) <= labelAvail ? plan : ""
             const labelWidth = Math.max(3, labelAvail - (summary ? width(summary) + 1 : 0))
             const hoveredRemove = hoverAction === `remove:${a.id}`
             const hoveredRename = hoverAction === `rename:${a.id}`
@@ -152,7 +160,7 @@ export function Sidebar({ width: columns = SIDEBAR_WIDTH, picker = false }: { wi
                 </text>
                 <text fg={on ? theme.text : theme.textMuted} attributes={on ? TextAttributes.BOLD : 0}
                   selectable={false} wrapMode="none" maxWidth={labelWidth} flexShrink={1}>
-                  {truncate(a.label, labelWidth)}
+                  {truncate(rowLabel, labelWidth)}
                 </text>
                 {summary ? (
                   <box flexShrink={0} marginLeft={1}
@@ -168,6 +176,9 @@ export function Sidebar({ width: columns = SIDEBAR_WIDTH, picker = false }: { wi
                   </box>
                 ) : null}
                 {badges ? <text fg={theme.link} attributes={TextAttributes.BOLD} selectable={false} marginRight={1} flexShrink={0}>{badges}</text> : null}
+                <text fg={policy === "off" ? theme.textFaint : policy === "safe" ? theme.green : theme.yellow}
+                  attributes={policy !== "off" ? TextAttributes.BOLD : 0}
+                  selectable={false} marginRight={1} flexShrink={0} wrapMode="none">{policyBadge}</text>
                 <text fg={theme.textFaint} selectable={false} marginRight={1} flexShrink={0}>{shortcut}</text>
                 <box flexShrink={0} backgroundColor={hoveredRename || selected ? theme.selection : undefined}
                   onMouseOver={() => setHoverAction(`rename:${a.id}`)}

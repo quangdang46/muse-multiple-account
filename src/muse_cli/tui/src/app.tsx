@@ -11,7 +11,8 @@ import { Kbd } from "./components/common"
 import { Composer, type ComposerHandle } from "./components/Composer"
 import { Header } from "./components/Header"
 import { ApprovalBar, Approvals, Confirm, CopyMode, Detail, Help, ConnectPrompt, Palette, Prompt, QuoteMode, Toasts, AccountsOverview } from "./components/Overlays"
-import { ORCH_REGIONS, Orchestrator, orchDetailEnter, orchDetailRows, orchEnter, orchHints, orchRows } from "./components/Orchestrator"
+import { LoginPicker } from "./components/LoginPicker"
+import { Orchestrator, orchDetailEnter, orchDetailRows, orchEnter, orchHints, orchRegions, orchRows } from "./components/Orchestrator"
 import { MAIL_SPLIT, PANEL_HINTS, Panel, feedDetail, feedMeta, goalDetail, ideaDetail, panelItems, runDetail, taskName } from "./components/Panels"
 import { SIDEBAR_WIDTH, Sidebar } from "./components/Sidebar"
 import { Splash } from "./components/Splash"
@@ -22,6 +23,8 @@ function StatusBar(props: { width: number; inlineSend: boolean; aligned: boolean
   // Orchestrator hints follow the focused region and selected row.
   useS((s) => s.orchRegion); useS((s) => s.orchIndex); useS((s) => s.orchestrator)
   useS((s) => s.orchDetail); useS((s) => s.orchForm); useS((s) => s.orchChat)
+  useS((s) => s.orchNeedsDetail); useS((s) => s.orchGoalsOpen)
+  useS((s) => s.orchWorkersOpen); useS((s) => s.orchShowAllGoals)
   const focus = useS((s) => s.focus)
   const view = useS((s) => s.view)
   const awaiting = useS((s) => s.awaiting)
@@ -113,6 +116,8 @@ function Overlay() {
       return <QuoteMode />
     case "approvals":
       return <Approvals />
+    case "login":
+      return <LoginPicker />
   }
 }
 
@@ -395,12 +400,26 @@ export function App() {
     }
     const rows = orchRows(s)
     const region = s.orchRegion
+    const regions = orchRegions(s)
     const cycle = (d: number) => {
-      const at = ORCH_REGIONS.indexOf(region)
-      const next = ORCH_REGIONS[(at + d + ORCH_REGIONS.length) % ORCH_REGIONS.length]!
+      const at = Math.max(0, regions.indexOf(region))
+      const next = regions[(at + d + regions.length) % regions.length]!
       // Landing on chat focuses the composer (or the account picker).
       if (next === "chat") ctl.focusOrchChat()
       else store.set({ orchRegion: next, focus: "list" })
+      return true
+    }
+    // Layout toggles, from any panel: g goals rail, f all/active goals,
+    // w workers panel (hidden by default).
+    if (name === "g") return store.set({ orchGoalsOpen: !s.orchGoalsOpen }), true
+    if (name === "f") return store.set({ orchShowAllGoals: !s.orchShowAllGoals }), true
+    if (name === "w") {
+      const open = !s.orchWorkersOpen
+      store.set({
+        orchWorkersOpen: open,
+        ...(open ? { orchRegion: "workers" as const, focus: "list" as const }
+          : region === "workers" ? { orchRegion: "goals" as const } : {}),
+      })
       return true
     }
     // No orchestrator account yet: the chat region is the account picker.
@@ -434,7 +453,7 @@ export function App() {
     if (name === "/") return ctl.focusOrchChat("/"), true
     if (name === "up" || name === "k") return set(cur - 1), true
     if (name === "down" || name === "j") return set(cur + 1), true
-    if (name === "home" || name === "g") return set(0), true
+    if (name === "home") return set(0), true
     if (name === "end") return set(list.length - 1), true
     if (name === "pageup") return set(cur - 5), true
     if (name === "pagedown") return set(cur + 5), true
@@ -448,11 +467,14 @@ export function App() {
     const row = list[cur]
     if (!row) return false
     if (name === "return" || name === "space") {
-      // Enter opens the detail view; approvals/inbox keep their action.
+      // Enter opens a detail: goal/task/worker, or the full Needs-You
+      // item with its reply box (a/d/n/r keep their quick actions).
       if (row.kind === "goal") return ctl.openOrchDetail("goal", row.goal.id), true
       if (row.kind === "task") return ctl.openOrchDetail("task", row.task.id), true
       if (row.kind === "worker") return ctl.openOrchDetail("worker", row.account.id), true
-      return orchEnter(ctl, row), true
+      if (row.kind === "approval")
+        return store.set({ orchNeedsDetail: { kind: "approval", id: row.approval.id, account_id: row.approval.account_id } }), true
+      return store.set({ orchNeedsDetail: { kind: "inbox", id: row.item.id, account_id: row.item.account_id ?? undefined } }), true
     }
     if (name === "p" && row.kind === "goal") return orchEnter(ctl, row), true
     if (name === "a" && row.kind === "approval") return void ctl.orchDecide(row.approval, true), true
@@ -516,6 +538,8 @@ export function App() {
       if (!s.overlay && s.view === "chat") return done(), void ctl.startVoiceCall()
     }
     if (s.overlay) {
+      // The login picker owns Esc (cancel-wait first, then close).
+      if (s.overlay.kind === "login") return
       if (name === "escape") {
         done()
         ctl.setOverlay(null)
@@ -561,7 +585,8 @@ export function App() {
     if (name === "f2" && s.approvals.length) return done(), ctl.setOverlay({ kind: "approvals" })
     // The orchestrator composer and its inline detail forms own the
     // keyboard (Tab/Esc/slash menu/fields); globals above still apply.
-    if (s.view === "orchestrator" && (s.focus === "composer" || s.orchForm)) return
+    // The Needs-You reply box owns it too (Esc there backs out).
+    if (s.view === "orchestrator" && (s.focus === "composer" || s.orchForm || s.orchNeedsDetail)) return
     const digit = /^[1-9]$/.test(name) && Number(name) <= VIEWS.length ? Number(name) : 0
     if (digit && (key.meta || key.option || s.focus !== "composer")) return done(), ctl.go(VIEWS[digit - 1]!.id)
     // Tab completes a slash command; the composer handles that itself.
