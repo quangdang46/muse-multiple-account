@@ -197,6 +197,28 @@ python -m muse_cli.bridge  (muse_cli/bridge.py)  ── owns the Gateway
   overview cards likewise show the source profile and login email on
   every card, plus the failure reason and the same open-profile button
   on broken accounts.
+- `/export [tên] [--format md|json|html]` (either composer, or
+  **Export this chat to a file** in the palette) writes the open chat
+  to a file through the bridge's `export_chat`. No name = the bridge
+  generates one; a name ending in `.md`/`.json`/`.html` implies that
+  format (the extension is stripped before sending, never doubled);
+  `--format` may come before or after the name, as `--format json` or
+  `--format=json`. An unknown format/flag, a second name token, or a
+  format disagreeing with the extension toasts the usage and sends
+  nothing. Typing `/export ` suggests running it bare, the three
+  formats, and example names (`my-chat.md`, `my-chat.json`); Enter
+  fills a suggestion, except the **Export ngay** row and a complete
+  command, which run. While it runs a progress toast stays up (a
+  second `/export` of the same chat is refused rather than racing the
+  file; the request deadline is 10 minutes, so a chat with thousands
+  of messages does not false-error), then it rewrites itself with the
+  absolute path, message/attachment counts and size, plus a clickable
+  **Mở thư mục ↗** that opens the containing folder with the system
+  opener (`open`/`start`/`xdg-open`, the `openUrl` mechanism). A
+  failure toasts the bridge's reason. In the Orchestrator composer it
+  exports the orchestrator account's pinned session (passed
+  explicitly when known) and also leaves the result as a system line
+  in that transcript.
 - `Ctrl+R` (or **Quote a message…** in the palette) opens a picker of the
   chat's messages. `Ctrl+R` with text selected within one transcript message
   quotes that entire message; a selection across messages opens the picker.
@@ -275,8 +297,10 @@ from policy/card; `n` nudges, `r` resolves.
 The CHAT panel talks to the orchestrator account in its pinned
 session (never its main chat): `i` or `/` jumps into the composer,
 `Esc` returns to the panels, and `/goal [--fast] [@worker]
-<description>`, `/status`, `/login`, `/alias`, `/pause` and
-`/resume` autocomplete like the main composer. Ask→Goal: a
+<description>`, `/status`, `/login`, `/alias`,
+`/export [tên] [--format md|json|html]` (exports this pinned
+orchestrator session), `/pause` and `/resume` autocomplete like the
+main composer. Ask→Goal: a
 drafting goal (badge `✎ drafting`) can carry a question card (at
 most 4 questions; options clickable or number-keyed while the
 composer is empty, free-text box per question, recommended option
@@ -567,6 +591,7 @@ because every account's main chat is `session_id: null`.
 | `email_thread` | `{"id"}` | `{"messages": [...same rows as _email_message]}` |
 | `files` | `{"limit": 200}` | `{"files": [{"seq", "message_id", "path", "kind", "mime", "label", "byte_len"}]}` for the active chat, newest first, uploads and presented files included |
 | `download` | `{"path", "dir"?}` | `{"rows": [...save_resources rows]}`; default dir `~/Downloads/muse` |
+| `export_chat` | `{"name"?, "format"?: "md"\|"json"\|"html", "session_id"?: str\|null}` | `{"path", "dir", "format", "messages", "attachments", "bytes"}`; writes one chat to a file on this machine and reports where it landed. Absent `name` = generated, absent `format` = the bridge default, absent `session_id` = the focused account's open chat (the Orchestrator composer passes the orchestrator account + its pinned session when known). The TUI strips a `.md`/`.json`/`.html` extension from `name` and sends it as `format`, so the file is never `name.json.json`; its request deadline is 10 minutes for very long chats |
 | `image_preview` | `{"path"}` | `{"data": base64, "mime", "bytes"}`; PNG/JPEG/GIF/WebP only, capped at 8 MiB, cached per account runtime. The TUI renders it inline (see Images) |
 | `dictation_start` | `{"recording_id": str}` | `{"starting": true}`; starts asynchronous setup and reports the outcome in `dictation` events |
 | `dictation_stop` | `{"recording_id": str, "cancel"?: bool}` | `{"stopping": true}` after stopping the recorder, while the worker drains PCM and waits for the final transcript. `cancel: true` abandons that recording and returns `{"stopping": false}` |

@@ -601,14 +601,29 @@ plan-only payload with no quota state). Recovery, ported from
 muse-ai-connector's `bridge/usage.mjs`: try the remembered id
 (`~/.config/muse-cli/cache/usage-action.json`), then the built-in id,
 then discover the current one by scanning the page's JS chunks
-(script/preload URLs in relative, protocol-relative, and query-string
-spellings; lazy `static/chunks/...` references up to 3 hops, `?dpl=`
-suffix except for `static/immutable/chunks/...`) for a
-`createServerReference` call naming `fetchSubscriptionAction` (any
-quote/spacing, name before or after the hash). A hash is remembered
-only after a known-quota success; 400/409, a parse failure, and
-quota-unknown all invalidate the cached hash and move to the next
-candidate/discovery. 401/403 (refused login), 429 (rate-limited), and
+(script/preload URLs in relative, protocol-relative, query-string, and
+RSC-escaped spellings; lazy `static/chunks/...` references up to 3
+hops, including filenames a webpack runtime builds from id/name/hash
+maps; `?dpl=` suffix except for `static/immutable/chunks/...`).
+Discovery collects ranked action-id candidates, not one guess: the
+hash bound inside a `createServerReference`/`registerServerReference`
+call naming `fetchSubscriptionAction` first (a neighbouring action's
+hash is never borrowed), then a renamed read-only action recognised
+semantically (read verb + subscription/usage/quota/billing/plan noun,
+e.g. `fetchSubscriptionUsageAction`; mutation-shaped names like
+`cancelSubscriptionAction` are never candidates), then manifest
+(`{"fetchSubscriptionAction": "<hash>"}`) and RSC `$ACTION_ID_<hash>`
+spellings near subscription wording, including in the page payload
+itself. Candidates are POSTed in rank order (at most 6), so a
+discovered id that still answers 409 moves to the next candidate
+instead of ending recovery. The page's deployment id (`?dpl=`,
+`data-dpl-id`, `data-deployment-id`, `deploymentId`, or a bare
+`dpl_...` token) pins discovered/cached POSTs with an
+`x-deployment-id` header and is remembered next to the hash in the
+cache file: an unpinned POST can land on a newer deployment that has
+never heard of the id and 409. A hash is remembered only after a
+known-quota success; 400/409, a parse failure, and quota-unknown all
+invalidate the cached hash and move to the next candidate/discovery. 401/403 (refused login), 429 (rate-limited), and
 5xx (server error) do not trigger discovery. Results are cached
 5 minutes per account, except quota-unknown, which is never cached, so
 a retry really refetches. One fetch is bounded by a 45-second overall
@@ -635,7 +650,9 @@ null. `error_stage` is one of `cookies`, `http`, `discovery`, `parse`,
 names/count/`has_hatch_sess` (never values), `force_rediscover`,
 `action_source` (`cache`/`builtin`/`discovery`, or `usage_cache` on a 5-minute cache hit; success rows carry the real fetch diagnostics too), an 8-char
 `action_id_prefix` (never the full hash), `cache_invalidated`,
-`discovery_attempted`, `chunks_scanned`, `script_count`,
+`discovery_attempted`, `chunks_scanned`, `candidates_found`,
+`action_name` (the export name the id was found under),
+`deployment_pinned`, `script_count`,
 `discovery_status`, `discovery_code`, per-attempt
 `{source, action_id_prefix, status, outcome}`, and payload key names
 when a payload arrived. Failures also land on stderr (`tui.log`) with

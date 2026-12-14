@@ -46,10 +46,12 @@ class UsageTest(unittest.TestCase):
         self.dir = tempfile.mkdtemp()
         usage.clear_usage_cache()
         usage._remembered_action_id = None
+        usage._remembered_deployment_id = None
 
     def tearDown(self):
         usage.clear_usage_cache()
         usage._remembered_action_id = None
+        usage._remembered_deployment_id = None
 
     def seed_cache(self, action_id):
         path = os.path.join(self.dir, "cache", "usage-action.json")
@@ -603,6 +605,159 @@ class UsageTest(unittest.TestCase):
             "https://muse.ai/_next/static/immutable/chunks/f.js?y=2",
             "https://muse.ai/_next/static/chunks/g.js?dpl=z",
             "https://muse.ai/_next/static/chunks/h.js?dpl=z"])
+
+    def test_extract_candidates_new_spellings(self):
+        h, other = "a" * 40, "b" * 40
+        # Neighbouring actions: the hash bound in the same call wins,
+        # the next action's hash is never borrowed for this name.
+        js = (f'(0,x.createServerReference)("{h}",x.callServer,void 0,'
+              f'x.findSourceMapURL,"fetchSubscriptionAction");'
+              f'(0,x.createServerReference)("{other}",x.callServer,void 0,'
+              f'x.findSourceMapURL,"cancelSubscriptionAction")')
+        cands = usage._extract_candidates(js)
+        self.assertEqual([(c["id"], c["name"]) for c in cands],
+                         [(h, "fetchSubscriptionAction")])
+        # Renamed action, name argument dropped, assignment names it.
+        cands = usage._extract_candidates(
+            f'fetchSubscriptionUsageAction=(0,x.createServerReference)'
+            f'("{h}",x.callServer)')
+        self.assertEqual(cands[0]["id"], h)
+        self.assertEqual(cands[0]["name"], "fetchSubscriptionUsageAction")
+        # registerServerReference + semantic rename.
+        cands = usage._extract_candidates(
+            f'registerServerReference(fn,"{h}","getSubscriptionUsageAction")')
+        self.assertEqual(cands[0]["id"], h)
+        # Manifest object and RSC $ACTION_ID marker near wording.
+        self.assertEqual(usage._extract_action_id(
+            '{"fetchSubscriptionAction":"' + h + '"}'), h)
+        self.assertEqual(usage._extract_action_id(
+            'subscription $ACTION_ID_' + h), h)
+        self.assertIsNone(usage._extract_action_id('$ACTION_ID_' + h))
+        # Mutation-shaped names are never candidates.
+        for name in ("cancelSubscriptionAction", "openBillingPortalAction",
+                     "updatePlanAction", "createCheckoutSessionAction"):
+            self.assertEqual(usage._extract_candidates(
+                f'x.createServerReference("{h}",c,"{name}")'), [], name)
+
+    def test_409_on_first_candidate_recovers_via_next(self):
+        # Discovery finds the exact name but that id 409s (skew/stale
+        # chunk); the semantic candidate from the same chunk works.
+        wrong, good = "40" + "d" * 40, "40" + "e" * 40
+        chunk = (
+            f'(0,x.createServerReference)("{wrong}",x.callServer,void 0,'
+            f'x.findSourceMapURL,"fetchSubscriptionAction");'
+            f'(0,x.createServerReference)("{good}",x.callServer,void 0,'
+            f'x.findSourceMapURL,"getSubscriptionUsageAction");'
+            f'(0,x.createServerReference)("{"f" * 40}",x.callServer,'
+            f'void 0,x.findSourceMapURL,"cancelSubscriptionAction")')
+        calls = []
+
+        def http(method, url, headers, body, timeout):
+            action = headers.get("Next-Action")
+            if action:
+                calls.append(action)
+                return (200, RSC_METERED) if action == good else (409, "Conflict")
+            if ".js" in url:
+                return 200, chunk
+            return 200, '<script src="/_next/static/chunks/x1.js"></script>'
+
+        u = self.fetch(http, force_rediscover=True)
+        self.assertEqual(u["percent_used"], 28)
+        self.assertEqual(calls, [wrong, good])
+        diag = u["diagnostics"]
+        self.assertEqual(diag["candidates_found"], 2)
+        self.assertEqual(diag["action_name"], "getSubscriptionUsageAction")
+        self.assertEqual(diag["action_source"], "discovery")
+        self.assertGreaterEqual(diag["chunks_scanned"], 1)
+        self.assertNotIn(good, json.dumps(diag))  # never the full hash
+
+    def test_discovery_pins_deployment_id_on_post(self):
+        # The discovered id only exists on the page's deployment: an
+        # unpinned POST lands elsewhere and 409s, the pinned one works.
+        posts = []
+
+        def http(method, url, headers, body, timeout):
+            action = headers.get("Next-Action")
+            if action:
+                posts.append((action, headers.get("x-deployment-id")))
+                if action == NEW_ID and \
+                        headers.get("x-deployment-id") == "dpl_test98765":
+                    return 200, RSC_METERED
+                return 409, "Conflict"
+            if ".js" in url:
+                return 200, (f'(0,x.createServerReference)("{NEW_ID}",'
+                             'x.callServer,void 0,x.findSourceMapURL,'
+                             '"fetchSubscriptionAction")')
+            return 200, ('<html data-deployment-id="dpl_test98765">'
+                         '<script src="/_next/static/chunks/x1.js"></script>'
+                         '</html>')
+
+        u = self.fetch(http, force_rediscover=True)
+        self.assertEqual(u["percent_used"], 28)
+        self.assertEqual(posts, [(NEW_ID, "dpl_test98765")])
+        self.assertTrue(u["diagnostics"]["deployment_pinned"])
+        # Remembered with the id, so the cached attempt pins too.
+        saved = json.loads(open(os.path.join(
+            self.dir, "cache", "usage-action.json")).read())
+        self.assertEqual(saved, {"actionId": NEW_ID,
+                                 "deploymentId": "dpl_test98765"})
+        usage.clear_usage_cache()
+        u = self.fetch(http)
+        self.assertEqual(u["percent_used"], 28)
+        self.assertEqual(posts[-1], (NEW_ID, "dpl_test98765"))
+        self.assertEqual(u["diagnostics"]["action_source"], "cache")
+
+    def test_discovery_new_chunk_formats(self):
+        # RSC-escaped runtime script on the page; the runtime builds
+        # lazy filenames from id/name/hash maps (no literal paths);
+        # the action chunk uses registerServerReference + a rename.
+        good = "40" + "9" * 40
+        runtime = ('r.u=e=>"static/chunks/"+({123:"settings"}[e]||e)+"."'
+                   '+{123:"abc123"}[e]+".js"')
+        action_chunk = (f'registerServerReference(fn,"{good}",'
+                        '"fetchSubscriptionUsageAction")')
+        seen = []
+
+        def http(method, url, headers, body, timeout):
+            action = headers.get("Next-Action")
+            if action:
+                return (200, RSC_METERED) if action == good else (409, "Conflict")
+            seen.append(url)
+            if url.endswith("runtime.js"):
+                return 200, runtime
+            if url.endswith("settings.abc123.js"):
+                return 200, action_chunk
+            if ".js" in url:
+                return 404, "nope"
+            return 200, (r'<script>self.__next_f.push([1,"x '
+                         r'\/_next\/static\/chunks\/runtime.js y"])'
+                         r'</script>')
+
+        self.seed_cache(STALE)
+        u = self.fetch(http)
+        self.assertEqual(u["percent_used"], 28)
+        self.assertIn("https://muse.ai/_next/static/chunks/runtime.js",
+                      seen)
+        self.assertTrue(any(u2.endswith("settings.abc123.js") for u2 in seen))
+        self.assertEqual(u["diagnostics"]["action_name"],
+                         "fetchSubscriptionUsageAction")
+
+    def test_discovery_failure_diagnostics_are_safe(self):
+        def http(method, url, headers, body, timeout):
+            if headers.get("Next-Action"):
+                return 409, "Conflict"
+            if ".js" in url:
+                return 200, "var x = 1;"
+            return 200, '<script src="/_next/static/chunks/x1.js"></script>'
+
+        with self.assertRaises(usage.UsageUnavailable) as ctx:
+            self.fetch(http, force_rediscover=True)
+        diag = ctx.exception.diagnostics
+        self.assertEqual(diag["candidates_found"], 0)
+        self.assertGreaterEqual(diag["chunks_scanned"], 1)
+        self.assertTrue(diag["discovery_attempted"])
+        self.assertNotIn("v; datr", json.dumps(diag))
+        self.assertNotIn(usage.DEFAULT_ACTION_ID, json.dumps(diag))
 
 
 class CliUsageTest(unittest.TestCase):

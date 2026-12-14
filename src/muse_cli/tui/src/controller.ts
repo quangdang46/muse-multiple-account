@@ -6,6 +6,7 @@ import {
 } from "./auto-approve"
 import { Bridge, BridgeError } from "./bridge"
 import { readClipboardImage } from "./clipboard"
+import { exportDir, exportDoneText, parseExportArg } from "./export-chat"
 import {
   accountUsageError, accountUsagePercent, hasUsageError, safeDiagnostics,
   safeUsageText, sortTasks, usageDetail,
@@ -207,6 +208,18 @@ export class Controller {
    *  30 s was short enough to toast "account_add took longer than 30 s"
    *  while the bridge was still creating the account. Tests shrink this. */
   accountTimeoutMs = 120_000
+  /** export_chat deadline: a chat with thousands of messages (plus
+   *  attachments to fetch) legitimately takes minutes; the default
+   *  120 s would false-error while the bridge is still writing the
+   *  file. Tests shrink this. */
+  exportTimeoutMs = 600_000
+  /** Chats with an export already in flight (account:session keys),
+   *  so a second /export cannot race the same file. */
+  private exporting = new Set<string>()
+  /** In-flight export progress toast per account, so the bridge's
+   *  "Exporting… N messages so far" log lines fold into it instead
+   *  of stacking duplicate toasts. */
+  private exportToasts = new Map<string, number>()
   onQuit: () => void = () => {}
   /** Approval keys decided this run (auto or manual) with when, so a
    *  stale pending list cannot resurrect the card. Mirrored into the
@@ -646,6 +659,19 @@ export class Controller {
           this.toast(`✓ ${d.text}`, "success")
           return
         }
+        // The bridge logs export progress ("Exporting… N messages so
+        // far"); fold it into the /export progress toast it belongs
+        // to. With no local export in flight it toasts as usual.
+        if (/^Exporting\b/.test(d.text)) {
+          const id = this.exportToasts.get(d.account_id ?? "")
+            ?? (this.exportToasts.size === 1 ? [...this.exportToasts.values()][0] : undefined)
+          if (id !== undefined) {
+            const count = d.text.match(/(\d+) messages so far/)
+            if (count) this.updateToast(id,
+              `Đang export chat… đã lấy ${count[1]} message`, "info", { durationMs: 0 })
+            return
+          }
+        }
         this.toast(
           this.isFocused(d.account_id) ? d.text : `${this.accountLabel(d.account_id)}: ${d.text}`,
           d.level === "error" ? "error" : "info")
@@ -710,33 +736,44 @@ export class Controller {
     if (Object.keys(patch).length) this.store.set(patch)
   }
 
-  toast(text: string, level: Toast["level"] = "info"): number {
+  toast(text: string, level: Toast["level"] = "info",
+        opts: { durationMs?: number; action?: Toast["action"] } = {}): number {
     // A never-connected account's "no cookies … run accounts login" error
     // can arrive via log events, connection details, or request failures;
     // its Connect/Rescan notice already covers it, so never toast it.
     if (/no cookies|accounts login/i.test(text)) return -1
     const id = this.toastId++
-    this.store.set((s) => ({ toasts: [...s.toasts.slice(-3), { id, text, level, at: Date.now() }] }))
-    this.armToastTimer(id, level)
+    this.store.set((s) => ({
+      toasts: [...s.toasts.slice(-3), { id, text, level, at: Date.now(), action: opts.action }],
+    }))
+    this.armToastTimer(id, level, opts.durationMs)
     return id
   }
 
-  private armToastTimer(id: number, level: Toast["level"]) {
+  /** durationMs 0 = stay until rewritten/removed (an export in flight
+   *  must not vanish mid-write and leave the user guessing). */
+  private armToastTimer(id: number, level: Toast["level"], durationMs?: number) {
     clearTimeout(this.toastTimers.get(id))
+    this.toastTimers.delete(id)
+    const ms = durationMs ?? (level === "error" ? 6000 : 4500)
+    if (ms <= 0) return
     this.toastTimers.set(id, setTimeout(() => {
       this.toastTimers.delete(id)
       if (this.autoToast?.id === id) this.autoToast = null
       this.store.set((s) => ({ toasts: s.toasts.filter((t) => t.id !== id) }))
-    }, level === "error" ? 6000 : 4500))
+    }, ms))
   }
 
-  /** Rewrite a live toast in place (auto-approve bursts) and re-arm it. */
-  private updateToast(id: number, text: string, level: Toast["level"] = "success") {
-    if (!this.s.toasts.some((t) => t.id === id)) return this.toast(text, level)
+  /** Rewrite a live toast in place (auto-approve bursts, export
+   *  progress → result) and re-arm it. */
+  private updateToast(id: number, text: string, level: Toast["level"] = "success",
+                      opts: { durationMs?: number; action?: Toast["action"] } = {}) {
+    if (!this.s.toasts.some((t) => t.id === id)) return this.toast(text, level, opts)
     this.store.set((s) => ({
-      toasts: s.toasts.map((t) => (t.id === id ? { ...t, text, level, at: Date.now() } : t)),
+      toasts: s.toasts.map((t) => (t.id === id
+        ? { ...t, text, level, at: Date.now(), action: opts.action } : t)),
     }))
-    this.armToastTimer(id, level)
+    this.armToastTimer(id, level, opts.durationMs)
     return id
   }
 
@@ -2420,8 +2457,75 @@ export class Controller {
       case "history":
         this.loadOlder()
         return true
+      case "export":
+        void this.exportChat(arg, "chat")
+        return true
     }
     return false
+  }
+
+  /**
+   * `/export [tên] [--format md|json|html]` from either composer.
+   * Main chat: no session_id, so the bridge exports the focused
+   * account's open chat. Orchestrator chat: the orchestrator account
+   * plus its pinned session when known (absent session = the bridge
+   * falls back to that account's open chat). Parse errors toast and
+   * send nothing. The progress toast stays up until the result
+   * rewrites it — a long chat never looks like a hung UI.
+   */
+  async exportChat(arg: string, source: "chat" | "orchestrator" = "chat"): Promise<boolean> {
+    const parsed = parseExportArg(arg)
+    if (!parsed.ok) {
+      this.toast(parsed.error, "error", { durationMs: 8_000 })
+      return false
+    }
+    let accountId = this.s.activeAccountId
+    let sessionId: string | undefined
+    if (source === "orchestrator") {
+      accountId = this.s.orchChat.data?.account_id
+        ?? this.s.orchestrator.data?.orchestrator_account ?? ""
+      if (!accountId) {
+        this.toast("Chưa chọn orchestrator account — chọn ở panel chat trước khi /export", "error")
+        return false
+      }
+      sessionId = this.s.orchChat.data?.session_id
+        ?? this.s.orchestrator.data?.orchestrator_session_id ?? undefined
+    }
+    const key = `${accountId}:${source === "orchestrator"
+      ? sessionId ?? "orchestrator" : this.s.chat.session_id ?? "main"}`
+    if (this.exporting.has(key)) {
+      this.toast("Đang export chat này rồi — chờ xong đã", "info")
+      return false
+    }
+    this.exporting.add(key)
+    const toastId = this.toast(
+      source === "orchestrator" ? "Đang export orchestrator chat…" : "Đang export chat…",
+      "info", { durationMs: 0 })
+    this.exportToasts.set(accountId, toastId)
+    try {
+      const res = await this.request("export_chat", {
+        account_id: accountId,
+        ...parsed.value,
+        ...(sessionId ? { session_id: sessionId } : {}),
+      }, this.exportTimeoutMs)
+      const dir = exportDir(res)
+      this.updateToast(toastId, exportDoneText(res), "success", {
+        // The path is the point; give it time to be read/clicked.
+        durationMs: 15_000,
+        action: dir ? { label: "Mở thư mục ↗", run: () => this.openPath(dir) } : undefined,
+      })
+      if (source === "orchestrator") this.orchSystem(exportDoneText(res))
+      return true
+    } catch (e) {
+      const reason = /unknown method/i.test(errText(e))
+        ? "bridge chưa hỗ trợ export_chat — cập nhật muse-cli rồi thử lại"
+        : errText(e)
+      this.updateToast(toastId, `Export thất bại: ${reason}`, "error", { durationMs: 10_000 })
+      return false
+    } finally {
+      this.exporting.delete(key)
+      if (this.exportToasts.get(accountId) === toastId) this.exportToasts.delete(accountId)
+    }
   }
 
   async newChat(title?: string) {
@@ -2810,10 +2914,11 @@ export class Controller {
       }
       return void this.orchReplyNeeds(needs.code, needs.body)
     }
-    const slash = raw.match(/^\/(goal|status|pause|resume|login|alias)\b\s*(.*)$/s)
+    const slash = raw.match(/^\/(goal|status|pause|resume|login|alias|export)\b\s*(.*)$/s)
     if (slash) {
       const [, cmd, rest] = slash
       if (cmd === "status") return this.orchSystem(this.orchStatusText())
+      if (cmd === "export") { await this.exportChat(rest ?? "", "orchestrator"); return }
       if (cmd === "login") return this.openLoginPicker("orchestrator")
       if (cmd === "alias") {
         const parsed = parseAliasArg(rest ?? "")
@@ -3056,15 +3161,34 @@ export class Controller {
     }
   }
 
-  openUrl(url: string) {
-    if (!/^https?:\/\//.test(url)) return
-    const cmd = process.platform === "darwin" ? ["open", url] : process.platform === "win32" ? ["cmd", "/c", "start", "", url] : ["xdg-open", url]
+  /** Hand a target to the system opener (open / start / xdg-open). */
+  private openExternal(target: string): boolean {
+    const cmd = process.platform === "darwin" ? ["open", target]
+      : process.platform === "win32" ? ["cmd", "/c", "start", "", target]
+      : ["xdg-open", target]
     try {
       Bun.spawn(cmd, { stdin: "ignore", stdout: "ignore", stderr: "ignore" })
-      this.toast("Opened in your browser")
+      return true
     } catch {
-      this.toast(`Couldn't open a browser: ${url}`, "error")
+      return false
     }
+  }
+
+  openUrl(url: string) {
+    if (!/^https?:\/\//.test(url)) return
+    if (this.openExternal(url)) this.toast("Opened in your browser")
+    else this.toast(`Couldn't open a browser: ${url}`, "error")
+  }
+
+  /** Open a local folder (the /export result toast's action). Only
+   *  absolute paths from the bridge — never a URL or scheme. */
+  openPath(dir: string) {
+    if (!/^(\/|[a-zA-Z]:[\\/]|\\\\)/.test(dir) || /[\r\n]/.test(dir)) {
+      this.toast(`Không mở được thư mục: ${dir}`, "error")
+      return
+    }
+    if (this.openExternal(dir)) this.toast("Đã mở thư mục chứa file export")
+    else this.toast(`Không mở được thư mục: ${dir}`, "error")
   }
 
   async download(path: string) {

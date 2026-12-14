@@ -52,7 +52,11 @@ export const VIEWS: { id: View; label: string; icon: string; hint: string }[] = 
 // `off`: the account doesn't have this feature, so retrying won't help.
 export type Loadable<T> = { status: "idle" | "loading" | "ready" | "error"; data?: T; error?: string; off?: boolean; at?: number }
 
-export type Toast = { id: number; text: string; level: "info" | "success" | "error"; at: number }
+export type Toast = {
+  id: number; text: string; level: "info" | "success" | "error"; at: number
+  /** Optional click target under the text (e.g. "Mở thư mục" after /export). */
+  action?: { label: string; run: () => void }
+}
 export type DetailBody = string | { task: Task; runs: TaskRun[] }
 
 /** Structured outcome of an account action, shown inside the overview. */

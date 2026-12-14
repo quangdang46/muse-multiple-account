@@ -595,6 +595,19 @@ export type Events = {
   exit: { code: number | null; reason: string }
 }
 
+/** `/export` file format; the bridge picks its default when absent. */
+export type ExportFormat = "md" | "json" | "html"
+
+/** `export_chat` result: where the file landed and what is in it. */
+export type ExportChatResult = {
+  path: string
+  dir: string
+  format: ExportFormat
+  messages: number
+  attachments: number
+  bytes: number
+}
+
 type A = { account_id?: string }
 
 export type Methods = {
@@ -647,6 +660,14 @@ export type Methods = {
   email: [A, { mailbox?: any; threads: MailThread[] }]
   email_thread: [A & { id: string }, { messages: MailMessage[] }]
   files: [A & { limit?: number }, { files: ChatFile[] }]
+  // Export one chat to a file on this machine. Absent name = the
+  // bridge generates one, absent format = its default, absent
+  // session_id = the focused account's open chat (the orchestrator
+  // composer passes its pinned session explicitly when it knows it).
+  export_chat: [
+    A & { name?: string; format?: ExportFormat; session_id?: string | null },
+    ExportChatResult,
+  ]
   download: [A & { path: string; dir?: string }, { rows: { path: string; file?: string; bytes?: number; error?: string; skipped?: string }[] }]
   image_preview: [A & { path: string }, { data: string; mime: string; bytes: number }]
   orchestrate_board: [{}, { board: OrchestratorBoard; accounts: Account[]; auto_approve_default?: string | null; auto_approve_global?: string | null; global_auto_approve?: string | null }]

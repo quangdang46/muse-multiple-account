@@ -22,7 +22,7 @@ import unicodedata
 import urllib.parse
 
 from . import (__version__, accounts as account_store, browsers,
-               build_stamp, usage as usage_store)
+               build_stamp, export as chat_export, usage as usage_store)
 from .gateway import (Gateway, AuthError, GatewayError, RETRYABLE_UPGRADE_STATUS,
                       fetch_access_token, fetch_hatch_token, fetch_session_info, load_cookies)
 from .update import cmd_update, finish_update_check, start_update_check
@@ -1770,6 +1770,47 @@ def reply_relation(ev, payload):
     if target and target == mid:
         return None, True
     return target, False
+
+
+def cmd_export(args):
+    """Export one whole conversation (main chat or a side chat) to a file."""
+    cfg = load_config(getattr(args, "export_account", None))
+    gw = connect(cfg)
+    try:
+        sid = None if args.chat in (None, "main") else args.chat
+        title = "main chat" if sid is None else None
+        if sid:
+            # Best effort: the export must not fail over a title.
+            try:
+                for s in gw.call_json("sessions.list").get("sessions", []):
+                    if s.get("session_id") == sid:
+                        title = s.get("title") or None
+                        break
+            except (GatewayError, TimeoutError):
+                pass
+
+        def fetch_page(limit, before_seq):
+            body = {"limit": limit}
+            if sid:
+                body["session_id"] = sid
+            if before_seq is not None:
+                body["before_seq"] = before_seq
+            events = gw.call_json("chat.history", body=body).get("chat_events", [])
+            return sorted(events, key=lambda e: e.get("seq") or 0)
+
+        try:
+            result = chat_export.write_export(
+                fetch_page, account_id=cfg.get("account_id"),
+                account_label=cfg.get("account_label"), chat_title=title,
+                session_id=sid, name=args.out, fmt=args.format,
+                directory=args.dir, attachments=not args.no_attachments,
+                download=gw.download_file)
+        except (chat_export.ExportError, OSError) as e:
+            print(f"export error: {e}", file=sys.stderr)
+            sys.exit(2)
+        out(result)
+    finally:
+        gw.close()
 
 
 def is_reply(ev, baseline):
@@ -3575,6 +3616,34 @@ def build_parser():
     p.add_argument("--limit", type=int, default=50, help="messages to search for a message id/seq")
     p.add_argument("-f", "--force", action="store_true", help="overwrite existing files")
     p.set_defaults(fn=cmd_download)
+    p = sub.add_parser(
+        "export", help="export a whole conversation to a Markdown/JSON/HTML file",
+        description="Export the full history of one chat (main chat by default, "
+                    "or a side chat with --chat) to a local file, attachments "
+                    "included in a sibling folder. Credential-shaped text is "
+                    "redacted. Prints the result as JSON: "
+                    "{path, dir, format, messages, attachments, bytes}.")
+    p.add_argument("--account", dest="export_account", default=None, metavar="ID",
+                   help="account to export from (same as the global --account "
+                        "before the command; see `accounts list`)")
+    p.add_argument("--chat", default=None, metavar="ID|main",
+                   help="side chat session id from `threads`, or main "
+                        "(default: the main chat)")
+    p.add_argument("--out", default=None, metavar="NAME",
+                   help="file name (sanitized; the extension is added from "
+                        "--format, or the format is inferred from a "
+                        ".md/.json/.html suffix). Default: "
+                        "muse-export-YYYYMMDD-HHMM-<chat title>. "
+                        "Existing files are never overwritten (-2, -3, ...)")
+    p.add_argument("--format", default=None, choices=["md", "json", "html"],
+                   help="export format (default: md, or inferred from --out)")
+    p.add_argument("--dir", default=None, metavar="DIR",
+                   help="directory to write into (created if needed; default: "
+                        "$MUSE_CLI_EXPORT_DIR, else ~/Downloads if it exists, "
+                        "else the current directory)")
+    p.add_argument("--no-attachments", action="store_true",
+                   help="do not download attachments; only reference them")
+    p.set_defaults(fn=cmd_export)
     p = sub.add_parser("watch", help="tail live agent events")
     p.add_argument("--timeout", type=int, default=60); p.add_argument("--n", type=int, default=50)
     p.add_argument("--all", action="store_true"); p.add_argument("--thread", default=None)

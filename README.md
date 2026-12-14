@@ -310,6 +310,8 @@ muse-cli send "summarize my unread" --wait 120    # send + wait for the reply
 muse-cli watch --timeout 60                       # tail live agent events
 muse-cli files --limit 20                         # images/videos in recent messages
 muse-cli download <seq|message-id|sandbox://...> -o ./out   # save agent-made files
+muse export --chat <session-id|main>                # whole conversation -> Markdown file (attachments in a sibling folder)
+muse --account work export --out notes.json --dir ~/Documents  # JSON (format inferred from --out; --format md|json|html, --no-attachments to skip files)
 muse-cli history --limit 3 --download ./out       # save files from these messages
 muse-cli send "make a cat video" --wait 300 --download ./out   # waits for the chat to go quiet (15 s), at most --wait
 muse-cli watch --thread <session-id>              # tail one side chat
@@ -536,6 +538,7 @@ src/muse_cli/
   tui.py             launches the full-screen app (finds Bun, caches the app)
   tui/               the full-screen app: TypeScript on OpenTUI and Bun
   bridge.py          JSON-lines bridge the app talks to muse.ai through
+  export.py          whole-conversation export to Markdown/JSON/HTML (CLI + app)
   mcp.py             MCP server over stdio (tools over the bridge supervisor)
   orchestrator.py    board + watchdog: one account directs the others
   dictation.py       microphone capture and the Voyager ASR WebSocket

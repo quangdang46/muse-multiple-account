@@ -1040,6 +1040,19 @@ class DemoBackend(Backend):
         })
         return row
 
+    def m_export_chat(self, p):
+        # Same export as the real backend, over the demo world: it
+        # writes a real file (attachments included) from demo messages.
+        # Skip the simulated connect delay; a signed-out demo account
+        # still refuses like a real expired login.
+        if self.demo_signed_out:
+            raise AuthError(
+                "muse.ai login expired; sign in again in Chrome "
+                "profile 'Trading VN' (trading@demo.example)")
+        if self._gw is None:
+            self._gw = DemoGateway(self.world)
+        return super().m_export_chat(p)
+
     def run_login(self, browser=None, profile=None):
         self.demo_sign_in()
         print("Reading muse.ai cookies from your browser...")

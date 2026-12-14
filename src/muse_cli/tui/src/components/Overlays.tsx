@@ -63,6 +63,10 @@ export function paletteCommands(ctl: Controller, s: State, width = 120): Cmd[] {
   }
   cmds.push(
     { id: "older", group: "Actions", label: "Load older messages", run: () => (ctl.go("chat"), ctl.loadOlder()) },
+    { id: "export-chat", group: "Actions",
+      label: s.view === "orchestrator" ? "Export orchestrator chat to a file" : "Export this chat to a file",
+      hint: "/export [tên] [--format md|json|html]",
+      run: () => void ctl.exportChat("", s.view === "orchestrator" ? "orchestrator" : "chat") },
     { id: "sidebar", group: "Actions", label: shown ? "Hide the chat list" : "Show the chat list", hint: "Ctrl+B", run: () => ctl.store.set({ sidebarOpen: !shown, sidebarPeek: false }) },
     { id: "refresh", group: "Actions", label: "Refresh chats", run: () => ctl.refreshSessions() },
     { id: "retry-quota", group: "Actions", label: "Retry quota refresh", hint: "Ctrl+U", run: () => void ctl.retryUsage() },
@@ -1106,6 +1110,7 @@ export const HELP: [string, [string, string][]][] = [
       ["Shift+drag", "let your terminal select instead (bypasses the app's mouse capture)"],
       ["Ctrl+Shift+Insert", "copy a message, or the text you dragged over"],
       ["click a file", "download it to ~/Downloads/muse"],
+      ["/export", "/export [tên] [--format md|json|html]: export this chat to a file (no name = generated; report.json implies JSON); the result toast shows the path, counts and a Mở thư mục button"],
     ],
   ],
   [
@@ -1130,6 +1135,7 @@ export const HELP: [string, [string, string][]][] = [
       ["a  d", "Needs you: approve / deny the selected approval"],
       ["n  r  x", "nudge · mark resolved · resolve inbox / close task"],
       ["/alias @a b", "rename an @alias (account, goal, task); /login picks a browser profile"],
+      ["/export", "/export [tên] [--format md|json|html]: export the orchestrator chat to a file"],
       ["r", "refresh the board (it also refreshes every 10 s here)"],
     ],
   ],
@@ -1182,11 +1188,19 @@ export function Toasts() {
         const color = t.level === "error" ? theme.red : t.level === "success" ? theme.green : theme.metaBlue
         const icon = t.level === "error" ? "✕" : t.level === "success" ? "✓" : "i"
         return (
-          <box key={t.id} border={["left"]} borderColor={color} backgroundColor={theme.raised} paddingX={1} maxWidth={60}>
+          <box key={t.id} border={["left"]} borderColor={color} backgroundColor={theme.raised}
+            paddingX={1} maxWidth={60} flexDirection="column">
             <text wrapMode="word">
               <span fg={color}>{`${icon} `}</span>
               <span fg={theme.text}>{t.text}</span>
             </text>
+            {t.action ? (
+              <box flexDirection="row" onMouseDown={() => t.action!.run()}>
+                <text fg={theme.link} attributes={TextAttributes.BOLD} selectable={false}>
+                  {`  ${t.action.label}`}
+                </text>
+              </box>
+            ) : null}
           </box>
         )
       })}
