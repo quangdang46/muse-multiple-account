@@ -1880,11 +1880,13 @@ export class Controller {
 
   async loadOlder() {
     const accountId = this.s.activeAccountId
-    const first = this.s.messages[0]
-    if (!first || this.s.historyLoading) return
+    // Messages are in effective-time order, so the first row is not
+    // necessarily the smallest seq; page from the smallest seq held.
+    const beforeSeq = this.s.messages.reduce((min, m) => Math.min(min, m.seq), Infinity)
+    if (!Number.isFinite(beforeSeq) || this.s.historyLoading) return
     this.store.set({ historyLoading: true })
     try {
-      const res = await this.request("history", { limit: HISTORY, before_seq: first.seq })
+      const res = await this.request("history", { limit: HISTORY, before_seq: beforeSeq })
       if (accountId !== this.s.activeAccountId) return
       this.store.set((s) => ({ messages: mergeMessages(s.messages, res.messages), historyLoading: false }))
       if (!res.messages.length) this.toast("That's the beginning of this chat.")

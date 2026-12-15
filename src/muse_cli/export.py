@@ -296,19 +296,75 @@ def _card_summary(ev):
             "subtitle": subtitle if title else None, "status": status, "url": url}
 
 
+def _stamp(value):
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    return value if 0 < value < float("inf") else None
+
+
+def _effective_at_ms(ev, p, latest):
+    """The stamp an entry sorts and displays by (bridge.to_message's rule).
+
+    An assistant reply's seq/occurred_at_ms date from its turn start,
+    but its text may finalize after later user follow-ups;
+    display_text_updated_at_ms is when the text last changed, so
+    assistant/widget entries use the newest stamp. A user message
+    keeps occurred_at_ms, updated only as fallback.
+    """
+    occurred = _stamp(ev.get("occurred_at_ms"))
+    updated = [s for s in (_stamp(ev.get("display_text_updated_at_ms")),
+                           _stamp(p.get("display_text_updated_at_ms")))
+               if s is not None]
+    if latest:
+        stamps = ([occurred] if occurred is not None else []) + updated
+        return max(stamps) if stamps else None
+    if occurred is not None:
+        return occurred
+    return max(updated) if updated else None
+
+
+def _seq_key(indexed):
+    index, entry = indexed
+    seq = entry.get("seq")
+    valid = isinstance(seq, int) and not isinstance(seq, bool)
+    return (not valid, seq if valid else 0, index)
+
+
+def _sort_entries(entries):
+    """Effective-time order (at_ms, then seq), as in the transcript.
+
+    A stamp-less entry keeps its seq place: it inherits the stamp of
+    the nearest earlier-seq stamped entry (or the first stamp when it
+    leads) instead of jumping to the head.
+    """
+    indexed = list(enumerate(entries))
+    by_seq = sorted(indexed, key=_seq_key)
+    effective = {}
+    last = None
+    for index, entry in by_seq:
+        at = _stamp(entry.get("at_ms"))
+        if at is not None:
+            last = at
+        if last is not None:
+            effective[index] = last
+    first = next((at for _i, entry in by_seq
+                  if (at := _stamp(entry.get("at_ms"))) is not None), 0)
+    return [entry for index, entry in sorted(
+        indexed,
+        key=lambda indexed: (effective.get(indexed[0], first),
+                             _seq_key(indexed)))]
+
+
 def entries_from_events(events):
     """History events -> export entries (messages, cards, other events)."""
     entries = []
     for ev in events:
         name = ev.get("event_name")
         p = _payload(ev)
-        at_ms = ev.get("occurred_at_ms") or ev.get("display_text_updated_at_ms") \
-            or p.get("display_text_updated_at_ms")
+        at_ms = _effective_at_ms(ev, p, name != "message.user")
         base = {"seq": ev.get("seq") if isinstance(ev.get("seq"), int) else None,
                 "id": p.get("message_id") or ev.get("message_id"),
-                "timestamp": _iso(at_ms),
-                "at_ms": at_ms if isinstance(at_ms, (int, float))
-                and not isinstance(at_ms, bool) else None}
+                "timestamp": _iso(at_ms), "at_ms": at_ms}
         files = _event_files(ev)
         if name in ("message.user", "message.assistant"):
             text = p.get("display_text") or p.get("content") or ""
@@ -338,15 +394,18 @@ def entries_from_events(events):
             entries.append({**base, "role": role, "text": "", "choices": [],
                             "attachments": files, "card": card})
     # A card that changes (a browser task finishing) returns under its
-    # old id; keep only its last state, like the TUI transcript does.
+    # old id; keep only its latest state by seq, like the transcript.
     last = {}
-    for i, entry in enumerate(entries):
-        card = entry.get("card")
+    for indexed in enumerate(entries):
+        card = indexed[1].get("card")
         if card and card.get("id"):
-            last[card["id"]] = i
-    return [e for i, e in enumerate(entries)
-            if not (e.get("card") and e["card"].get("id"))
-            or last[e["card"]["id"]] == i]
+            key = _seq_key(indexed)
+            if card["id"] not in last or key >= last[card["id"]][0]:
+                last[card["id"]] = (key, indexed[0])
+    keep = {index for _key, index in last.values()}
+    entries = [e for i, e in enumerate(entries)
+               if not (e.get("card") and e["card"].get("id")) or i in keep]
+    return _sort_entries(entries)
 
 
 # -- naming ------------------------------------------------------------------
