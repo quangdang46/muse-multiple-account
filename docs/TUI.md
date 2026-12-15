@@ -453,7 +453,16 @@ once and Deny.
  "card": null, "widget": false}
 ```
 
-- `at_ms` is `occurred_at_ms` (fallback `display_text_updated_at_ms`).
+- `at_ms` is the effective display/sort stamp. For assistant and widget
+  messages it is the newest of `occurred_at_ms` and
+  `display_text_updated_at_ms` (top level or payload): a reply's seq and
+  `occurred_at_ms` date from its turn start, but its text may finalize
+  after later user follow-ups, and the updated stamp is when it last
+  changed. A user message keeps `occurred_at_ms`, with the updated stamp
+  only as fallback. Message lists (`open`, `history`, cached opens) come
+  in effective order — `at_ms`, then `seq` — so such a reply lands after
+  the follow-ups it finalized behind; a message with no stamp keeps its
+  seq place among its neighbours instead of jumping to the head.
 - `final` is false while the assistant is still writing (no `status`, or
   only an in-flight one such as `streaming`/`in_progress`; only a terminal
   status is final). An empty such draft becomes no message at all, but the

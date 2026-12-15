@@ -115,8 +115,10 @@ class MessageMappingTest(unittest.TestCase):
         img = {"path": "sandbox://workspace/cat.png", "mime": "image/png", "byte_len": 123,
                "label": "cat", "variants": {"original": "https://x/media/raw/workspace/cat.png"}}
         m = bridge.to_message(ev(5, text="Here", data={"images": [img]}))
+        # at_ms is the effective stamp: display_text_updated_at_ms
+        # (…9999, when the text last changed), not occurred_at_ms (…6005).
         self.assertEqual(m, {"seq": 5, "id": "assistant-msg-5", "role": "assistant",
-                             "text": "Here", "at_ms": 1794117896005, "final": True,
+                             "text": "Here", "at_ms": 1794117899999, "final": True,
                              "push": False, "reply_to": None,
                              "files": [{"path": "sandbox://workspace/cat.png", "kind": "image",
                                         "mime": "image/png", "label": "cat", "byte_len": 123}],
@@ -222,9 +224,103 @@ class MessageMappingTest(unittest.TestCase):
         self.assertIsNone(bridge.to_message(widget(19, "voice_options", text="", data={"options": []})))
 
     def test_repeated_widget_keeps_only_its_latest_version(self):
-        rows = bridge.to_messages([ev(1), widget(2, "browser_task", text="Book", wid="bt"),
-                                   ev(3), widget(4, "browser_task", text="Book", wid="bt")])
+        first, third = ev(1), ev(3)
+        for e in (first, third):  # no late update: effective stamp is occurred
+            e["display_text_updated_at_ms"] = e["occurred_at_ms"]
+        rows = bridge.to_messages([first, widget(2, "browser_task", text="Book", wid="bt"),
+                                   third, widget(4, "browser_task", text="Book", wid="bt")])
         self.assertEqual([m["seq"] for m in rows], [1, 3, 4])
+
+    def test_reply_finalizing_after_followups_sorts_after_them(self):
+        # The screenshot bug: the reply's seq/occurred date from 10:15,
+        # the user sent two follow-ups at 10:16, the reply only
+        # finalized at 10:17 — it must not jump above the follow-ups.
+        t15, t16, t17 = 1_700_000_000_000, 1_700_000_060_000, 1_700_000_120_000
+
+        def events():
+            reply = ev(1, text="late reply", at=t15)
+            reply["display_text_updated_at_ms"] = None
+            reply["payload"]["display_text_updated_at_ms"] = t17
+            users = []
+            for seq, at in ((2, t16), (3, t16 + 1000)):
+                user = ev(seq, role="user", status=None, text=f"follow {seq}", at=at)
+                user["display_text_updated_at_ms"] = t17 + 60_000  # ignored
+                users.append(user)
+            return [reply] + users
+
+        reply, user2, user3 = events()
+        self.assertEqual(bridge.to_message(reply)["at_ms"], t17)
+        reply["display_text_updated_at_ms"] = t17 + 5000  # newest stamp wins
+        self.assertEqual(bridge.to_message(reply)["at_ms"], t17 + 5000)
+        self.assertEqual(bridge.to_message(user2)["at_ms"], t16)
+        self.assertEqual(bridge.to_message(user3)["at_ms"], t16 + 1000)
+
+        rows = bridge.to_messages(events())
+        self.assertEqual([m["seq"] for m in rows], [2, 3, 1])
+        self.assertEqual([m["role"] for m in rows],
+                         ["user", "user", "assistant"])
+        # Arrival order does not matter (history reload, shuffled page).
+        shuffled = events()
+        rows = bridge.to_messages([shuffled[2], shuffled[0], shuffled[1]])
+        self.assertEqual([m["seq"] for m in rows], [2, 3, 1])
+        # Open/history/cached-open all return the same order.
+        b, gw, _clock, _events = make()
+        gw.events = events()
+        opened = b.dispatch("open", {"session_id": None})
+        self.assertEqual([m["seq"] for m in opened["messages"]], [2, 3, 1])
+        history = b.dispatch("history", {"limit": 10})
+        self.assertEqual([m["seq"] for m in history["messages"]], [2, 3, 1])
+        cached = b.dispatch("open", {"session_id": None, "cached": True})
+        self.assertEqual([m["seq"] for m in cached["messages"]], [2, 3, 1])
+
+    def test_missing_timestamp_keeps_its_seq_place(self):
+        t15, t16, t17 = 1_700_000_000_000, 1_700_000_060_000, 1_700_000_120_000
+
+        def unstamped(seq, role="assistant"):
+            e = ev(seq, role=role, status=None if role == "user" else "completed",
+                   at=0)
+            e["display_text_updated_at_ms"] = 0
+            return e
+
+        self.assertIsNone(bridge.to_message(unstamped(9))["at_ms"])
+        reply = ev(4, text="late", at=t15)
+        reply["display_text_updated_at_ms"] = t17
+        rows = bridge.to_messages([
+            ev(1, role="user", status=None, at=t16), unstamped(2),
+            ev(3, role="user", status=None, at=t16 + 1000), reply])
+        # Not the head: the unstamped seq 2 stays between its neighbours.
+        self.assertEqual([m["seq"] for m in rows], [1, 2, 3, 4])
+        # Leading unstamped message: first stamp, seq breaks the tie.
+        reply3 = ev(3, text="late", at=t15)
+        reply3["display_text_updated_at_ms"] = t17
+        rows = bridge.to_messages([
+            unstamped(1, role="user"),
+            ev(2, role="user", status=None, at=t16), reply3])
+        self.assertEqual([m["seq"] for m in rows], [1, 2, 3])
+        # No stamps at all: plain seq order, whatever the arrival order.
+        rows = bridge.to_messages([unstamped(3), unstamped(1), unstamped(2)])
+        self.assertEqual([m["seq"] for m in rows], [1, 2, 3])
+
+    def test_widget_card_effective_stamp_and_latest_by_seq(self):
+        t15, t16, t17, t19 = (1_700_000_000_000, 1_700_000_060_000,
+                              1_700_000_120_000, 1_700_000_240_000)
+        old = widget(2, "browser_task", text="Book", wid="bt")
+        old["occurred_at_ms"] = t15
+        old["payload"]["display_text_updated_at_ms"] = t19
+        self.assertEqual(bridge.to_message(old)["at_ms"], t19)
+        old["display_text_updated_at_ms"] = t17
+        old["payload"]["display_text_updated_at_ms"] = t16
+        self.assertEqual(bridge.to_message(old)["at_ms"], t17)
+        # Dedupe is by seq even when the dropped version's stamp is
+        # later: the seq-4 card wins and sorts by its own stamp.
+        old["payload"]["display_text_updated_at_ms"] = t19
+        user = ev(3, role="user", status=None, at=t16)
+        new = widget(4, "browser_task", text="Book done", wid="bt")
+        new["occurred_at_ms"] = t17
+        rows = bridge.to_messages([new, user, old])
+        self.assertEqual([m["seq"] for m in rows], [3, 4])
+        self.assertEqual(rows[1]["card"]["title"], "Book done")
+        self.assertEqual(rows[1]["at_ms"], t17)
 
     def test_sessions_main_first_then_pinned_then_recent(self):
         rows = [bridge.to_session(s) for s in [

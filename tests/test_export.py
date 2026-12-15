@@ -73,6 +73,68 @@ class FetchTest(unittest.TestCase):
         self.assertEqual(chat_export.fetch_all_events(pager([])), [])
 
 
+class OrderTest(unittest.TestCase):
+    # Same effective-time rule as the transcript: a reply that
+    # finalized after later user follow-ups exports after them.
+    T15, T16, T17 = 1_700_000_000_000, 1_700_000_060_000, 1_700_000_120_000
+
+    def late_reply_events(self):
+        reply = ev(1, "assistant", "late reply", at=self.T15 - 1000)
+        reply["display_text_updated_at_ms"] = self.T17
+        users = []
+        for seq in (2, 3):  # occurred 10:16 and 10:16+1s
+            user = ev(seq, "user", f"follow {seq}", at=self.T16 - 2000)
+            user["display_text_updated_at_ms"] = self.T17 + 60_000  # ignored
+            users.append(user)
+        return [reply] + users
+
+    def test_reply_finalizing_after_followups_exports_after_them(self):
+        entries = chat_export.entries_from_events(self.late_reply_events())
+        self.assertEqual([e["seq"] for e in entries], [2, 3, 1])
+        self.assertEqual([e["at_ms"] for e in entries],
+                         [self.T16, self.T16 + 1000, self.T17])
+        self.assertEqual(entries[-1]["timestamp"],
+                         chat_export._iso(self.T17))
+        # End to end: fetch returns seq order, the file is effective order.
+        with tempfile.TemporaryDirectory() as directory:
+            result = chat_export.write_export(
+                pager(self.late_reply_events()), fmt="json",
+                directory=directory, now=NOW, attachments=False)
+            doc = json.loads(read(result["path"]))
+        self.assertEqual([m["role"] for m in doc["messages"]],
+                         ["user", "user", "assistant"])
+
+    def test_missing_timestamp_keeps_its_seq_place(self):
+        unstamped = ev(2, "assistant", "no stamp", at=-2000)  # occurred 0
+        entries = chat_export.entries_from_events([
+            ev(1, "user", "first", at=self.T16 - 1000), unstamped,
+            ev(3, "user", "third", at=self.T16 - 2000)])
+        self.assertEqual([e["seq"] for e in entries], [1, 2, 3])
+        self.assertIsNone(entries[1]["at_ms"])
+        self.assertIsNone(entries[1]["timestamp"])
+
+    def test_widget_card_effective_stamp_and_latest_by_seq(self):
+        def card(seq, title, at, updated=None):
+            payload = {"kind": "browser_task", "id": "bt",
+                       "display_text": title, "data": {"status": "completed"}}
+            if updated is not None:
+                payload["display_text_updated_at_ms"] = updated
+            return {"event_name": "delta.presentation", "seq": seq,
+                    "message_id": f"m{seq}", "occurred_at_ms": at,
+                    "resources": [], "payload": payload}
+
+        old = card(2, "Book", self.T15, updated=self.T17 + 120_000)
+        self.assertEqual(chat_export.entries_from_events([old])[0]["at_ms"],
+                         self.T17 + 120_000)
+        # Latest by seq wins even though the dropped stamp is later.
+        entries = chat_export.entries_from_events([
+            card(4, "Book done", self.T17),
+            ev(3, "user", "follow", at=self.T16 - 3000), old])
+        self.assertEqual([e["seq"] for e in entries], [3, 4])
+        self.assertEqual(entries[1]["card"]["title"], "Book done")
+        self.assertEqual(entries[1]["at_ms"], self.T17)
+
+
 class NamingTest(unittest.TestCase):
     def setUp(self):
         self.dir = tempfile.mkdtemp()

@@ -297,6 +297,35 @@ def choices(p):
     return rows
 
 
+def _stamp(value):
+    """A usable epoch-ms stamp, or None (missing/zero/garbage)."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    return value if 0 < value < float("inf") else None
+
+
+def _effective_at_ms(ev, p, latest):
+    """The stamp a message sorts and displays by.
+
+    An assistant reply's seq/occurred_at_ms date from when its turn
+    started, but the text may only finalize after the user already
+    sent follow-ups; display_text_updated_at_ms is when the text last
+    changed, so assistant/widget messages use the newest stamp and
+    land after those follow-ups instead of jumping above them. A user
+    message is sent once: occurred_at_ms, updated only as fallback.
+    """
+    occurred = _stamp(ev.get("occurred_at_ms"))
+    updated = [s for s in (_stamp(ev.get("display_text_updated_at_ms")),
+                           _stamp(p.get("display_text_updated_at_ms")))
+               if s is not None]
+    if latest:
+        stamps = ([occurred] if occurred is not None else []) + updated
+        return max(stamps) if stamps else None
+    if occurred is not None:
+        return occurred
+    return max(updated) if updated else None
+
+
 def to_message(ev):
     """Map one chat.history event to a protocol Message, or None."""
     name = ev.get("event_name")
@@ -324,8 +353,7 @@ def to_message(ev):
     reply_to, self_reference = cli.reply_relation(ev, p)
     return {"seq": ev.get("seq"), "id": mid,
             "role": "assistant" if assistant else "user", "text": text,
-            "at_ms": (ev.get("occurred_at_ms") or ev.get("display_text_updated_at_ms")
-                      or p.get("display_text_updated_at_ms")),
+            "at_ms": _effective_at_ms(ev, p, assistant),
             # A reply still being written has no status yet, or only an
             # in-flight one (streaming/in_progress/...): only a terminal
             # status is final. An empty such draft maps to None above;
@@ -924,7 +952,7 @@ def _presentation(ev):
         return None
     return {"seq": ev.get("seq"), "id": p.get("message_id") or ev.get("message_id"),
             "role": "user" if p.get("role") == "user" else "assistant", "text": "",
-            "at_ms": ev.get("occurred_at_ms") or p.get("display_text_updated_at_ms"),
+            "at_ms": _effective_at_ms(ev, p, True),
             "final": True, "push": False, "files": files, "choices": [], "card": c, "widget": True}
 
 
@@ -970,11 +998,56 @@ def _clean_error(e):
     return str(e)
 
 
+def _seq_key(indexed):
+    index, m = indexed
+    seq = m.get("seq")
+    valid = isinstance(seq, int) and not isinstance(seq, bool)
+    return (not valid, seq if valid else 0, index)
+
+
+def sort_messages(rows):
+    """Transcript order: effective time (at_ms), then seq.
+
+    A message with no stamp keeps its seq place instead of jumping to
+    the head: it inherits the stamp of the nearest earlier-seq stamped
+    message (or the first stamp when it leads), so seq breaks the tie
+    around its neighbours. With no stamps at all this is plain seq
+    order, whatever order the events arrived in.
+    """
+    indexed = list(enumerate(rows))
+    by_seq = sorted(indexed, key=_seq_key)
+    effective = {}
+    last = None
+    for index, m in by_seq:
+        at = _stamp(m.get("at_ms"))
+        if at is not None:
+            last = at
+        if last is not None:
+            effective[index] = last
+    first = next((at for _i, m in by_seq
+                  if (at := _stamp(m.get("at_ms"))) is not None), 0)
+    return [m for index, m in sorted(
+        indexed,
+        key=lambda indexed: (effective.get(indexed[0], first),
+                             _seq_key(indexed)))]
+
+
 def to_messages(events):
     rows = [m for m in map(to_message, events) if m]
-    # A widget that changes (a browser task finishing) comes back under its old id.
-    last = {m["card"]["id"]: m["seq"] for m in rows if m["card"] and m["card"]["id"]}
-    return [m for m in rows if not (m["card"] and m["card"]["id"]) or last[m["card"]["id"]] == m["seq"]]
+    # A widget that changes (a browser task finishing) comes back under
+    # its old id; keep only its latest version, by seq — not by arrival
+    # or effective-time order, which the update itself may have moved.
+    last = {}
+    for indexed in enumerate(rows):
+        card = indexed[1]["card"]
+        if card and card["id"]:
+            key = _seq_key(indexed)
+            if card["id"] not in last or key >= last[card["id"]][0]:
+                last[card["id"]] = (key, indexed[0])
+    keep = {index for _key, index in last.values()}
+    rows = [m for index, m in enumerate(rows)
+            if not (m["card"] and m["card"]["id"]) or index in keep]
+    return sort_messages(rows)
 
 
 def _event_at_ms(ev, m=None):
@@ -1583,6 +1656,10 @@ class Tracker:
                     self.got_reply = True
                     self.deadline = now + self.quiet
             elif m["role"] == "assistant" and seq > self.last_final_seq:
+                # m["at_ms"] is the effective display stamp (last text
+                # update); draft_since/working evidence keep the
+                # turn-start stamp they have always used.
+                started_ms = _effective_at_ms(ev, _payload(ev), False)
                 changed = self._note_evidence(
                     ("draft", seq),
                     (seq, _valid_ms(at_ms), m["text"],
@@ -1593,7 +1670,7 @@ class Tracker:
                     self.pending.add(seq)
                     self.drafts[seq] = m["text"]
                     noted = self._note_message(
-                        seq, m, m.get("at_ms"), observed=True)
+                        seq, m, started_ms, observed=True)
                     self._note_draft(noted)
                     self.emit("draft", {"session_id": self.session_id, "message": m})
                     if self.sending:
@@ -1603,7 +1680,7 @@ class Tracker:
                     # re-emitting an identical draft.
                     self.pending.add(seq)
                     noted = self._note_message(
-                        seq, m, m.get("at_ms"), observed=True)
+                        seq, m, started_ms, observed=True)
                     self._note_draft(noted)
                     if self.sending:
                         self.deadline = max(self.deadline, now + self.quiet)

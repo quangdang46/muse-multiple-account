@@ -324,13 +324,42 @@ export function useStore<T>(store: Store, select: (s: State) => T): T {
   return useSyncExternalStore(store.subscribe, () => select(store.get()))
 }
 
-// Insert or replace by seq, keep seq order. A widget that changes (a browser
-// task finishing) comes back with a new seq but the same card id; keep the latest.
+export type OrderedMessage = { m: Message; at: number }
+
+/** Transcript order is effective time, not seq: an assistant reply keeps
+ *  the seq it started with but its at_ms is when it finalized, so a reply
+ *  that finishes after the user already sent follow-ups belongs below
+ *  them. Ties break by seq. A message with no usable at_ms inherits the
+ *  nearest known time at or before it in seq order (the first known time
+ *  when it leads the page, 0 when none is known), so it keeps its seq
+ *  neighbourhood instead of jumping to the head of the transcript. The
+ *  result depends only on the message set, so poll merges and reloads of
+ *  the same history never flip the order. */
+export function orderMessages(messages: Message[]): OrderedMessage[] {
+  const bySeq = [...messages].sort((a, b) => a.seq - b.seq)
+  const known = (m: Message) => (Number.isFinite(m.at_ms) && m.at_ms > 0 ? m.at_ms : 0)
+  const firstKnown = bySeq.map(known).find((at) => at > 0) ?? 0
+  let carry = firstKnown
+  const ordered = bySeq.map((m) => {
+    const at = known(m)
+    if (at) carry = at
+    return { m, at: at || carry }
+  })
+  return ordered.sort((a, b) => a.at - b.at || a.m.seq - b.m.seq)
+}
+
+// Insert or replace by seq, keep effective-time order (orderMessages). A
+// widget that changes (a browser task finishing) comes back with a new seq
+// but the same card id; keep the latest. A re-polled copy that lost its
+// at_ms must not erase the known one and reshuffle the transcript.
 export function mergeMessages(list: Message[], incoming: Message[]): Message[] {
   if (!incoming.length) return list
   const bySeq = new Map(list.map((m) => [m.seq, m]))
-  for (const m of incoming) bySeq.set(m.seq, m)
-  const sorted = [...bySeq.values()].sort((a, b) => a.seq - b.seq)
+  for (const m of incoming) {
+    const old = bySeq.get(m.seq)
+    bySeq.set(m.seq, old && old.at_ms > 0 && !(m.at_ms > 0) ? { ...m, at_ms: old.at_ms } : m)
+  }
+  const sorted = orderMessages([...bySeq.values()]).map((x) => x.m)
   const latest = new Map<string, number>()
   for (const m of sorted) if (m.card?.id) latest.set(m.card.id, m.seq)
   return latest.size ? sorted.filter((m) => !m.card?.id || latest.get(m.card.id) === m.seq) : sorted

@@ -3,7 +3,7 @@ import { forwardRef, memo, useEffect, useMemo, useRef, useState } from "react"
 import { useApp, useDims, useRenderBlock, useS, useSyntaxStyle, useTick } from "../context"
 import { bytes, clock, dayLabel, fileName, host, quotePreview, truncate } from "../format"
 import type { Card, Choice, FileRef, Message } from "../protocol"
-import type { Pending } from "../store"
+import { orderMessages, type Pending } from "../store"
 import { base64ToBytes, detectImageProtocol, isImageFile, previewCells } from "../terminal-image"
 import { gradientAt, gradientWave, theme } from "../theme"
 import { GradientText, spinner } from "./common"
@@ -372,42 +372,109 @@ function Skeleton() {
 type Row =
   | { kind: "day"; key: string; label: string }
   | { kind: "msg"; key: string; m: Message; cont?: boolean }
+  | { kind: "draft"; key: string; m: Message }
   | { kind: "pending"; key: string; p: Pending }
 
-export function buildRows(messages: Message[], pending: Pending[]): Row[] {
+type Entry =
+  | { kind: "msg"; m: Message; at: number }
+  | { kind: "draft"; m: Message; at: number }
+  | { kind: "pending"; p: Pending; at: number }
+
+/** Rows in conversation order. Messages sort by effective time
+ *  (orderMessages: a final reply sits where it finalized, below any
+ *  follow-ups sent while it streamed). The streaming draft is anchored
+ *  by seq to its turn instead — right after that turn's user message,
+ *  before later turns — because its at_ms only says when it last grew.
+ *  Pending bubbles sit at their send time: before a previous turn's
+ *  final that landed after the send, and before their own reply. */
+export function buildRows(messages: Message[], pending: Pending[], draft?: Message | null): Row[] {
+  const entries: Entry[] = orderMessages(messages).map(({ m, at }) => ({ kind: "msg", m, at }))
+
+  // A final copy of the draft already in the list wins; never draw both.
+  const liveDraft = draft && !messages.some((m) => m.seq === draft.seq || (draft.id && m.id === draft.id))
+    ? draft : null
+  if (liveDraft) {
+    // Anchor: the user message of the draft's turn (highest user seq
+    // below it; absent while its echo is still a pending bubble).
+    let anchor = -1
+    let anchorSeq = -Infinity
+    entries.forEach((e, i) => {
+      if (e.kind === "msg" && e.m.role === "user" && e.m.seq < liveDraft.seq && e.m.seq > anchorSeq) {
+        anchor = i
+        anchorSeq = e.m.seq
+      }
+    })
+    // Seq position: before the first message from a later turn (a
+    // follow-up's echo included), else at the end. But a follow-up
+    // already pending caps it further: the draft must stay above that
+    // bubble, and the bubble above a previous final that lands after
+    // the follow-up was sent, so the draft cannot sit below such a
+    // final either.
+    // No seq to anchor by (should not happen): stream at the end.
+    let at = liveDraft.seq > 0
+      ? entries.findIndex((e) => e.kind === "msg" && e.m.seq > liveDraft.seq)
+      : -1
+    if (at < 0) at = entries.length
+    const followUpAt = liveDraft.seq > 0 ? Math.min(...pending
+      .filter((p) => p.baseline != null && p.baseline >= liveDraft.seq)
+      .map((p) => p.at_ms), Infinity) : Infinity
+    if (followUpAt < Infinity) {
+      const cap = entries.findIndex((e) => e.at > followUpAt)
+      if (cap >= 0) at = Math.min(at, cap)
+    }
+    at = Math.max(at, anchor + 1)
+    entries.splice(at, 0, {
+      kind: "draft", m: liveDraft,
+      at: anchor >= 0 ? entries[anchor]!.at : liveDraft.at_ms || 0,
+    })
+  }
+
+  // Pending bubbles in send order (several in flight keep it, failed
+  // ones stay at their attempt point). Position is the send time in
+  // the timeline, pulled up before the bubble's own reply — an
+  // assistant final past its baseline, whose at_ms can lag the local
+  // send clock or be missing — and held on the right side of the
+  // draft: a follow-up (baseline at/past the draft's seq, so the
+  // draft's turn was already streaming) goes below it, the send that
+  // started the draft's turn (or an earlier one) above it. The echo
+  // carries the send time, so a late reconcile lands in the same slot.
+  const orderedPending = pending
+    .map((p, i) => ({ p, i }))
+    .sort((a, b) => a.p.at_ms - b.p.at_ms || a.i - b.i)
+  for (const { p } of orderedPending) {
+    let pos = entries.findIndex((e) => e.at > p.at_ms)
+    if (pos < 0) pos = entries.length
+    if (p.baseline != null) {
+      const reply = entries.findIndex((e) => e.kind === "msg" && e.m.role === "assistant" &&
+        !e.m.push && !e.m.widget && e.m.seq > p.baseline!)
+      if (reply >= 0) pos = Math.min(pos, reply)
+      if (liveDraft && liveDraft.seq > 0) {
+        const draftAt = entries.findIndex((e) => e.kind === "draft")
+        pos = p.baseline >= liveDraft.seq ? Math.max(pos, draftAt + 1) : Math.min(pos, draftAt)
+      }
+    }
+    entries.splice(pos, 0, { kind: "pending", p, at: p.at_ms })
+  }
+
   const rows: Row[] = []
   let lastDay = ""
-  const push = (at: number) => {
-    const label = at ? dayLabel(at) : ""
+  for (const e of entries) {
+    const label = e.at ? dayLabel(e.at) : ""
     if (label && label !== lastDay) {
-      rows.push({ kind: "day", key: `day-${label}-${at}`, label })
+      rows.push({ kind: "day", key: `day-${label}-${e.at}`, label })
       lastDay = label
     }
-  }
-  // Pending bubbles belong where they were sent, not glued to the
-  // end: everything past the send's baseline/after_seq watermark
-  // (its echo, the reply) comes after the bubble. Several in flight
-  // keep send order. A failed bubble stays at its attempt point.
-  const ordered = pending
-    .map((p, i) => ({ p, i, at: messages.findIndex((m) => m.seq > (p.baseline ?? p.after_seq ?? Infinity)) }))
-    .sort((a, b) => (a.at < 0 ? messages.length : a.at) - (b.at < 0 ? messages.length : b.at) || a.i - b.i)
-  let next = 0
-  const flushPending = (upto: number) => {
-    while (next < ordered.length &&
-           (ordered[next]!.at < 0 ? messages.length : ordered[next]!.at) <= upto) {
-      const p = ordered[next++]!.p
-      push(p.at_ms)
-      rows.push({ kind: "pending", key: p.key, p })
+    if (e.kind === "pending") {
+      rows.push({ kind: "pending", key: e.p.key, p: e.p })
+    } else if (e.kind === "draft") {
+      rows.push({ kind: "draft", key: `draft-${e.m.id}`, m: e.m })
+    } else {
+      const prev = rows[rows.length - 1]
+      const cont = !!e.m.widget && e.m.role === "assistant" &&
+        ((prev?.kind === "msg" && prev.m.role === "assistant") || prev?.kind === "draft")
+      rows.push({ kind: "msg", key: `m${e.m.seq}`, m: e.m, cont })
     }
   }
-  messages.forEach((m, i) => {
-    flushPending(i)
-    push(m.at_ms)
-    const prev = rows[rows.length - 1]
-    const cont = !!m.widget && m.role === "assistant" && prev?.kind === "msg" && prev.m.role === "assistant"
-    rows.push({ kind: "msg", key: `m${m.seq}`, m, cont })
-  })
-  flushPending(messages.length)
   return rows
 }
 
@@ -424,7 +491,7 @@ export const Transcript = forwardRef<ScrollBoxRenderable, { inset: number; compa
   const pending = useMemo(() => allPending.filter((p) =>
     (p.account_id ?? accountId) === accountId &&
     (p.session_id ?? null) === (chat.session_id ?? null)), [allPending, accountId, chat.session_id])
-  const rows = useMemo(() => buildRows(messages, pending), [messages, pending])
+  const rows = useMemo(() => buildRows(messages, pending, draft), [messages, pending, draft])
   // A reply names its target by id; the target may be outside the loaded page.
   // Built once per message list so the same object is passed on every render.
   const quoted = useMemo(() => {
@@ -435,7 +502,7 @@ export const Transcript = forwardRef<ScrollBoxRenderable, { inset: number; compa
     }
     return byId
   }, [messages])
-  const empty = !loading && rows.length === 0 && !draft && !thinking
+  const empty = !loading && rows.length === 0 && !thinking
 
   return (
     <scrollbox
@@ -461,6 +528,8 @@ export const Transcript = forwardRef<ScrollBoxRenderable, { inset: number; compa
       {rows.map((r) =>
         r.kind === "day" ? (
           <DaySep key={r.key} label={r.label} />
+        ) : r.kind === "draft" ? (
+          <AssistantMessage key={r.key} m={r.m} streaming quote={r.m.reply_to ? quoted.get(r.m.reply_to) : null} />
         ) : r.kind === "msg" ? (
           r.m.role === "user" ? (
             <UserMessage key={r.key} id={`msg-${r.m.seq}`} text={r.m.text} at_ms={r.m.at_ms} files={r.m.files} quote={r.m.reply_to ? quoted.get(r.m.reply_to) : null} />
@@ -479,7 +548,8 @@ export const Transcript = forwardRef<ScrollBoxRenderable, { inset: number; compa
           />
         ),
       )}
-      {draft ? <AssistantMessage key={`draft-${draft.id}`} m={draft} streaming /> : null}
+      {/* The draft is a row at its turn's place; thinking has no turn
+          yet, so it stays at the end. */}
       {thinking && !draft ? <Thinking since={thinking} /> : null}
     </scrollbox>
   )
